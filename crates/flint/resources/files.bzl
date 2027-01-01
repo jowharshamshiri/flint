@@ -1,4 +1,4 @@
-"""The files of resources/, and what each is a copy of."""
+"""The files of resources/, and what those that are copies are copies of."""
 
 # deps.lock's release of each bundled font family, and the unhinted TrueType faces that flint has of it. The codec helper reads the files by
 # these names.
@@ -20,5 +20,8 @@ _FONTS = {
 
 FONT_FILES = _FONTS.keys()
 
-# Every file, by its path in resources/, and the release's file that it is a copy of.
+# Every copy, by its path in resources/, and the release's file that it is a copy of.
 RELEASED = {"ca-bundle.pem": "@ca-bundle//file:downloaded"} | _FONTS
+
+# Every file, by its path in resources/. intl.dat is made from releases (tables/intl).
+FILES = RELEASED.keys() + ["intl.dat"]

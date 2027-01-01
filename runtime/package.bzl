@@ -1,10 +1,10 @@
 """The layout that flint's launcher runs from: `flint`, its programs beside it, and its data in `resources/`."""
 
-load("//crates/flint/resources:files.bzl", "RELEASED")
+load("//crates/flint/resources:files.bzl", "FILES")
 
 def flint_runtime(name, supervisor = "@programs//:flint_supervisor", worker = "@programs//:flint_worker", network = "//crates/flint/native/network", codec = "//crates/flint/native/codec", **kwargs):
     """Assembles a runtime folder NAME/ of the launcher, a supervisor, a worker, the network helper, the codec helper,
-    and the files of resources/: the CA bundle and the bundled fonts.
+    and the files of resources/: the CA bundle, the bundled fonts, and the languages and time zones.
 
     The supervisor and the worker are those that rack built, proved and optimised (bazel/programs.bzl). Tests give another worker, such as a test child, in place of the page worker.
     """
@@ -15,7 +15,7 @@ def flint_runtime(name, supervisor = "@programs//:flint_supervisor", worker = "@
         "flint_network": network,
         "flint_codec": codec,
     }
-    data = {"resources/" + file: "//crates/flint/resources:" + file for file in RELEASED}
+    data = {"resources/" + file: "//crates/flint/resources:" + file for file in FILES}
     native.genrule(
         name = name,
         srcs = programs.values() + data.values(),
@@ -36,4 +36,4 @@ def runtime_files(runtime):
         "flint_worker",
         "flint_network",
         "flint_codec",
-    ] + ["resources/" + file for file in RELEASED]]
+    ] + ["resources/" + file for file in FILES]]
