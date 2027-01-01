@@ -23,10 +23,10 @@ hold.
 - Licence: Unicode-3.0, [licenses/unicode.txt](licenses/unicode.txt)
 - Copyright: © 2001-2026 Unicode, Inc.
 - Source: CLDR 49.0.0, <https://github.com/unicode-org/cldr-json/releases/tag/49.0.0>
-- Changes: the regions of the languages that Flint has, in a file of its own form, beside the time zones of IANA's Time Zone Database, which is in the
-  public domain.
+- Changes: the regions, first calendars, texts, patterns and rules of the languages that Flint has, in a file of its own form, beside the time zones of
+  IANA's Time Zone Database, which is in the public domain.
 - Files:
-  - `crates/flint/resources/intl.dat`: the locales
+  - `crates/flint/resources/intl.dat`: the locales and the languages
 
 ## the Public Suffix List
 
