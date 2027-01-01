@@ -1,0 +1,405 @@
+//! What floats over a page for the user who sees it live (docs/specification.md §8.4): the open list of a drop-down box, and the message of a
+//! control that is not valid (HTML §4.10.21.2, "interactively validate the constraints"). Each is a small document of its own, which the
+//! engine lays out and paints as it does a page's. It is never in a `screenshot`.
+
+use crate::cssom;
+use crate::view::Measures;
+use crate::forms::{self, Control};
+use crate::geometry;
+use crate::inspect;
+use crate::input;
+use crate::nodes::done;
+use crate::view::{self, Unshown};
+use crate::window::Window;
+use flint_css::document::Computer;
+use flint_css::props;
+use flint_css::text::{self as csstext, Num, Text};
+use flint_js::agent::{Agent, Completion};
+use flint_layout::block;
+use flint_layout::geom::{self, Rect};
+use flint_layout::kept::Kept;
+use flint_layout::text::CssMetrics;
+use flint_layout::tree::{self, NoImages};
+use flint_paint::{build, display, shapes};
+use nest::name;
+use nest::node::{Dom, NodeId};
+use scrawl::Picture;
+use std::vec::Vec;
+
+/// The most rows that a list shows at once.
+const ROWS: usize = 20;
+/// The widest that a message is before its text breaks, in CSS pixels.
+const MESSAGE_WIDTH: i64 = 320;
+
+/// A row of an open list: an option, or the label of a group.
+#[derive(Drop)]
+struct Row {
+    label: Vec<u16>,
+    option: Option<NodeId>,
+    disabled: bool,
+    /// It is in a group.
+    within: bool,
+}
+
+/// What floats.
+#[derive(Clone, Drop)]
+pub enum Float {
+    /// The options of a drop-down box: which row is the first that is shown, and the one that Enter takes.
+    List { realm: u32, select: NodeId, first: usize, at: usize },
+    Message { realm: u32, control: NodeId, text: Vec<u16> },
+}
+
+/// What floats, as it is to be shown.
+#[derive(Drop)]
+pub struct Shown {
+    /// Where it is in the page's viewport, which it may reach out of, in CSS pixels.
+    pub x: i32,
+    pub y: i32,
+    pub picture: Picture,
+}
+
+/// Where the parts of what floats are, in layout units of the page's viewport.
+#[derive(Drop)]
+pub struct Placed {
+    pub whole: Rect,
+    /// The rows that are shown, from the first on.
+    rows: Vec<Rect>,
+}
+
+/// The rows of a drop-down box's list.
+fn rows_of(host: &mut Window, select: NodeId) -> Vec<Row> {
+    let options = forms::options_of(host, select).unwrap_or(Vec::new());
+    let mut out: Vec<Row> = Vec::new();
+    let mut group: Option<NodeId> = None;
+    for (option, _) in options {
+        let around = host.nodes.dom.parent(option).unwrap_or(None).filter(|&around| around != select);
+        if around != group {
+            group = around;
+            if let Some(label) = around.and_then(|around| forms::group_label(&host.nodes.dom, around)) {
+                out.push(Row { label, option: None, disabled: true, within: false });
+            }
+        }
+        let label = forms::label_of(&host.nodes.dom, option);
+        out.push(Row { label, option: Some(option), disabled: input::is_disabled(host, option), within: group.is_some() });
+    }
+    out
+}
+
+/// Whether an element is a drop-down box, whose list may open.
+pub fn is_drop_down(host: &Window, element: NodeId) -> bool {
+    forms::control_of(&host.nodes.dom, element) == Some(Control::Select) && matches!(forms::shown(host, element), Some(tree::Control::Menu { .. }))
+}
+
+/// Opens the list of a drop-down box of the entered document, at the option that it has.
+pub fn open(host: &mut Window, select: NodeId) {
+    let chosen = forms::options_of(host, select).unwrap_or(Vec::new()).iter().find(|(_, selected)| *selected).map(|(option, _)| *option);
+    let rows = rows_of(host, select);
+    let at = rows.iter().position(|row| row.option.is_some() && row.option == chosen).unwrap_or(0);
+    let first = at.saturating_sub(ROWS / 2).min(rows.len().saturating_sub(ROWS));
+    host.float = Some(Float::List { realm: host.page.realm, select, first, at });
+}
+
+/// Shows why a control of the entered document is not valid.
+pub fn tell(host: &mut Window, control: NodeId, text: Vec<u16>) {
+    host.float = if text.len() == 0 { None } else { Some(Float::Message { realm: host.page.realm, control, text }) };
+}
+
+/// The control that something floats at, and its document's realm.
+fn anchor(float: &Float) -> (u32, NodeId) {
+    match float {
+        Float::List { realm, select, .. } => (*realm, *select),
+        Float::Message { realm, control, .. } => (*realm, *control),
+    }
+}
+
+/// Takes away what floats at a control that is not there any more, or that the focus left.
+pub fn settle(host: &mut Window) {
+    let Some((realm, control)) = host.float.as_ref().map(anchor) else { return };
+    let stays = host.local(realm).map_or(false, |local| local.active && local.input.focused_element() == Some(control))
+        && host.nodes.dom.is_connected(control) == Ok(true) && !input::is_disabled(host, control);
+    if !stays {
+        host.float = None;
+    }
+}
+
+// ---- The document that it is drawn as
+
+fn px(units: i64) -> Text {
+    let mut out: Text = Vec::new();
+    Num::of_int(units).write(&mut out);
+    csstext::push_ascii(&mut out, b"px");
+    out
+}
+
+/// An element with a style, in another.
+fn styled(dom: &mut Dom, document: NodeId, around: NodeId, local: &[u8], style: &[(&[u8], &Text)]) -> Option<NodeId> {
+    let made = dom.create_element(document, name::Namespace::Html, None, name::ascii(local)).ok()?;
+    let mut written: Text = Vec::new();
+    for (property, value) in style {
+        csstext::push_ascii(&mut written, property);
+        written.push(0x3A);
+        csstext::push_all(&mut written, value);
+        written.push(0x3B);
+    }
+    dom.set_attribute_value(made, &name::ascii(b"style"), csstext::to_dom(&written)).ok()?;
+    dom.append_child(made, around).ok()?;
+    Some(made)
+}
+
+fn put_text(dom: &mut Dom, document: NodeId, around: NodeId, text: &[u16]) -> Option<()> {
+    // A line that is empty is as high as another.
+    let node = dom.create_text(document, if text.len() == 0 { vec![0x200B] } else { text.to_vec() }).ok()?;
+    dom.append_child(node, around).ok()?;
+    Some(())
+}
+
+/// How the text of the control that it floats at looks.
+#[derive(Drop)]
+struct Look {
+    family: Text,
+    size: Text,
+    rtl: bool,
+}
+
+/// The document of a list or a message: itself, the box that is all of it, and the rows.
+fn document_of(look: &Look, width: i64, rows: &[Row], at: Option<usize>, message: Option<&[u16]>) -> Option<(Dom, NodeId, NodeId, Vec<NodeId>)> {
+    let word = |word: &[u8]| -> Text { csstext::ascii(word) };
+    let mut dom = Dom::new();
+    let document = dom.create_document(true, b"text/html").ok()?;
+    let root = styled(&mut dom, document, document, b"html", &[])?;
+    let (least, most) = (px(width), px(MESSAGE_WIDTH));
+    let direction = word(if look.rtl { b"rtl" } else { b"ltr" });
+    let around = styled(&mut dom, document, root, b"div", &[
+        (b"font-family", &look.family), (b"font-size", &look.size), (b"line-height", &word(b"normal")), (b"direction", &direction), (b"position", &word(b"absolute")),
+        (b"left", &word(b"0")), (b"top", &word(b"0")), (b"box-sizing", &word(b"border-box")), (b"border", &word(b"1px solid #767676")),
+        (b"background", &word(b"#fff")), (b"color", &word(b"#000")), (b"width", &word(b"max-content")),
+        (b"min-width", &if message.is_some() { word(b"0") } else { least }), (b"max-width", &if message.is_some() { most } else { word(b"none") }),
+    ])?;
+    if let Some(text) = message {
+        let inner = styled(&mut dom, document, around, b"div", &[(b"padding", &word(b"6px 10px"))])?;
+        put_text(&mut dom, document, inner, text)?;
+        return Some((dom, document, around, Vec::new()));
+    }
+    let mut made: Vec<NodeId> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let is_at = Some(index) == at && !row.disabled;
+        let background = word(if is_at { b"#1967d2" } else { b"transparent" });
+        let color = word(if is_at { b"#fff" } else if row.disabled && row.option.is_some() { b"#757575" } else { b"#000" });
+        let weight = word(if row.option.is_none() { b"bold" } else { b"normal" });
+        let padding = word(if row.within { if look.rtl { b"2px 18px 2px 6px" } else { b"2px 6px 2px 18px" } } else { b"2px 6px" });
+        let inner = styled(&mut dom, document, around, b"div", &[
+            (b"padding", &padding), (b"white-space", &word(b"pre")), (b"background", &background), (b"color", &color), (b"font-weight", &weight),
+        ])?;
+        put_text(&mut dom, document, inner, &row.label)?;
+        made.push(inner);
+    }
+    Some((dom, document, around, made))
+}
+
+/// The look of a control of the entered document, its box in the page's viewport, and how wide it is in CSS pixels.
+#[unconfined]
+fn look_of(host: &mut Window, control: NodeId) -> Option<(Look, Rect)> {
+    view::update(host).ok()?;
+    let style = cssom::computed_style(host, control, None).ok()??;
+    let rtl = style.values.get(props::id_of(b"direction")).map_or(false, |value| value.is_keyword(b"rtl"));
+    let computer = host.page.styles.computer.as_mut()?;
+    let state = computer.state.clone();
+    let mut metrics = Measures { fonts: host.fonts.as_mut() };
+    let family = computer.get_computed_style(&host.nodes.dom, control, &csstext::ascii(b"font-family"), &state, &mut metrics).ok()?;
+    let size = computer.get_computed_style(&host.nodes.dom, control, &csstext::ascii(b"font-size"), &state, &mut metrics).ok()?;
+    let look = Look { family, size, rtl };
+    let inner = inspect::client_rect(host, control).ok()??;
+    Some((look, inner))
+}
+
+/// Lays out and, where `draws`, paints what floats: where it is, and its picture.
+#[unconfined]
+fn made(host: &mut Window, draws: bool) -> Option<(Placed, Option<Picture>)> {
+    settle(host);
+    let float = host.float.clone()?;
+    let (realm, control) = anchor(&float);
+    let own = host.page.realm;
+    let found = if crate::frames::swap(host, realm) { look_of(host, control) } else { None };
+    let (rows, first, at, message) = match &float {
+        Float::List { select, first, at, .. } => (rows_of(host, *select), *first, Some(*at), None),
+        Float::Message { text, .. } => (Vec::new(), 0, None, Some(text.as_slice())),
+    };
+    crate::frames::swap(host, own);
+    let (look, inner) = found?;
+    let corner = input::point_out(host, realm, (inner.x0, inner.y0))?;
+    let end = input::point_out(host, realm, (inner.x1, inner.y1))?;
+    let first = first.min(rows.len().saturating_sub(1));
+    let shown = rows.get(first..rows.len().min(first.saturating_add(ROWS))).unwrap_or(&[]);
+    let width = (end.0.saturating_sub(corner.0).max(0) as i64) / 64;
+    let (dom, document, around, parts) = document_of(&look, width, shown, at.and_then(|at| at.checked_sub(first)), message)?;
+    let port = host.page.viewport;
+    let mut computer = Computer::new(&dom, document, Num::of_int(port.0 as i64), Num::of_int(port.1 as i64)).ok()?;
+    let fonts = host.fonts.as_mut()?;
+    let tree = tree::build(&dom, document, &mut computer, &mut NoImages, &mut CssMetrics { fonts: &mut *fonts }, &mut Kept::new()).ok()?;
+    let laid = block::layout(&tree, fonts, port.0 as i32, port.1 as i32);
+    if laid.depth_limited.is_some() {
+        return None;
+    }
+    let size = laid.get(geometry::box_of(&tree, around)?)?.border_box;
+    // Under the control where there is room in the view, or more than above it.
+    let bottom = (port.1 as i32).saturating_mul(64);
+    let high = size.y1.saturating_sub(size.y0);
+    let below = geom::add(end.1, high) <= bottom || bottom.saturating_sub(end.1) >= corner.1;
+    let x = if look.rtl { end.0.saturating_sub(size.x1.saturating_sub(size.x0)) } else { corner.0 };
+    // As large as its border is drawn, and on whole pixels.
+    let side = |start: i32, end: i32| -> i32 { geom::snap(end).saturating_sub(geom::snap(start)).max(1) };
+    let (wide, tall) = (side(size.x0, size.x1), side(size.y0, size.y1));
+    let to = (geom::snap(x), if below { geom::snap(end.1) } else { geom::snap(corner.1).saturating_sub(tall) });
+    let by = (to.0.saturating_mul(64).saturating_sub(size.x0), to.1.saturating_mul(64).saturating_sub(size.y0));
+    let mut places: Vec<Rect> = Vec::new();
+    for &part in &parts {
+        places.push(laid.get(geometry::box_of(&tree, part)?)?.border_box.translate(by.0, by.1));
+    }
+    let placed = Placed { whole: size.translate(by.0, by.1), rows: places };
+    if !draws {
+        return Some((placed, None));
+    }
+    let (list, _) = build::display_list(&tree, &laid, fonts, Vec::new(), None);
+    let mut picture = shapes::picture(wide as usize, tall as usize).ok()?;
+    picture.clear(flint_paint::color::white());
+    display::render(&list, &mut picture, 0, 0).ok()?;
+    Some((placed, Some(picture)))
+}
+
+/// What floats over the page, if anything does.
+#[unconfined]
+pub fn picture(host: &mut Window) -> Result<Option<Shown>, Unshown> {
+    let Some((placed, Some(picture))) = made(host, true) else {
+        return if host.fonts.as_ref().map_or(false, |fonts| fonts.failure().is_some()) { Err(Unshown::Fonts) } else { Ok(None) };
+    };
+    Ok(Some(Shown { x: geom::floor_px(placed.whole.x0), y: geom::floor_px(placed.whole.y0), picture }))
+}
+
+// ---- What the user does with an open list
+
+fn holds(rect: &Rect, at: (i32, i32)) -> bool {
+    at.0 >= rect.x0 && at.0 < rect.x1 && at.1 >= rect.y0 && at.1 < rect.y1
+}
+
+/// What a point of the page's viewport is on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    Nothing,
+    /// What floats, and the row of a list.
+    Float(Option<usize>),
+}
+
+/// The drop-down box whose list is open.
+pub fn opened(host: &Window) -> Option<NodeId> {
+    match &host.float {
+        Some(Float::List { select, .. }) => Some(*select),
+        _ => None,
+    }
+}
+
+/// Whether a list is open.
+pub fn is_open(host: &mut Window) -> bool {
+    settle(host);
+    matches!(host.float, Some(Float::List { .. }))
+}
+
+/// What of an open list a point is on.
+#[unconfined]
+pub fn at(host: &mut Window, point: (i32, i32)) -> On {
+    if !is_open(host) {
+        return On::Nothing;
+    }
+    let first = match &host.float {
+        Some(Float::List { first, .. }) => *first,
+        _ => return On::Nothing,
+    };
+    let Some((placed, _)) = made(host, false) else { return On::Nothing };
+    if !holds(&placed.whole, point) {
+        return On::Nothing;
+    }
+    On::Float(placed.rows.iter().position(|row| holds(row, point)).map(|row| row.saturating_add(first)))
+}
+
+/// Notes the row that the pointer is over, or that a key went to, and has it in view.
+pub fn go_to(host: &mut Window, row: usize) {
+    if let Some(Float::List { first, at, .. }) = &mut host.float {
+        *at = row;
+        if row < *first {
+            *first = row;
+        } else if row >= first.saturating_add(ROWS) {
+            *first = row.saturating_add(1).saturating_sub(ROWS);
+        }
+    }
+}
+
+/// How a key goes through a list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum By {
+    One,
+    Page,
+    All,
+}
+
+/// Goes on or back to another option that can be chosen.
+pub fn step(host: &mut Window, by: By, forward: bool) {
+    let Some(Float::List { select, at, .. }) = host.float.clone() else { return };
+    let rows = rows_of(host, select);
+    let free: Vec<usize> = rows.iter().enumerate().filter(|(_, row)| !row.disabled).map(|(index, _)| index).collect();
+    let (Some(&least), Some(&most)) = (free.first(), free.last()) else { return };
+    let far = match by {
+        By::One => 1,
+        By::Page => ROWS - 1,
+        By::All => rows.len(),
+    };
+    let to = if forward { at.saturating_add(far).min(most) } else { at.saturating_sub(far).max(least) };
+    // The nearest that can be chosen, that way first.
+    let found = if forward { free.iter().find(|&&row| row >= to) } else { free.iter().rev().find(|&&row| row <= to) };
+    go_to(host, found.copied().unwrap_or(at));
+}
+
+/// Goes to the next option whose label begins with what was typed.
+pub fn seek(host: &mut Window, typed: &[u16]) {
+    let Some(Float::List { select, at, .. }) = host.float.clone() else { return };
+    let wanted = name::ascii_lowercase(typed);
+    let rows = rows_of(host, select);
+    let fits = |row: &Row| -> bool { !row.disabled && name::ascii_lowercase(&row.label).starts_with(&wanted) };
+    let after = rows.iter().enumerate().find(|(index, row)| *index > at && fits(row));
+    if let Some((index, _)) = after.or(rows.iter().enumerate().find(|(_, row)| fits(row))) {
+        go_to(host, index);
+    }
+}
+
+/// Scrolls an open list by so many layout units.
+pub fn scroll(host: &mut Window, by: i32) {
+    let Some(Float::List { select, .. }) = host.float.clone() else { return };
+    let most = rows_of(host, select).len().saturating_sub(ROWS);
+    if let Some(Float::List { first, .. }) = &mut host.float {
+        // A step of the wheel goes three rows on.
+        let rows = (by.unsigned_abs() as usize).div_ceil(40 * 64);
+        *first = if by > 0 { first.saturating_add(rows).min(most) } else { first.saturating_sub(rows) };
+    }
+}
+
+/// Closes what floats.
+pub fn close(host: &mut Window) {
+    host.float = None;
+}
+
+/// Closes the list and takes a row of it, if it is one that can be chosen: the box tells of it if it is another than it had.
+#[unconfined]
+pub fn take(agent: &mut Agent<Window>, row: Option<usize>, budget: u32) -> Completion<()> {
+    let Some(Float::List { realm, select, at, .. }) = agent.host.float.take() else { return Ok(()) };
+    let rows = rows_of(&mut agent.host, select);
+    let Some(option) = rows.get(row.unwrap_or(at)).filter(|row| !row.disabled).and_then(|row| row.option) else { return Ok(()) };
+    let before = crate::frames::enter(agent, realm)?;
+    let taken = choose(agent, select, option, budget);
+    crate::frames::leave(agent, before)?;
+    taken
+}
+
+#[unconfined]
+fn choose(agent: &mut Agent<Window>, select: NodeId, option: NodeId, budget: u32) -> Completion<()> {
+    let had = done!(agent, forms::options_of(&mut agent.host, select)).iter().any(|&(other, selected)| other == option && selected);
+    done!(agent, forms::choose(&mut agent.host, select, &[option]));
+    if had { Ok(()) } else { forms::tell_changed(agent, select, budget) }
+}
