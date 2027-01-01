@@ -8,13 +8,12 @@ rules file under `tests/profiles/`; a test fails if the committed manifest is no
 
 What of F20 is there today: a session's `timeZone`, which is the local time of Date, and its `locale`, which `navigator.language`, `navigator.languages` and the
 `Accept-Language` of every request name (`tests/page/locality_test.py`); `Intl` with `getCanonicalLocales`, `NumberFormat`, `DateTimeFormat`,
-`PluralRules`, `ListFormat` and `RelativeTimeFormat`; and
-`toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` by them. Texts are those of Unicode CLDR 49. Where they differ from those of browsers, which have ICU,
+`PluralRules`, `ListFormat`, `RelativeTimeFormat` and `Locale`; and `toLocaleString`, `toLocaleDateString` and `toLocaleTimeString` by them. Texts are those of Unicode CLDR 49. Where they differ from those of browsers, which have ICU,
 the can polyglot's `conformance/README.md` says why.
 
 What is not:
 
-- **The rest of `Intl`:** Collator, DisplayNames, Locale, Segmenter and `supportedValuesOf`. A script that uses one without a
+- **The rest of `Intl`:** Collator, DisplayNames, Segmenter, `supportedValuesOf` and Locale's `getCollations`. A script that uses one without a
   test for it throws a TypeError. `localeCompare` compares code units after normalization, and `toLocaleUpperCase` and `toLocaleLowerCase` know no language.
 - **The calendars** `japanese`, `islamic-civil`, `islamic-tbla` and `islamic-umalqura`. A format that is asked for one has the locale's own, and `resolvedOptions()` says so.
 - **The names of time zones.** `Date.prototype.toString` and `toTimeString` name a zone as the Time Zone Database does, `GMT+0200 (CEST)`, where browsers
@@ -1404,7 +1403,7 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `sharedarraybuffer-atomics` | §9 F05, out of profile: SharedArrayBuffer/Atomics | 625: SharedArrayBuffer, Atomics, and the blocking and agents only they need |
 | `weakref-finalizationregistry` | §9 F05, out of profile: WeakRef/FinalizationRegistry | 82 |
 | `intl` | §9 F20, out of profile: DurationFormat, Temporal, other calendars and other languages | 2206: these, with six cases of the Chinese and the dangi calendar and one of plurals in Manx and Slovenian |
-| `intl-to-come` | §9 F20, in the profile: what is not there yet, [above](#internationalization-f20) | 483 |
+| `intl-to-come` | §9 F20, in the profile: what is not there yet, [above](#internationalization-f20) | 293 |
 | `proposals` | §9 F05, out of profile: experimental proposals; §5: ECMA-262 2026 edition | 8359: features Test262 proposes, and standard features that reached ECMA-262 after the 2026 edition; and `test/staging/sm/statements/regress-642975.js`, which reads `RegExp.lastMatch` of the legacy-regexp proposal without its feature |
 | `host-isHTMLDDA` | §14: native harness host-specific features | 42: `$262.IsHTMLDDA`, which only an HTML host's `document.all` provides |
 | `post-es2026-normative-iterator-limit` | §5: ECMA-262 2026 edition; §14: a frozen snapshot of ECMA-262 2026 | 6, below |
@@ -1412,6 +1411,7 @@ of its features, flags or includes, a folder it is in, or its own path is named 
 | `post-es2026-normative-sort-length-1` | the same | 1, below |
 | `post-es2026-normative-promise-try-wrap` | the same | 2, below |
 | `contradicts-es2026-text` | §5: ECMA-262 2026 edition | 1, below |
+| `contradicts-ecma402-2026-text` | §9 F20: ECMA-402 2026 edition | 1: `Locale/prototype/getNumberingSystems/selected-outputs.js` expects all of a language's numbering systems, where §15.5.12 gives the first |
 | `generated-from-unicode-17` | §5: ECMA-262 2026 edition; §14: standards frozen at their latest on 2026-12-18 | 1, below |
 | `implementation-extension-caller` | §5: ECMA-262 2026 edition | 36, below |
 | `implementation-defined-date-parse` | §5: ECMA-262 2026 edition | 2, below |
