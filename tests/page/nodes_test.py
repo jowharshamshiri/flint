@@ -26,6 +26,14 @@ PAGES = {
 <table id=e></table><div id=out></div>""",
     "/blocked": START + """<script>window.seen = []; requestAnimationFrame(() => seen.push('frame ' + getComputedStyle(document.documentElement).color));</script>
 <link rel=stylesheet href=/slow.css onload="seen.push('sheet')"><body>text""",
+    "/custom": START + """<x-count id=before start=3></x-count><script>
+class Count extends HTMLElement {
+  static observedAttributes = ["start"];
+  connectedCallback() { this.innerHTML = "<button>" + this.getAttribute("start") + "</button>"; this.onclick = () => this.setAttribute("start", +this.getAttribute("start") + 1); }
+  attributeChangedCallback(name, old, now) { if (this.firstChild) this.firstChild.textContent = now; }
+}
+customElements.define("x-count", Count);
+</script><x-count id=after start=7></x-count>""",
     "/slow.css": ":root { color: rgb(1, 2, 3) }",
 }
 SLOW = 0.4
@@ -121,13 +129,23 @@ def blocked(page):
     check(time.monotonic() - began >= SLOW, "  though it takes its time")
 
 
+def customs(page):
+    """Elements that a script of the page defines, before and after it, as they are clicked."""
+    page.flint.ask("navigate", url=page.origin + "/custom")
+    page.same("() => [$('before').textContent, $('after').textContent, $('before') instanceof customElements.get('x-count')]", ["3", "7", True], "a custom element fills itself, in the markup before its definition and after it")
+    page.click("#before button")
+    page.click("#after button")
+    page.click("#after button")
+    page.same("() => [$('before').textContent, $('after').textContent]", ["4", "9"], "and hears of the attribute that a click of it set")
+
+
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), [origin], folder)
-        for part in [names, observers, listeners, focus, owners, tables, blocked]:
+        for part in [names, observers, listeners, focus, owners, tables, blocked, customs]:
             try:
                 part(Page(flint, origin))
             except (AssertionError, KeyError, TypeError, ValueError) as error:
