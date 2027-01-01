@@ -49,7 +49,7 @@ def main(argv):
     window = {x["name"] for x in interfaces["Window"]["members"]}
     check({"fetch", "setTimeout", "atob", "localStorage", "crypto", "performance", "onload"} <= window,
           "Window has the profile's members, its mixins' among them")
-    check("alert" not in window and "postMessage" not in window and "open" not in window,
+    check("print" not in window and "postMessage" not in window and "open" not in window,
           "Window has none the profile leaves out")
     timeout = [x for x in interfaces["Window"]["members"] if x["name"] == "setTimeout"][0]
     check(timeout["length"] == 1 and [s["name"] for s in timeout["overloads"][0]["arguments"][0]["type"]["subtypes"]]

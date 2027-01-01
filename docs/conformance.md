@@ -469,7 +469,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `linguistic-analysis` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that need a language's phrase analysis, which CSS Text 4 makes a should with `normal` as the required fallback, each named by a `linguistic_analysis` rule (below) |
 | `bundled-font-coverage` | §2, §5: bundled sans/serif/monospace fonts, the bundled Noto Sans/Serif/Mono | Cases that need glyphs of a script the bundled faces do not cover, whose layout rests on those glyphs' metrics: Flint draws .notdef, whose advance is not the script's. Each is named by a `bundled_font_coverage` rule with the script and the metric it assumes |
 | `ua-defined` | §3 D09: standards frozen in deps.lock specify behaviour | Cases that rest on behaviour a frozen standard leaves to the user agent and expect a choice Flint does not make, each named by a `ua_defined` rule quoting the section. In ten other cases the subtests that expect the components of a legacy sRGB color rounded to integers are set aside by name: CSS Color 4 (#sRGB-precision) does not define the precision, and Flint keeps the fraction, so `hsl(120, 100%, 25%)` is `rgb(0, 127.5, 0)` |
-| `canvas-outside-profile` | F11: basic Canvas 2D (rect/path/fill/stroke/text/image, save/restore, transform, imageData) | 523 cases of `html/canvas/element/` that need a member which that list does not have, each named by its id with the member (`needs`): gradients, patterns, shadows, compositing modes, filters and layers, `ImageBitmap` and `OffscreenCanvas`, `Path2D`, stroked text, `toDataURL` and `toBlob`, color spaces and types other than sRGB in bytes, image smoothing, `roundRect`, `isPointInPath` and `isPointInStroke`, `reset` and context loss, text's spacing, kerning and language, focus rings, `drawElementImage`, and colors of the CSS Typed OM. In 11 other cases the subtests that need one are set aside |
+| `canvas-outside-profile` | F11: basic Canvas 2D (rect/path/fill/stroke/text/image, save/restore, transform, imageData) | 499 cases of `html/canvas/element/` that need a member which that list does not have, each named by its id with the member (`needs`): gradients, patterns, shadows, compositing modes, filters and layers, `ImageBitmap` and `OffscreenCanvas`, `Path2D`, stroked text, `toDataURL` and `toBlob`, color spaces and types other than sRGB in bytes, image smoothing, `roundRect`, `isPointInPath` and `isPointInStroke`, `reset` and context loss, text's spacing, kerning and language, focus rings, `drawElementImage`, and colors of the CSS Typed OM. In 11 other cases the subtests that need one are set aside |
 | `canvas-outside-profile`, by its reference | F11: basic Canvas 2D | `/css/css-backgrounds/bg-color-with-gradient.html`, whose reference is drawn by `createLinearGradient()` |
 | `animations-outside-profile` | §9: CSS animations and transitions accept time-based 2D transform, opacity and color interpolation | 159 cases, each named by its id, that animate another property (a custom one too), if only to have an event to count, or that add an animated value to the one under it (`animation-composition`), whatever the property. A transition of any other property changes it at once, whatever the time, also under `transition: all`, which pages meet every day: so 39 cases stay for what they ask by `test_no_interpolation` with the methods CSS Transitions and CSS Transitions with transition: all, of properties that the flint_css crate supports. Their other subtests are set aside by what they ask for: Web Animations, CSS Animations of the property, `transition-behavior: allow-discrete`, interpolation, and properties outside the profile |
 | `values-outside-profile`, by script | F10: calc/min/max/clamp | Eleven more cases that give `calc-size()` or `interpolate-size` to script alone, where the `values` rule does not look, each named by its id, and three that give `fit-content()` and `stretch()` as sizes, functions of CSS Sizing 4 that F10's sizes do not name, and three that give `subgrid` tracks (CSS Grid 2), which F10's grid does not name: `css-grid/subgrid/grid-template-valid.html`, `-computed-nogrid.html` and `-computed-invalid-subgrid.html`. In five others the subtests that name `calc-size()` are set aside. In five of `css-values/viewport-units-*.html` those of the units beside vw, vh, vmin and vmax are, and in `css-values/calc-dimension-serialization-order.html` those of every unit that the flint_css crate does not hold |
@@ -766,7 +766,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,553 cases: 2,090 included (1,587 at `webapi`, 503 at `page`), 4,463 excluded; 171 included cases are partial.
+6,553 cases: 2,092 included (1,588 at `webapi`, 504 at `page`), 4,461 excluded; 169 included cases are partial.
 
 ### Properties that only a script names
 
@@ -899,7 +899,7 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 F07's "APIs outside profile absent" is `tables/webapi/profile.json`, applied to the snapshot's own Web IDL
 (`interfaces/*.idl`) and checked whole by `//tables/webapi:bindings_test`: what it leaves out does not exist for a
-page's scripts. It keeps 196 interfaces:
+page's scripts. It keeps 202 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
   `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
@@ -911,6 +911,8 @@ page's scripts. It keeps 196 interfaces:
   elements but `audio`, `video`, `track`, `slot` and `marquee`, with attributes that reflect a string or a boolean alone, `DOMStringMap`, `Window`,
   `Location`, `History`, `Navigator`, `Screen`, `Storage`, and the events `ErrorEvent`, `PromiseRejectionEvent`,
   `PopStateEvent`, `HashChangeEvent`, `ToggleEvent`, `PageTransitionEvent`, `StorageEvent` and `SecurityPolicyViolationEvent`.
+  `navigator.plugins` and `navigator.mimeTypes` are a `PluginArray` and a `MimeTypeArray` without entries, as the standard has them for a browser
+  that shows no PDF, which `pdfViewerEnabled` says flint is. So no object is a `Plugin` or a `MimeType`, whose interfaces are there by name.
 - Input: `UIEvent`, `FocusEvent`, `MouseEvent`, `PointerEvent` (without coalesced and predicted events and the angles),
   `WheelEvent`, `KeyboardEvent`, `InputEvent` (without `dataTransfer` and target ranges), `ClipboardEvent` with the texts of its `DataTransfer` (without its
   files and items), `SubmitEvent` and `FormDataEvent`.
@@ -918,7 +920,8 @@ page's scripts. It keeps 196 interfaces:
   `HTMLOptGroupElement`, `HTMLButtonElement`, `HTMLLabelElement`, `HTMLFieldSetElement`, `HTMLLegendElement`, `ValidityState`,
   `HTMLFormControlsCollection`, `HTMLOptionsCollection` and `RadioNodeList`, and the `Option` constructor. An `input` whose type F12 does not name (`date`,
   `range`, `color`, `file` and the like) is a text field, as the HTML Standard says of a type that is not implemented, but for
-  `tel`, `url`, `image`, `reset` and `button`, which Flint has.
+  `tel`, `url`, `image`, `reset` and `button`, which Flint has. `files` of one whose `type` attribute is `file` is an empty `FileList` all the same, and takes
+  another; of every other it is null. No file can be chosen, so every list is empty.
 - Geometry and scrolling (CSSOM View): `getBoundingClientRect`, `getClientRects`, the `client`, `offset` and `scroll` members,
   `scrollIntoView`, `scrollTo` and its like on elements and the window, `elementFromPoint`, `scrollingElement`, and `DOMRect`,
   `DOMRectReadOnly` and `DOMRectList`. F10's scrolling and §8.2's `scroll` show them, and cases of the `page` gate use them. A
@@ -930,11 +933,12 @@ page's scripts. It keeps 196 interfaces:
   `intersectionRatio` and `target`. Not covered, and absent: `scrollMargin`, `trackVisibility` and `delay` of an observer, and `isVisible` of an entry.
 - Canvas 2D (F11): `HTMLCanvasElement` (`width`, `height`, `getContext` for `2d`), `CanvasRenderingContext2D`, `ImageData`,
   `TextMetrics`, and `DOMMatrix` with `DOMMatrixReadOnly`, which `getTransform` gives: its numbers (`a` to `f`, `m11` to `m44`), `is2D`,
-  `isIdentity`, `toFloat32Array` and `toFloat64Array`, without a constructor, transform methods or a text form. A context has rectangles, paths, fill, stroke and clip, colors, line styles and dashes, transforms, `globalAlpha`,
+  `isIdentity`, `toFloat32Array` and `toFloat64Array`, without a constructor, transform methods or a text form. A context has rectangles, paths, fill, stroke and clip, `isPointInPath` and `isPointInStroke` of its own path, colors, line styles and dashes, transforms, `globalAlpha`,
   `save` and `restore`, `fillText` and `measureText` with `font`, `textAlign`, `textBaseline` and `direction`, `drawImage` of an
   `img` or a `canvas`, and image data in sRGB bytes. Gradients, patterns, `Path2D`, shadows, filters, compositing modes, stroked
   text, `toDataURL` and `toBlob` are not in F11 and do not exist. A canvas has at most 8 388 608 pixels, and all of them 64 MiB: one
-  past that has no bitmap, which the console says.
+  past that has no bitmap, which the console says. Its context has its state and its path all the same. A point counts as on a path within 1/2048 of a pixel,
+  and as in a stroke where what `stroke` would paint covers half of a small square around it: a quarter of the line's width, and at most 1/16 of a pixel.
 - SVG and MathML: `SVGElement` and `MathMLElement` (`nonce`, `style` and the event handlers) and `SVGScriptElement` (`type`).
   An SVG `script` element runs as one of HTML does.
 - CSSOM: the style sheets, their rules, `@font-face` rules and their descriptors among them, and the declarations of a rule, a `style`
@@ -995,7 +999,7 @@ them.
 
 Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
 `setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer`
-option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, shadow DOM and slots, ranges, XPath and XSLT, `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
+option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, shadow DOM and slots, ranges, XPath and XSLT, `print`, `postMessage`, `open` on the window,
 `structuredClone`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
 `document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
 scripts make none).
@@ -1014,7 +1018,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `encodings` | F03: encoding UTF-8 only | Decoding, encoding or sniffing an encoding other than UTF-8 |
 | `cross-origin-documents` | §2 Excluded; F14 | Embedding or opening a document of another origin (cross-origin fetches stay in, under F14) |
 | `streams` | F07: Headers/Request/Response, Fetch | ReadableStream, WritableStream, TransformStream, and bodies read or sent as streams |
-| `file-reading` | F07: Blob and FileReader | File's constructor, FileReaderSync, FileList |
+| `file-reading` | F07: Blob and FileReader | File's constructor, FileReaderSync |
 | `web-crypto-subtle` | F07: crypto.getRandomValues and randomUUID | SubtleCrypto and CryptoKey |
 | `csp-outside-profile` | F08's list of directives | Directives F08 does not name, and CSP reports over the network |
 | `fetch-outside-profile` | F07, F14 | Fetch metadata, ORB/CORB/CORP, fetchLater, keepalive, priority, compression dictionaries, connection pooling, local network access, stale-while-revalidate, media Range requests, redirect-navigate |

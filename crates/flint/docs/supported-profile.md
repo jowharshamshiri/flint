@@ -40,7 +40,7 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | Underlines, overlines and lines through text, in each style and any thickness | Their offset, and gaps in them around letters |
 | PNG, JPEG, and SVG shapes, in HTML, as pictures and as masks | Other picture formats, audio, video |
 | The scale of a page that a host shows ([API reference](api-reference.md#the-view)), which `devicePixelRatio` tells: text, lines, shadows and SVG are drawn for it | `srcset` and `image-set()` by that scale: the picture for a scale of 1 is shown. Media queries for the resolution |
-| Canvas 2D: shapes, text, images, transforms, pixels. `getTransform` gives a `DOMMatrix`, and through it a `DOMMatrixReadOnly`, whose numbers script reads and sets | WebGL, WebGPU. Gradients, patterns, `Path2D`, shadows, filters and `toDataURL` of a canvas. A constructor or transform methods of `DOMMatrix` |
+| Canvas 2D: shapes, text, images, transforms, pixels, and whether a point is in the path or its stroke. `getTransform` gives a `DOMMatrix`, and through it a `DOMMatrixReadOnly`, whose numbers script reads and sets | WebGL, WebGPU. Gradients, patterns, `Path2D`, shadows, filters and `toDataURL` of a canvas. A constructor or transform methods of `DOMMatrix` |
 | Text in any direction; Noto Sans, Serif and Mono, and WOFF2, TrueType and OpenType fonts that a page brings | Fonts of the host, which flint never reads |
 
 An `img` with `loading=lazy` is fetched once it is rendered within 1250 CSS pixels of the viewport, or of the part that a scroll container
@@ -52,7 +52,7 @@ The bundled fonts have Latin, Greek and Cyrillic letters. A page in another scri
 
 | Supported | Not supported |
 |---|---|
-| `input` of the types `text`, `search`, `tel`, `url`, `email`, `password`, `number`, `checkbox`, `radio`, `hidden`, `submit`, `reset` and `button` | The types for dates, times, months and weeks, and `range`, `color` and `file`, each of which is a text field. `image`, which submits, but shows no picture. Uploading local files |
+| `input` of the types `text`, `search`, `tel`, `url`, `email`, `password`, `number`, `checkbox`, `radio`, `hidden`, `submit`, `reset` and `button` | The types for dates, times, months and weeks, and `range`, `color` and `file`, each of which is a text field. No file can be chosen: `files` of an `input` of the type `file` is an empty `FileList`. `image`, which submits, but shows no picture. Uploading local files |
 | `beforeunload`, which asks the user where a host shows the page and its dialogs and he did something in the page before |  |
 | `alert`, `confirm` and `prompt`, where a host shows the page and its dialogs. Without one they return at once as if dismissed, and the console says so | `print`, `showModalDialog` |
 | `button`, `textarea`, `select` with `option` and `optgroup`, as a menu or a list box, `fieldset`, `legend`, `label` | `meter`, `progress`, `output` and `datalist` as controls; a `select` that the page takes apart (`appearance: base-select`); `showPicker`; `contenteditable`; `command` and `commandfor` |
