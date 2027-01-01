@@ -75,7 +75,7 @@ def performance(page):
     page.flint.ask("wait", selector="#p", state="attached", timeoutMs=4000)
     check(page.run(entry)[:2] == ["reload", 1], "  and one that loaded itself again", page.run(entry))
     framed = page.run("""async () => { const f = document.createElement('iframe'), comes = () => new Promise(r => { f.onload = r; }); const type = () => f.contentWindow.performance.getEntriesByType('navigation')[0].type;
-        f.src = '/marked'; let come = comes(); document.body.append(f); await come; const seen = [type()]; come = comes(); f.contentWindow.location.reload(); await come; seen.push(type()); return seen; }""")
+        f.src = '/'; let come = comes(); document.body.append(f); await come; const seen = [type()]; come = comes(); f.contentWindow.location.reload(); await come; seen.push(type()); return seen; }""")
     check(framed == ["navigate", "reload"], "  and a frame says the same of itself", framed)
 
 
