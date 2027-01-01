@@ -133,6 +133,26 @@ def letters(name):
     check(last[1].differs(seen[0][1]) is not None and last[1].differs(last[2]) is not None, "a letter that is typed at the end is shown, with the insertion point", last[1].differs(seen[0][1]))
 
 
+def spots(name):
+    """Place 4 of a text that turns at it, which is shown after the space before it where an arrow key led there, and else where its Hebrew begins."""
+    script = "onkeydown=\"if (key == 'F2') setSelectionRange(4, 4); if (key == 'F3') style.width = '310px'\"".replace("key ==", "event.key ==")
+    html = STYLE % "input { top: 10px; width: 300px; height: 30px }" + f"<meta charset=utf-8><input value='abc \u05d0\u05d1\u05d2 de' {script}>"
+    right = key("ArrowRight")
+    there = edit("moveStart") + right * 4
+    seen = shown(name, html, [press(200, 25) + edit("moveStart") + right * 3, right, right, there + key("F2"), there, key("F3"), there, edit("moveForward") + edit("moveBackward"), key("ArrowLeft")])
+    at = [step[1].differs(step[2]) for step in seen[1:]]
+    check(all(at), "the insertion point is shown after each step", at)
+    if not all(at):
+        return
+    x = [place[0] for place in at]
+    check(x[0] == 46 and x[1] == 58, "the right arrow passes the space, 12px wide, and is beside it", x)
+    check(x[2] > 58 and x[2] < x[3], "and then goes on into the Hebrew word", x)
+    far = x[3]
+    check(far > 58 + 20 and x[4] == 58, "a script that selects the same place has it shown where the Hebrew begins, and an arrow key again beside the space", x)
+    check(x[5] == far and x[6] == 58 and x[7] == far, "as it is once the field is as wide no more, and where a command led there", x)
+    check(x[8] < far, "from there the left arrow goes into the Hebrew word", x)
+
+
 def lines(name):
     seen = shown(name, STYLE % "textarea { top: 10px; width: 200px; height: 120px; resize: none }" + "<textarea>ab\n\n\ncd</textarea>",
                  [press(15, 20) + edit("moveStart") + edit("moveDown"), edit("moveDown"), edit("selectAll")])
@@ -278,7 +298,7 @@ def large(name):
         check(changed[2] * changed[3] < 40000, "a letter in a large page changes little", changed)
 
 
-CASES = {"changes": changes, "scales": scales, "large": large, "field": field, "letters": letters, "lines": lines, "choices": choices, "closing": closing, "framed": framed, "long": long, "message": message, "fixed": fixed, "huge": huge, "cursors": cursors}
+CASES = {"changes": changes, "scales": scales, "large": large, "field": field, "letters": letters, "spots": spots, "lines": lines, "choices": choices, "closing": closing, "framed": framed, "long": long, "message": message, "fixed": fixed, "huge": huge, "cursors": cursors}
 
 
 def main():
