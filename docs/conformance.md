@@ -995,7 +995,7 @@ them.
 
 Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
 `setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer`
-option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, shadow DOM and slots, ranges, XPath and XSLT, `alert`, `confirm`, `prompt`, `print`, `postMessage`, `open` on the window,
+option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, shadow DOM and slots, ranges, XPath and XSLT, `print`, `postMessage`, `open` on the window,
 `structuredClone`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
 `document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
 scripts make none).
