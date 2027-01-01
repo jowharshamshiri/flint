@@ -1,8 +1,10 @@
-"""Makes the files of the languages from deps.lock's CLDR, by the can polyglot's own program for that:
+"""Makes the files of the languages from deps.lock's CLDR, by the own programs of the cans polyglot and collate for that:
 
-    languages.py MAKE languages.txt cldr-json.zip cldr-common.zip OUT.tar
+    languages.py texts MAKE languages.txt cldr-json.zip cldr-common.zip OUT.tar
+    languages.py orders MAKE languages.txt cldr-common.zip OUT.tar
 
-MAKE is conformance/make of polyglot's source. OUT.tar gets a file for each language, and `shared`, in the form that the can reads.
+MAKE is conformance/make of a can's source. OUT.tar gets for the texts a file for each language, and `shared`, in polyglot's form; and for the
+orders `root` and a file for each order that differs from it, as `da` and `de-phonebk`, in collate's.
 """
 
 import os
@@ -18,15 +20,18 @@ import zipfile
 JSON = (r"cldr-core/.*|cldr-bcp47/bcp47/.*|cldr-(numbers|units|dates|misc|cal-persian|cal-buddhist|cal-roc|localenames)-full/main/({})(-[A-Za-z0-9]+)*/"
         r"(numbers|currencies|units|dateFields|listPatterns|ca-[a-z]+|timeZoneNames|territories)\.json")
 XML = r"common/main/(root|({})(_[A-Za-z0-9]+)*)\.xml"
+# And as collate's has it.
+ORDERS = r"common/collation/.*\.xml|common/uca/FractionalUCA\.txt"
 
 
 def main():
-    make, languages, json, common, out = sys.argv[1:]
+    kind, make, languages, *archives, out = sys.argv[1:]
+    patterns = {"texts": [JSON, XML], "orders": [ORDERS]}[kind]
     with open(languages, encoding="utf-8") as lines:
         names = "|".join(lines.read().split())
     with tempfile.TemporaryDirectory() as work:
         data, files = os.path.join(work, "data"), os.path.join(work, "files")
-        for path, pattern in (json, JSON), (common, XML):
+        for path, pattern in zip(archives, patterns, strict=True):
             with zipfile.ZipFile(path) as archive:
                 wanted = [name for name in archive.namelist() if re.fullmatch(pattern.format(names), name) and not name.endswith("/")]
                 if not wanted:
