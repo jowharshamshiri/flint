@@ -32,6 +32,8 @@ static struct {
   // While a key goes through the input method: the text that it gave.
   gboolean is_typing;
   GString *typed;
+  // The place of the key that pasted, until it is up.
+  guint pasted;
   // Where Tab came into the page from, and the inputs that were keys of the application's own.
   enum flint_view_from from;
   uint64_t quit;
@@ -269,6 +271,7 @@ static gboolean on_key(GtkEventControllerKey *controller, guint keyval, guint ke
   Key key = {keyval, keycode - 8, modifiers_of(state)};
   enum flint_view_command command = flint_view_command_of(keyval, key.place, key.modifiers);
   if (command == FLINT_VIEW_PASTE) {
+    app.pasted = key.place;
     gdk_clipboard_read_text_async(gtk_widget_get_clipboard(app.place), NULL, on_clipboard, g_memdup2(&key, sizeof key));
     return TRUE;
   }
@@ -296,8 +299,11 @@ static gboolean on_key(GtkEventControllerKey *controller, guint keyval, guint ke
 static void on_key_up(GtkEventControllerKey *controller, guint keyval, guint keycode, GdkModifierType state) {
   Key key = {keyval, keycode - 8, modifiers_of(state)};
   gtk_im_context_filter_keypress(app.method, gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(controller)));
-  // What pastes went down and up as its text came.
-  if (flint_view_command_of(keyval, key.place, key.modifiers) == FLINT_VIEW_PASTE) return;
+  // What pasted went down and up as its text came, whatever else is held by now.
+  if (key.place == app.pasted) {
+    app.pasted = 0;
+    return;
+  }
   say_key(&key, NULL, FLINT_VIEW_NO_COMMAND, FALSE);
   hand_on();
 }
@@ -351,14 +357,19 @@ static void ask(const struct flint_view_dialog *asked) {
   gtk_window_set_transient_for(GTK_WINDOW(app.dialog), GTK_WINDOW(app.window));
   gtk_window_set_modal(GTK_WINDOW(app.dialog), TRUE);
   gtk_window_set_resizable(GTK_WINDOW(app.dialog), FALSE);
-  // Whose words these are stands over them, so that they are not taken for the application's.
-  g_autofree char *title = leaves ? g_strdup("Leave this page?") : g_strdup_printf("%s says", asked->origin);
-  gtk_window_set_title(GTK_WINDOW(app.dialog), title);
+  gtk_window_set_title(GTK_WINDOW(app.dialog), leaves ? "Leave this page?" : "The page says");
   GtkWidget *box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12), *buttons = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_widget_set_margin_top(box, 18);
   gtk_widget_set_margin_bottom(box, 18);
   gtk_widget_set_margin_start(box, 18);
   gtk_widget_set_margin_end(box, 18);
+  // Whose words these are stands over them, so that they are not taken for the application's: in the dialog, since a title may not be shown, and
+  // never cut at its end, where an origin says whose it is.
+  GtkWidget *origin = gtk_label_new(asked->origin);
+  gtk_label_set_ellipsize(GTK_LABEL(origin), PANGO_ELLIPSIZE_START);
+  gtk_label_set_max_width_chars(GTK_LABEL(origin), 60);
+  gtk_widget_add_css_class(origin, "heading");
+  gtk_box_append(GTK_BOX(box), origin);
   GtkWidget *text = gtk_label_new(leaves ? "What was typed into it may be lost." : asked->text);
   gtk_label_set_wrap(GTK_LABEL(text), TRUE);
   gtk_label_set_max_width_chars(GTK_LABEL(text), 60);
@@ -530,7 +541,8 @@ static void on_activate(GtkApplication *application) {
   gtk_widget_add_css_class(app.popover, "page");
   gtk_widget_set_parent(app.popover, app.place);
   g_autoptr(GtkCssProvider) style = gtk_css_provider_new();
-  gtk_css_provider_load_from_string(style, "popover.page > contents { padding: 0; border: 0; border-radius: 0; min-width: 0; min-height: 0; }");
+  // Nor has it a shadow, which a desktop without transparent windows would draw as a black frame.
+  gtk_css_provider_load_from_string(style, "popover.page > contents { padding: 0; border: 0; border-radius: 0; box-shadow: none; min-width: 0; min-height: 0; }");
   gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(style), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 
   hear_pointer(app.place);
