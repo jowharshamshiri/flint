@@ -126,6 +126,9 @@ systemd-run --user --scope -p MemoryMax=512M -p MemorySwapMax=0 flint run --conf
 flint's own count still comes first there, so a page still ends with `RESOURCE_LIMIT`. Without `MemorySwapMax=0` the kernel moves what is over the bound to
 swap. The scope adds nothing where flint works as it should; it is a second fence.
 
+Keep flint's folder on a disk, and not on a tmpfs such as `/dev/shm` and, on some systems, `/tmp`: there each page takes 3 MiB more, since it has to
+read the texts of all languages as it opens, and not one when a script first asks for it.
+
 ## Keep sessions running
 
 | What happens | What flint does | What you do |
