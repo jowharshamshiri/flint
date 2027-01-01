@@ -18,18 +18,19 @@
 //     +2 the worker's jobs for the codec helper, which the supervisor reads and passes on
 //     +3 the codec helper's answers to the worker, which the supervisor writes
 //     +4 the worker's pictures for a host that shows its page, which the supervisor reads
-//   27, 28 with --view, the host's stream and the one to it
+//   27 the packaged file of languages and time zones, for reading
+//   28, 29 with --view, the host's stream and the one to it
 //
 // The supervisor asks for a child of a role with a control frame (schemas/ipc-v1.json, "Launcher control"); the
 // launcher makes two FIFOs in the private folder, w<generation>.in and w<generation>.out, and starts the role's
 // program, flint_worker, flint_network or flint_codec beside it, as an isolated child with the .in FIFO as its standard
 // input and the .out FIFO as its standard output. The supervisor opens the FIFOs through descriptor 5, says that
 // it has, and the launcher then closes its own ends and removes the names. A worker also has the other ends of five
-// lines that no other has, as its descriptors 3 to 7, the last with --view alone: the answer to its spawn says which, and it finds them
-// empty. They are pipes and not FIFOs since the worker reads and writes them without waiting (RWF_NOWAIT), which Linux does for pipes alone. The supervisor asks the launcher to
+// lines that no other has, as its descriptors 3 to 6 and, with --view alone, 8: the answer to its spawn says which, and it finds them
+// empty. Its descriptor 7 is the packaged file of languages and time zones, which it reads at places that it names. The lines are pipes and not FIFOs since the worker reads and writes them without waiting (RWF_NOWAIT), which Linux does for pipes alone. The supervisor asks the launcher to
 // terminate a generation when it retires it, or when the child breaks the protocol.
 //
-// Each child has no_new_privs, resource limits, no descriptor but its own three (a worker's seven, or eight with --view), and a seccomp filter. A worker
+// Each child has no_new_privs, resource limits, no descriptor but its own three (a worker's eight, or nine with --view), and a seccomp filter. A worker
 // also has new user, PID, network, mount, IPC, UTS and cgroup namespaces and an empty, read-only root. The network
 // helper has the same but for the network, which is the host's, and its read-only root holds only the host's
 // resolver files in /etc; its filter allows Internet sockets but no bind, listen or accept. The codec helper has a
@@ -602,6 +603,7 @@ static int worker_program = -1;
 static int network_program = -1;
 static int codec_program = -1;
 static int devnull = -1;
+static int intl = -1;     // the packaged file of languages and time zones, for reading
 static int folder = -1;   // the private folder
 static int replies = -1;  // the write end of the supervisor's descriptor 3
 // The lines of each page's worker: the read and the write end of each pipe, its requests to the network helper, their answers, its jobs for the
@@ -727,12 +729,13 @@ static const char *spawn_child(uint64_t generation, enum role role, uint64_t of_
     failure = "making the worker's input blocking";
   } else {
     int(*own)[2] = lines[page];
-    int fds[3 + LINES] = {child_in, child_out, devnull, own[0][1], own[1][0], own[2][1], own[3][0], own[4][1]};
+    // The last is there with a view alone.
+    int fds[4 + LINES] = {child_in, child_out, devnull, own[0][1], own[1][0], own[2][1], own[3][0], intl, own[4][1]};
     static char worker_name[] = "flint_worker", network_name[] = "flint_network", codec_name[] = "flint_codec",
                 fonts_inside[] = "/fonts";
     char *worker_argv[] = {worker_name, NULL}, *network_argv[] = {network_name, NULL},
          *codec_argv[] = {codec_name, fonts_inside, NULL};
-    pid_t pid = role == WORKER    ? start(role, worker_program, fds, 3 + LINES - !views, worker_argv)
+    pid_t pid = role == WORKER    ? start(role, worker_program, fds, 4 + LINES - !views, worker_argv)
                 : role == NETWORK ? start(role, network_program, fds, 3, network_argv)
                                   : start(role, codec_program, fds, 3, codec_argv);
     if (pid < 0) {
@@ -1138,7 +1141,8 @@ int main(int argc, char **argv) {
   }
   // Descriptor 6 is the packaged CA bundle, which the supervisor reads if the configuration names none.
   int bundle = open_own(own, "resources/ca-bundle.pem");
-  int fds[7 + MAX_PAGES * LINES + 2] = {0, 1, 2, to_supervisor[0], to_launcher[1], folder, bundle};
+  intl = open_own(own, "resources/intl.dat");
+  int fds[7 + MAX_PAGES * LINES + 3] = {0, 1, 2, to_supervisor[0], to_launcher[1], folder, bundle};
   int count = 7;
   for (int page = 0; page < MAX_PAGES; page++) {
     for (int i = 0; i < LINES; i++) {
@@ -1149,6 +1153,7 @@ int main(int argc, char **argv) {
     }
     size_lines(page, IDLE_LINE);
   }
+  fds[count++] = intl;
   if (views) {
     fds[count++] = 3;
     fds[count++] = 4;

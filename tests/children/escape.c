@@ -7,8 +7,9 @@
 
 #include "child.h"
 
-// What a worker is given (docs/interfaces.md): its standard streams, and the lines between it and the supervisor.
-enum { GIVEN = 8, DESCRIPTORS = 1024 };
+// What a worker is given (docs/interfaces.md): its standard streams, the lines between it and the supervisor, and
+// the packaged file of languages and time zones.
+enum { GIVEN = 9, DESCRIPTORS = 1024 };
 
 static const char *attempt(const char *const *environment) {
   if (sys(SYS_SOCKET, 2, 1, 0, 0, 0, 0) >= 0) return "a network socket";
