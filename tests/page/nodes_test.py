@@ -34,6 +34,10 @@ class Count extends HTMLElement {
 }
 customElements.define("x-count", Count);
 </script><x-count id=after start=7></x-count>""",
+    "/opens": START + """<script>window.heard = [];
+customElements.define("x-more", class extends HTMLDetailsElement { static observedAttributes = ["open"];
+  attributeChangedCallback(name, old, now) { heard.push([old, now]); Promise.resolve().then(() => heard.push("then")); } }, { extends: "details" });
+addEventListener("toggle", () => heard.push("toggle"), true);</script><details is=x-more id=d><summary id=s>more</summary>text</details>""",
     "/slow.css": ":root { color: rgb(1, 2, 3) }",
 }
 SLOW = 0.4
@@ -137,6 +141,13 @@ def customs(page):
     page.click("#after button")
     page.click("#after button")
     page.same("() => [$('before').textContent, $('after').textContent]", ["4", "9"], "and hears of the attribute that a click of it set")
+    # What a user does without a script of the page is heard of too, before the page's next task.
+    page.flint.ask("navigate", url=page.origin + "/opens")
+    page.click("#s")
+    page.same("() => heard.splice(0).slice(0, 2)", [[None, ""], "then"], "one that is opened by a click hears of it")
+    page.run("() => { $('s').focus(); }")
+    page.flint.ask("input", events=[{"type": "keyDown", "key": "Enter", "code": "Enter"}, {"type": "keyUp", "key": "Enter", "code": "Enter"}])
+    page.same("() => [heard.filter(Array.isArray)[0], $('d').open]", [["", None], False], "and closed by a key")
 
 
 def main():

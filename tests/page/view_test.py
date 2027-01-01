@@ -48,6 +48,9 @@ if (how === 'frame') document.body.append(Object.assign(document.createElement('
 addEventListener('beforeunload', e => { told(); window.kind = [e.constructor.name, e.cancelable, e.returnValue]; if (how === 'prevent' || how === 'frame') e.preventDefault(); if (how === 'text') e.returnValue = 'Really?'; if (how === 'empty') e.returnValue = ''; location = '/form'; });
 if (how === 'handler') onbeforeunload = () => 'words of the page';</script>""",
     "/asks": """<!doctype html><title>Asks</title><body style="margin: 0"><div id=d style="height: 100px">d</div><script>window.said = []; d.onclick = () => said.push(['start'], alert('one\\r\\ntwo'), confirm('sure?'), prompt('who?', 'me'));</script>""",
+    # Asks its user as the parser puts an element in, which stands still meanwhile.
+    "/parses": """<!doctype html><title>Parses</title><script>window.said = []; customElements.define('x-ask', class extends HTMLElement { connectedCallback() { said.push('in', confirm('go on?')); } });
+</script><x-ask>a</x-ask><p id=after>after</p><script>said.push(document.querySelectorAll('x-ask').length)</script><x-ask>b</x-ask><p id=last>last</p>""",
     "/next": "<!doctype html><title>Next</title><script>window.first = [innerWidth, innerHeight, devicePixelRatio]</script><body style='background: #0a0'>",
     "/long": "<!doctype html><title>" + "x" * 1023 + "\U0001f600 and more</title><p>long",
     "/busy": "<!doctype html><title>Busy</title><body style='margin: 0'><div id=d style='height: 2000px'></div><script>let n = 0; (function step() { d.style.background = `rgb(${++n % 256}, 0, 0)`; requestAnimationFrame(step); })()</script>",
@@ -592,6 +595,25 @@ def hands(host):
         check(found == ["ok", "ok"], "for the program too", found)
 
 
+def parses(host):
+    """A page's dialog in a reaction of an element, as the parser puts it in, holds the parser up and no longer."""
+    value = lambda source: host.ask("evaluate", source=source, args=[])["result"]["value"]
+    host.show(dialogs=True)
+    host.count += 1
+    host.process.stdin.write(json.dumps({"id": str(host.count), "method": "navigate", "params": {"url": host.origin + "/parses"}}).encode() + b"\n")
+    host.process.stdin.flush()
+    for accept in (True, False):
+        check(host.until(lambda: host.dialog), "the element asks as it is put in", None)
+        number, host.dialog = host.dialog["number"], None
+        host.say({"answer": {"page": 0, "dialog": number, "accept": accept}})
+    answer = host.line()
+    check(answer["ok"] and answer["result"]["status"] == 200, "the page loads once its user has answered", answer)
+    check(value("() => said") == ["in", True, 1, "in", False], "the parser went on from where it stood", value("() => said"))
+    check(value("() => [after.textContent, last.textContent, document.querySelectorAll('x-ask').length]") == ["after", "last", 2], "to the end of the page", None)
+    host.show()
+    check(host.ask("navigate", url=host.origin + "/parses")["ok"] and value("() => said") == ["in", False, 1, "in", False], "without a host that shows dialogs too", None)
+
+
 def tells(host):
     """What a program that asked for events hears without asking: how things are, as it changes."""
     page = lambda url, refused=None: [{"page": "0", "opener": None, "url": url and host.origin + url, "refused": refused}]
@@ -903,7 +925,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, typed, keys, carets, hands, leaving, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
+PARTS = [shows, types, typed, keys, carets, hands, parses, leaving, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
 
 
 def main():
