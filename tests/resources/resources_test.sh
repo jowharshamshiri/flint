@@ -13,7 +13,7 @@ differing() {
   done
 }
 
-[ $# = 32 ] || fail "the test has $(($# / 2)) files, and there are 14 of the runtime's data and 2 archives"
+[ $# = 56 ] || fail "the test has $(($# / 2)) files, and there are 26 of the runtime's data and 2 archives"
 different=$(differing "$@")
 [ -z "$different" ] || fail "not what deps.lock's release has:
 $different"
