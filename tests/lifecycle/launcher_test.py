@@ -6,10 +6,12 @@ This driver takes the launcher's place: it starts the supervisor and the childre
 isolation, and answers the supervisor's control requests. A launcher of flint's never says what is asked of this one.
 """
 
+import ctypes
 import http.server
 import json
 import os
 import re
+import signal
 import struct
 import subprocess
 import sys
@@ -18,6 +20,7 @@ import threading
 
 FAILURES = []
 SETS, LINES, FIRST = 4, 5, 7
+PR_SET_PDEATHSIG, PRCTL = 1, ctypes.CDLL(None).prctl
 MESSAGE = "the launcher gave the page worker lines that it may not have"
 
 # What is started gets its descriptors by their numbers: none of this driver's own may be one of those.
@@ -32,9 +35,10 @@ def check(good, what, seen=None):
 
 
 def start(arguments, descriptors):
-    """Starts a program with these descriptors as its 0, 1, 2 and so on."""
+    """Starts a program with these descriptors as its 0, 1, 2 and so on. It ends with the thread that starts it, however that ends."""
 
     def place():
+        PRCTL(PR_SET_PDEATHSIG, signal.SIGKILL)
         moved = [os.dup(descriptor) for descriptor in descriptors]
         for number, descriptor in enumerate(moved):
             os.dup2(descriptor, number)
