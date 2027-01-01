@@ -1,7 +1,7 @@
 # js_intl
 
-What ECMA-402 2026 (`Intl`) adds to the JavaScript engine, without its objects: which locale a page gets for the tags that it asks for, and numbers and
-dates as languages write them. It is a leaf crate: it never calls user code. The texts, patterns and rules are the can polyglot's, and the time
+What ECMA-402 2026 (`Intl`) adds to the JavaScript engine, without its objects: which locale a page gets for the tags that it asks for, and numbers,
+dates, plurals and lists as languages write them. It is a leaf crate: it never calls user code. The texts, patterns and rules are the can polyglot's, and the time
 zones the can sundial's.
 
 ```sh
@@ -40,9 +40,13 @@ for, and kept. flint's `tables/intl/generate.py` writes such a file and says wha
 | `Library::resolve(tags, keys)` | §9.2.6 ResolveLocale: the first tag that there is a locale for, or the session's, with the values of the keys `nu`, `ca` and `hc` by option, tag and locale. `None` if the language's data is damaged |
 | `Library::zone_name(name)`, `session_zone()` | §6.5: the primary name of a time zone, by any of its names in any case of letters |
 | `NumberSettings`, `Library::numbers(settings)` | §16: a polyglot `NumberFormat` |
+| `PluralSettings`, `Library::plural(..)`, `plural_of_range(..)`, `plurals(..)` | §17.5: the form of a word beside a number as it is written, or beside a range, and the forms that there are |
+| `ListSettings`, `Library::lists(settings)` | §14: a polyglot `ListFormat` |
+| `RelativeSettings`, `Library::relative(settings)`, `time_unit(name)` | §18: a polyglot `RelativeFormat`, and the unit of `day` or `days` |
 | `DateOptions`, `Library::date_settings(..)` | §11.1.2 CreateDateTimeFormat after the options are read: what is written if none is asked for, how hours are counted, and the pattern |
 | `Library::date_parts(..)`, `date_range_parts(..)` | §11.5: a time value, or a range, in the calendar and time zone of the settings. Calendars: `gregory`, `iso8601`, `buddhist`, `persian` and `roc` |
 | `resolved_fields(pattern)` | §11.3.2: the fields of a pattern with their forms, for resolvedOptions |
+| `Library::take_work()` | What was read and chosen since it was last asked, for an engine that charges a script for it |
 | `is_type`, `is_currency`, `is_unit` | Whether an option's text has the form that the standard asks for |
 
 To choose a pattern takes longer than to write a date by it, and `toLocaleDateString` asks for one at each call. So the library keeps the sixteen that were chosen
