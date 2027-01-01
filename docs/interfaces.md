@@ -194,7 +194,7 @@ localStorage only if it all holds; otherwise it answers `INVALID_REQUEST`, namin
 `crates/flint/src/bin/flint_supervisor/view.rt` stands between the host and the page's worker: it reads `show`, `hide` and `input` from the one
 and passes them on in frames of the kind `view`, and checks each picture and word of the other. `Hub::round` watches its streams with all
 others, so the view goes on while a command waits. A frame of the host's that is none of the schema's, or the end of its stream, ends the view
-with `ended`; one of the worker's ends the worker, as any violation of the internal protocol does.
+with `ended`, and so does a host that reads no more, without a word. The page then has the size again that the program gives it. One of the worker's ends the worker, as any violation of the internal protocol does.
 
 In the worker, `crates/flint/src/bin/flint_worker/screen.rt` paints after the page's steps, at most 60 times a second, when something changed
 (`flint_webapi::live`) and the picture before is out of the worker. The supervisor reads no more of the worker's pictures while 1 MiB waits for
@@ -654,6 +654,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `clipboard` | `fire(agent, target, kind, transfer)`: `copy`, `cut` and `paste` with their DataTransfer, and what came of them; `Transfer`; `member` |
 | `clone` | `clone(agent, value, budget)`: structured cloning within a page (HTML §2.7) |
 | `collections` | `List`, `Lists`, `install(agent)`, `list(agent, List) -> Value`, `platform(agent, value) -> Option<(class, handle)>`, `trap`, `member`, `of_node`: NodeList, HTMLCollection, NamedNodeMap, DOMTokenList and DOMStringMap, each an engine Proxy whose handler is the host's own, so that their indexed and named properties are live (Web IDL §3.9) |
+| `dialogs` | `member`: `alert`, `confirm` and `prompt`. Script waits in them for the supervisor's reply to a request of the page's (`Line::ask`), which comes when the host has answered |
 | `console` | `Console`, `member`: console's functions, which write text to the page's messages (Console §1) |
 | `construct` | `request_url`, `referrer -> ReferrerInit`, `mode`, `cache`, `method`, `no_cors_method`, `body`, `response_init`, `redirect_status`, `is_reason_phrase`, each a `Thrown` (TypeError or RangeError) when it fails: the checks of the Request and Response constructors (Fetch §5.4, §5.5) |
 | `cors` | `needs_preflight`, `preflight_headers`, `preflight_allows -> Option<Allowance {methods, header_names, max_age}>`, `check(response_headers, origin, Credentials)`, `exposed_names`, `basic_filtered`, `cors_filtered`: the CORS protocol (§3.2, §4.9, §4.10) |

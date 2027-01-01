@@ -233,9 +233,10 @@ session's page.
 
 | The host says | With | What it does |
 |---|---|---|
-| `show` | `page`, `width` and `height` in CSS pixels, `scale` from 1 to 4 | Shows the page in a place of this size. The picture has at most 3840 by 2160 pixels. `devicePixelRatio` is the scale, taken to the nearest 120th |
+| `show` | `page`, `width` and `height` in CSS pixels, `scale` from 1 to 4, `dialogs` if the host can show them | Shows the page in a place of this size. The picture has at most 3840 by 2160 pixels. `devicePixelRatio` is the scale, taken to the nearest 120th |
 | `hide` | `page` | Paints it no more. The page has the size again that the program gives it |
 | `input` | `page`, `number`, `generation`, `events` | Does [input events](#input-events). `number` is the host's own count, which rises, and `generation` the one that `page` told: input for another document is dropped. Both are strings of digits |
+| `answer` | `page`, `dialog`, `accept`, `text` for a `prompt` | Says what the user said to the dialog of this number |
 
 | flint says | With | When |
 |---|---|---|
@@ -243,6 +244,7 @@ session's page.
 | `cursor` | `page`, `shape` | The pointer has another shape: a name of CSS's `cursor` |
 | `float` | `page`, `at`: `x` and `y` in CSS pixels, or null | Something lies over the page at this place, such as an open list, whose picture follows; or nothing does any more |
 | `copied` | `page`, `text` | The user copied or cut this in a field |
+| `dialog` | `page`, `open`: `number`, `kind`, `origin`, `text`, `offered`, or null | Script of the page waits in `alert`, `confirm` or `prompt`. Show the origin with the text, which is the page's own. Null if the dialog was dismissed without the host, as happens before a command that waits for the page runs out of time |
 | `ended` | `reason` | The host said what is none of the view's, or ended its stream. It is the last frame, and the session goes on |
 
 A picture's frame has a head of 54 bytes and then pixels. The head's numbers are unsigned and big-endian:
