@@ -22,7 +22,7 @@ The file has records, each with a name; crates/wire/src/records.rt reads it. Eve
 | `calendars` | the calendars in use in each region that has others than the Gregorian, the first the one that is used most, a line each: `JP gregory japanese` |
 | `language/NAME` | the texts of a language, and as `language/shared` what all languages have in common, in the form of the can polyglot |
 | `links` | the names of time zones that are others' (ECMA-402 §6.5.1), a line each with the name that is its own: `Asia/Calcutta Asia/Kolkata` |
-| `order/NAME` | the order of a language that is not the root's, as `order/da`, and with its kind `order/de-phonebk` and, for search, `order/da-search`; and as `order/root` that of all others, in the form of the can collate |
+| `order/NAME` | the order of a language that is not the root's, as `order/da`, and with its kind `order/de-phonebk` and, for search, `order/da-search`; `order/und-eor` and its like, which all languages have; and as `order/root` that of all others, in the form of the can collate |
 | `places` | the time zones of each country by their own names, sorted, a line each: `NZ Pacific/Auckland Pacific/Chatham` |
 | `scripts` | `rtl` with the scripts that are written from right to left, and `ltr` with those from left to right, a line each |
 | `weeks` | the first day of the week of each region and the days of its weekend, from Monday, 1, to Sunday, 7, a line each: `EG 6 56`. The line of `001` is for the others |
@@ -151,7 +151,7 @@ def orders(archive, languages):
     with tarfile.open(archive) as source:
         found = {os.path.basename(member.name): source.extractfile(member).read() for member in source if member.isfile()}
     for name in found:
-        if name not in ("root", "und-search") and name.split("-")[0] not in languages:
+        if name != "root" and name.split("-")[0] not in [*languages, "und"]:
             sys.exit(f"{archive} has an order {name}, which is of no language of languages.txt")
     if "root" not in found:
         sys.exit(f"{archive} has no order of the root")
