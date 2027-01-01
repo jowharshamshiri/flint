@@ -191,7 +191,7 @@ localStorage only if it all holds; otherwise it answers `INVALID_REQUEST`, namin
 ## The view (§8.4)
 
 `schemas/view-v1.json` has every frame, and `flint_wire::view` reads and writes them. In the supervisor
-`crates/flint/src/bin/flint_supervisor/view.rt` stands between the host and the page's worker: it reads `show`, `hide`, `input`, `focus` and `answer` from the one
+`crates/flint/src/bin/flint_supervisor/view.rt` stands between the host and the page's worker: it reads `show`, `hide`, `input`, `focus`, `answer` and `done` from the one
 and passes them on in frames of the kind `view`, and checks each picture and word of the other. `Hub::round` watches its streams with all
 others, so the view goes on while a command waits. A frame of the host's that is none of the schema's, or the end of its stream, ends the view
 with `ended`, and so does a host that reads no more, without a word. The page then has the size again that the program gives it. One of the worker's ends the worker, as any violation of the internal protocol does.
@@ -204,6 +204,10 @@ rows.
 
 `//tests/page:view_test` is a host in Python alone, which has the two streams and nothing else of Flint's; it prints how long it takes from a
 key to the picture that has it.
+
+The supervisor keeps who has the page: while it was handed over `flint_automation::state::goes_on` says which methods it still serves, and the
+worker, which is told, refuses a selector that asks for more than whole attributes
+(`flint_webapi::inspect::tells_more_than_whole_attributes`).
 
 A dialog of the page's script is a request on the page's line to the network, `{"dialog":{"kind","text","offered"}}`, which the supervisor
 answers itself, by `{"accept","text"}`. The worker does nothing else meanwhile, so the supervisor dismisses it a tenth of a command's time,

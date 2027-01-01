@@ -125,7 +125,7 @@ def requests(session):
         "rect": {"node": node}, "click": {"node": node}, "type": {"text": "x"}, "key": {"key": "Tab"}, "input": {"events": [{"type": "out"}]}, "scroll": {"x": 0, "y": 0},
         "evaluate": {"source": "() => 1"}, "wait": {"selector": "p", "state": "attached"}, "collect": {"filters": [{"name": "a"}]},
         "take": {"timeoutMs": 200}, "screenshot": {}, "console": {}, "exportState": {},
-        "importState": {"snapshot": {"version": 1, "cookies": [], "origins": []}}, "close": {},
+        "importState": {"snapshot": {"version": 1, "cookies": [], "origins": []}}, "handOver": {}, "takeBack": {}, "close": {},
     }
 
 
@@ -149,10 +149,12 @@ def table(launcher, origin):
                     wanted = "NO_HISTORY"
                 elif method == "navigate":
                     then = "Ready"
-                elif method not in ("info", "viewport", "collect", "take", "exportState", "importState"):
+                elif method not in ("info", "viewport", "collect", "take", "exportState", "importState", "takeBack"):
                     wanted = "NO_DOCUMENT"
             elif method == "importState":
                 wanted = "INVALID_REQUEST"
+            elif method == "handOver":
+                wanted = "NO_HOST"
             good = isinstance(answer, dict) if wanted is dict else answer == wanted
             check(good and after == then, f"{state}: {method} is {'answered' if wanted is dict else wanted}, then {then}", (str(answer)[:100], after))
             session.end()
@@ -265,7 +267,7 @@ def watchdog(launcher, origin):
         return Session(launcher, origin, "Ready", TIMEOUT)
 
     # A child that is stopped does nothing any more: only the supervisor ends the command.
-    methods = [m for m in requests(Session(launcher, origin, "Idle")) if m not in ("info", "navigate", "collect", "take", "exportState", "importState", "close", "back", "forward", "reload")]
+    methods = [m for m in requests(Session(launcher, origin, "Idle")) if m not in ("info", "navigate", "collect", "take", "exportState", "importState", "handOver", "takeBack", "close", "back", "forward", "reload")]
     for method in methods:
         session = ready()
         params = requests(session)[method]

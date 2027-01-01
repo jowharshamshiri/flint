@@ -285,6 +285,8 @@ Request envelope {id,method,params}; response exactly {id,ok:true,result} or {id
 | console | {} → {entries:[{sequence,generation,severity,message}]} | snapshot of ring; returns empty list if no logs |
 | exportState | {} → {snapshot} | explicit secret-bearing snapshot, no logging |
 | importState | {snapshot} → {} | apply §7 validation atomically |
+| handOver | {} → {} | gives the page to the host's user alone (§8.4); NO_HOST if no host shows it |
+| takeBack | {} → {} | ends that; does nothing if it is not so |
 | close | {} → {} | ack then terminate child processes and exit |
 
 **The events of `input`.** They are what a person's hand does, in order, and the page hears of them as a browser's page does: `isTrusted`, with the button and the modifiers that are down, and a script that cancels one cancels what follows from it. Places are in CSS pixels of the viewport, to the nearest 1/64.
@@ -323,7 +325,7 @@ All but text and edit take `modifiers`, a list of "Shift", "Control", "Alt", "Me
 
 *Waiting.* `take` answers at once if something is kept. Otherwise it waits for at most `timeoutMs`, 0 to 60000, the session's time by default, and then answers `item` null, which is no error; so it does at once if nothing can come, without filters and with nothing under way, or without a page. The page goes on meanwhile, and where it goes by itself is followed, as in `wait`.
 
-Error codes: INVALID_REQUEST, DUPLICATE_ID, UNSUPPORTED, POLICY_DENIED, TLS_ERROR, NETWORK_ERROR, TIMEOUT, RESOURCE_LIMIT, NO_DOCUMENT, NO_HISTORY, INVALID_SELECTOR, STALE_NODE, NOT_INTERACTABLE, JS_EXCEPTION, SERIALIZATION, PROCESS_CRASH, INTERNAL. Codes are stable; messages human-readable and not parsed. Invalid input has no mutation; runtime errors may leave permitted prior side effects. External retries only by caller with new ID and knowledge of side effects.
+Error codes: INVALID_REQUEST, DUPLICATE_ID, UNSUPPORTED, POLICY_DENIED, TLS_ERROR, NETWORK_ERROR, TIMEOUT, RESOURCE_LIMIT, NO_DOCUMENT, NO_HISTORY, INVALID_SELECTOR, STALE_NODE, NOT_INTERACTABLE, JS_EXCEPTION, SERIALIZATION, PROCESS_CRASH, NO_HOST, HANDED_OVER, INTERNAL. Codes are stable; messages human-readable and not parsed. Invalid input has no mutation; runtime errors may leave permitted prior side effects. External retries only by caller with new ID and knowledge of side effects.
 
 ### 8.3 Internal protocol
 
@@ -353,6 +355,7 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 | `hide` | paint it no more |
 | `input` | a number that rises, the generation of the document that the user saw, and events: those of the command `input` (§8.2) |
 | `focus` | the view has the keyboard, or lost it; come to by Tab from before it or after it |
+| `done` | the user has done with a page that was handed over |
 | `answer` | what the user said to a dialog |
 
 | Flint to host | Says |
@@ -363,6 +366,7 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 | `float` | where the page has something that lies over it, such as the open list of a drop-down box, or that it is gone |
 | `unused` | the number of an input whose key neither the page nor its fields did anything with, so that the host may: a shortcut of its own. It goes to the host alone, and the program hears nothing of it |
 | `leave` | Tab went past the last thing in the page, or before the first: the focus is the host's to move |
+| `holder` | the page was handed to the host's user, or is the program's too again |
 | `copied` | text that the user copied or cut in a field |
 | `dialog` | script of the page asks its user something by `alert`, `confirm` or `prompt`: the text and whose it is; or that it does no more |
 | `ended` | that the host broke the view, and how |
@@ -374,6 +378,8 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 **Input.** The events are those of the command `input`, and do what they do there. The host says which editing command a key is, since systems differ. Input for the generation of a document that is not there any more is dropped.
 
 **Dialogs.** Script that calls `alert`, `confirm` or `prompt` waits for the host's answer. Where no host shows the page, or one that cannot show dialogs, the call returns at once as if the user had dismissed it, and the console says so. One that is open when nine tenths of a command's time are over is dismissed, so that the page can do what the command asks; so is one that the host leaves, and one of a page that is left. Input while a dialog is open is dropped, and no key or button is held after it. The text is the page's, and the host has to say whose it is: the message has the origin.
+
+**Who has the page.** In general both act, one whole act after the other: an application that embeds is both. `handOver` gives the page to the host's user alone. Then `navigate`, `back`, `forward`, `reload`, `click`, `type`, `key`, `input`, `scroll`, `importState`, `evaluate`, `screenshot`, `text`, `attribute` and `console` answer HANDED_OVER and do nothing: some would act under his hands, and the others could bring what he types. `info`, `query`, `queryAll`, `rect`, `wait`, `exportState`, `takeBack` and `close` go on, so that a program can wait with `wait` for what only a signed-in person's page has. A selector of `query`, `queryAll` or `wait` may then name an attribute's presence or, by `=`, its whole value, and nothing else of it, and never the attribute `value`; any other use of an attribute is HANDED_OVER. So no selector can find out letter by letter what was typed, though the page's own script copies it into an attribute, as some libraries of pages do. It ends by `takeBack`, by the host's `done`, by its `hide`, or with the view. Keys and buttons that are held are released for the page then, and as it is handed over. A program that has the page back gets, by `evaluate` for the value of a field that is still there or by `screenshot`, what the page has, and `exportState` has the cookies of a sign-in. So for a person who must type what the program is not to see, the host is another process than the program.
 
 **What a person types** is in no line of the protocol, no diagnostic, no error and no console entry that Flint writes of itself. It comes by the view and goes through the supervisor to the page. The page then holds it as a page does: its script can do with it what it will, and a program can read it there by the commands that read a page. It stays in the supervisor's memory until that is used again, and in the page's processes, the worker and the codec helper that shapes its text, as long as the page keeps it and until that memory is used again. None of these processes leaves a core dump, nor lets another program of the same user read its memory: each makes itself undumpable before it has anything, which the self-test checks. Flint does not guard it from a system that swaps, which writes memory to its disk, nor from the system's administrator, who can read all memory.
 
