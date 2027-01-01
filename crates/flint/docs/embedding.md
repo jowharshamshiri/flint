@@ -92,8 +92,9 @@ picture there.
 
 ## Ask what the page asks
 
-With `FLINT_VIEW_EVENT_DIALOG` the page's script waits for your user. Show `event.dialog->text` and, with it, `event.dialog->origin`: the words are the
-page's. Then call `flint_view_answer`. For `FLINT_VIEW_LEAVE_PAGE` the page wants its user asked before it is left. It has no text: ask in your own words.
+With `FLINT_VIEW_EVENT_DIALOG` the page's script waits for your user. Show `event.dialog->text` and, above it, `event.dialog->origin`: the words are the
+page's. Put the origin in the dialog, since not every desktop shows a window's title, and never cut it at its end, which is the part that says whose
+page it is. Then call `flint_view_answer`. For `FLINT_VIEW_LEAVE_PAGE` the page wants its user asked before it is left. It has no text: ask in your own words.
 
 If `event.dialog` is null the dialog is over without an answer, and you take it away. If your application has no dialogs, give `flint_view_show` false
 for them: then each is dismissed at once.
