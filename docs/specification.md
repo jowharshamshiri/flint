@@ -341,6 +341,7 @@ A `view` frame, from the supervisor to the worker, says where a host shows the p
 | `float` | where the page has something that lies over it, such as the open list of a drop-down box, or that it is gone |
 | `unused` | the number of an input whose key neither the page nor its fields did anything with, so that the host may: a shortcut of its own. It goes to the host alone, and the program hears nothing of it |
 | `leave` | Tab went past the last thing in the page, or before the first: the focus is the host's to move |
+| `caret` | where the insertion point is, for what the host's system shows beside it |
 | `holder` | the page was handed to the host's user, or is the program's too again |
 | `copied` | text that the user copied or cut in a field |
 | `dialog` | script of the page asks its user something by `alert`, `confirm` or `prompt`: the text and whose it is; or that it does no more |

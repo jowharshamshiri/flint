@@ -38,6 +38,9 @@ i.addEventListener('input', () => console.log('typed ' + i.value.length)); docum
     "/by-login": "<!doctype html><title>By login</title><body style='margin: 0; height: 300px' onclick=\"location = '/login'\">",
     "/forbids": "<!doctype html><title>Forbids</title><body style='margin: 0'><form action=/login><button style='position: absolute; left: 0; top: 0; width: 100px; height: 100px'>go</button></form>",
     "/heavy": "<!doctype html><title>Heavy</title><body onclick='let all = []; for (;;) all.push(new Array(1e6).fill(1))' style='height: 300px'>",
+    "/carets": """<!doctype html><title>Carets</title><style>body { margin: 0; height: 2000px } input { font: 20px/30px monospace; width: 200px; height: 30px; border: 0; padding: 0; margin: 0 }</style>
+<input id=a style="position: absolute; left: 10px; top: 20px"><input id=b readonly value=fixed style="position: absolute; left: 10px; top: 60px">
+<iframe style="position: absolute; left: 50px; top: 100px; width: 250px; height: 60px; border: 2px solid" srcdoc="<style>body { margin: 0 } input { font: 20px/30px monospace; width: 200px; height: 30px; border: 0; padding: 0; margin: 0 }</style><input value=abc style='position: absolute; left: 5px; top: 7px'>"></iframe>""",
     "/asks": """<!doctype html><title>Asks</title><body style="margin: 0"><div id=d style="height: 100px">d</div><script>window.said = []; d.onclick = () => said.push(['start'], alert('one\\r\\ntwo'), confirm('sure?'), prompt('who?', 'me'));</script>""",
     "/next": "<!doctype html><title>Next</title><script>window.first = [innerWidth, innerHeight, devicePixelRatio]</script><body style='background: #0a0'>",
     "/long": "<!doctype html><title>" + "x" * 1023 + "\U0001f600 and more</title><p>long",
@@ -133,7 +136,7 @@ class Host:
         # What a host keeps: the page's document, its picture, what floats, the pointer's shape, what was copied.
         self.page, self.picture, self.size, self.at, self.floats, self.shape, self.copied, self.over = None, None, None, None, None, None, None, None
         self.dialog = None
-        self.unused, self.left, self.holder = [], [], None
+        self.unused, self.left, self.holder, self.caret = [], [], None, None
         self.seen, self.rects, self.whole, self.before = 0, [], True, None
 
     def ask(self, method, **params):
@@ -197,6 +200,8 @@ class Host:
                     self.shape = value["shape"]
                 elif name == "copied":
                     self.copied = value["text"]
+                elif name == "caret":
+                    self.caret = value["at"]
                 elif name == "holder":
                     self.holder = value["host"]
                 elif name == "unused":
@@ -301,6 +306,7 @@ def shows(host):
     old = host.page["generation"]
     host.open("/next")
     check(host.page["generation"] != old and host.at_pixel(5, 5) == (0, 0xAA, 0) and host.picture[:2] == (600, 450), "the next document is shown in the same place", host.page)
+    check(host.until(lambda: host.shape == "default", 2), "and has not the last one's pointer", host.shape)
     check(host.ask("evaluate", source="() => first", args=[])["result"]["value"] == [400, 300, 1.5], "which its first script knows", None)
     check(host.ask("info")["result"]["viewport"] == {"width": 400, "height": 300}, "and so does the program", None)
     refused = host.ask("viewport", width=800, height=600)
@@ -646,6 +652,43 @@ def tells(host):
 tells.more = {"events": True}
 
 
+def carets(host):
+    """The host hears where the next letter goes, for what its system shows beside it."""
+    # A letter is 12 px wide.
+    at = lambda x, y: host.until(lambda: host.caret and host.caret["x"] == x and y <= host.caret["y"] and host.caret["y"] + host.caret["height"] <= y + 30 and host.caret["width"] in (1, 2) and host.caret["height"] >= 20, 5)
+    host.show()
+    host.open("/carets")
+    check(host.caret is None, "none without a field", host.caret)
+    host.do(*click(20, 30))
+    check(at(10, 20), "at the start of an empty one", host.caret)
+    for text in "abc":
+        host.do(*letter(text))
+    check(at(46, 20), "after what was typed", host.caret)
+    host.do({"type": "edit", "command": "selectAll"})
+    host.do({"type": "edit", "command": "selectBackward"})
+    check(at(34, 20), "at the end of what is selected", host.caret)
+    host.do({"type": "edit", "command": "moveEnd"})
+    check(at(46, 20), "and back", host.caret)
+    host.do({"type": "wheel", "x": 200, "y": 250, "dx": 0, "dy": 15})
+    check(at(46, 5), "where the page is scrolled to", host.caret)
+    host.do({"type": "wheel", "x": 200, "y": 250, "dx": 0, "dy": -15})
+    host.say({"focus": {"page": 0, "has": False}})
+    check(host.until(lambda: host.caret is None, 5), "none while the keys go elsewhere", host.caret)
+    host.say({"focus": {"page": 0, "has": True}})
+    check(at(46, 20), "but then again", host.caret)
+    host.do(*click(20, 70))
+    check(host.until(lambda: host.caret is None, 5), "none in a field that takes nothing", host.caret)
+    host.do(*click(60, 120), {"type": "edit", "command": "moveEnd"})
+    check(at(50 + 2 + 5 + 36, 100 + 2 + 7), "in a frame it is where that is on the page", host.caret)
+    host.open("/next")
+    check(host.until(lambda: host.caret is None, 5), "and none in the next document", host.caret)
+    host.open("/carets")
+    host.do(*click(20, 30))
+    check(at(10, 20), "there is one", host.caret)
+    host.ask("navigate", url=host.origin + "/cut")
+    check(host.until(lambda: host.caret is None, 5), "and none where no page came", host.caret)
+
+
 def halves(host):
     """An event that was begun is a whole line, whatever flint writes next."""
     # A full pipe has 16 pieces of 4 KiB at the most. Of lines that take three, four or five of them one at least is broken off then.
@@ -772,7 +815,7 @@ def timed(host):
     print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
 
 
-PARTS = [shows, types, typed, keys, hands, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
+PARTS = [shows, types, typed, keys, carets, hands, tells, halves, fails, asks, slow, loads, breaks, leaves, deaf, titles, timed]
 
 
 def main():
