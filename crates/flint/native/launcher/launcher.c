@@ -26,9 +26,9 @@
 // program, flint_worker, flint_network or flint_codec beside it, as an isolated child with the .in FIFO as its standard
 // input and the .out FIFO as its standard output. The supervisor opens the FIFOs through descriptor 5, says that
 // it has, and the launcher then closes its own ends and removes the names. A worker also has the other ends of 7 to 10,
-// as its descriptors 3 to 6, the packaged file of languages and time zones as 7, which it reads at places that it names, and with --view the
-// other end of 14 as 8: there is one worker at a time, and each finds the lines empty. They are pipes and not FIFOs since
-// the worker reads and writes them without waiting (RWF_NOWAIT), which Linux does for pipes alone. The supervisor asks the launcher to
+// as its descriptors 3 to 6, and with --view the other end of 14 as 8: there is one worker at a time, and each finds these pipes empty. They
+// are pipes and not FIFOs since the worker reads and writes them without waiting (RWF_NOWAIT), which Linux does for pipes alone. As its
+// descriptor 7 it has the packaged file of languages and time zones, which it reads at places that the file's index names. The supervisor asks the launcher to
 // terminate a generation when it retires it, or when the child breaks the protocol.
 //
 // Each child has no_new_privs, resource limits, no descriptor but its own three (a worker's eight, or nine with --view), and a seccomp filter. A worker
