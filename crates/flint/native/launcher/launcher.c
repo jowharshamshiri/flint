@@ -610,6 +610,14 @@ static int lines[MAX_PAGES][LINES][2];
 // Whether flint was started with a view: without one no worker gets the line for pictures.
 static bool views = false;
 
+// Lines that no worker has are as small as Linux gives a pipe beyond a user's share, and those of a worker as large as it gives any other: the
+// share (pipe-user-pages-soft) goes by size, and is that of all sessions of a user who is not root. Past it a pipe cannot be made larger, and
+// its line goes on as it is, with more and smaller reads and writes.
+static void size_lines(int page, int size) {
+  for (int i = 0; i < LINES; i++) (void)fcntl(lines[page][i][0], F_SETPIPE_SZ, size);
+}
+enum { IDLE_LINE = 8 * 1024, LENT_LINE = 64 * 1024 };
+
 // Empties the lines `page` of what an ended worker left in them. That is a page's, so nothing of it stays for the children to come, which start
 // as copies of the launcher. (splice to /dev/null would not do: it takes from a pipe that it can be read without waiting, as the worker does.)
 static bool drain_lines(int page) {
@@ -689,6 +697,10 @@ static const char *spawn_child(uint64_t generation, enum role role) {
     while (page < MAX_PAGES && taken[page]) page++;
     if (page == MAX_PAGES) return "every page's lines are taken";
     if (!drain_lines(page)) return "emptying the worker's lines";
+    for (int i = 0; i < MAX_PAGES; i++) {
+      if (!taken[i] && i != page) size_lines(i, IDLE_LINE);
+    }
+    size_lines(page, LENT_LINE);
   }
   char in[32], out[32];
   fifo_name(in, sizeof in, generation, "in");
@@ -1109,6 +1121,7 @@ int main(int argc, char **argv) {
       bool answers = i == 1 || i == 3;
       fds[count++] = lines[page][i][answers];
     }
+    size_lines(page, IDLE_LINE);
   }
   if (views) {
     fds[count++] = 3;

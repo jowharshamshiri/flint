@@ -18,11 +18,9 @@ static char answer[1024];
 
 // Asks the launcher for `op` of the generation, a digit: whether it did that; its answer stays in `answer`.
 static int asks(char generation, const char *op) {
-  static char id[2] = "a";
   static long count = 0;
   char request[256], number[24];
   size_t at = 0;
-  (void)id;
   long rest = ++count;
   size_t digits = 0;
   char reversed[24];
