@@ -181,7 +181,7 @@ line:
 | `shown` | A host shows the page ([The view](#the-view)) |
 | `holder` | `host` while the page is [handed over](#handing-the-page-over), and else `both` |
 | `url` | The page's address, null without a document |
-| `refused` | The origin that the page asked to go to and `allowOrigins` does not have, until the page's next document: where a sign-in goes by way of another site, this names it |
+| `refused` | The origin that the page asked to go to, or that a redirect of its navigation or yours went to, and that `allowOrigins` does not have; until the next document. Where a sign-in goes by way of another site, this names it |
 
 `pages` has one page, `"0"`, whose `opener` is null. An event may come before the answer to the command that made it, and never within one: a
 line with `event` is no answer. It says how things are and not each step to there. A program that does not read holds up nothing, and finds the
@@ -249,7 +249,7 @@ A selector may then ask of an attribute whether it is there, as in `[data-user]`
 (`^=`, `*=` and the like), a flag for its case, and the attribute `value` are `HANDED_OVER`, since many pages copy what is typed there.
 
 flint gives the program nothing of what is typed. A page's own script still can: where it copies what is typed into an attribute, its address
-(`info`), its storage (`exportState`) or a text that is shown (`rect` has its size), a program that looks for it finds it, by guesses of a whole
+(`info`, and the events), its storage (`exportState`) or a text that is shown (`rect` has its size), a program that looks for it finds it, by guesses of a whole
 value too. A page that does none of this tells nothing. So hand over a page only where its site is trusted with what the user types there.
 
 It ends with `takeBack`, when the host says `done` or `hide`, and with the view. After it the page is as the user left it, and a program can read
