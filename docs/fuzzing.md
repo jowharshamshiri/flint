@@ -60,7 +60,7 @@ The rattle cans whose code a target runs, beside Flint's crates:
 | Target | Cans |
 |---|---|
 | `parser` | hatch, ampersnake, nest |
-| `js` | diamondback, strike, mathcan, almanac, unicoil |
+| `js` | diamondback, strike, mathcan, almanac, sundial, unicoil, polyglot, collate, kink |
 | `css` | snip, forage, coral, squiggle, nest, hatch |
 | `dom` | nest, hatch, ampersnake, vertebra |
 | `url` | slither, forktongue, unicoil |
