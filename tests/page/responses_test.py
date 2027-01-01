@@ -293,7 +293,7 @@ def kinds(launcher, origin, other):
     session.go("/")
     before = len(ASKED)
     session.run("async o => { await (await fetch(o + '/open', {method: 'PUT', body: 'x'})).text(); await fetch(o + '/closed').catch(() => 0); }", other)
-    items = session.all()
+    items = session.all(300)
     check([(item["request"]["method"], path, item["body"]) for item, path in zip(items, paths(items))] == [("PUT", "open", b"other"), ("GET", "closed", b"other")]
           and ASKED[before][0] == "OPTIONS", "a preflight does not come, and what scripts may not read does", [(i["request"]["method"], i["request"]["url"]) for i in items])
     session.end()
