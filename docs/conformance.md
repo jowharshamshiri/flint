@@ -241,7 +241,6 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `resource-timing` | F06: performance.now | `performance.getEntriesByName` |
 | `file-reading` | F07: Blob | FileReader |
 | `pseudo-elements-in-script` | F07: APIs outside profile absent | `Event.pseudoTarget`, a CSSPseudoElement |
-| `page-events` | F12's list of events | BeforeUnloadEvent |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
 | `forms-outside-profile` | F12's list of input types | An input of the type `date` |
@@ -1031,7 +1030,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `font-loading` | the same | `document.fonts` |
 | `embedded-objects` | F14's frames | A document in an `object` element |
 | `forms-outside-profile` | F12's list of input types | An input of the type `image` |
-| `dialogs-and-print` | §2 Excluded: printing | `print`, `alert` and their kin |
+| `dialogs-and-print` | §2 Excluded: printing | `print` |
 | `url-credentials` | §12 S02: no URL userinfo | A fetch from a URL with a user name and a password |
 | `selectors-outside-profile` | F09's list of selectors | Cases that ask `:lang()` alone what a `meta` element's Content-Language is |
 | `printing` | §2 Excluded | Print reftests |
