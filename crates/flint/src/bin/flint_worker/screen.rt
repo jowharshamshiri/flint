@@ -1,0 +1,241 @@
+//! What the page's user sees of it (docs/specification.md §8.4): where the supervisor has it shown, the input that comes from there, and the
+//! pictures that go back, on a pipe of their own. The next picture is painted once the last was taken whole, so that a host that is slow gets
+//! fewer of them and no page waits for it.
+
+use crate::page::Page;
+use flint_paint::scale::Scale;
+use flint_webapi::hand::Copied;
+use flint_webapi::live::{self, Change, Floats, Live, Part};
+use flint_webapi::{hand, html_api, text};
+use flint_wire::input;
+use flint_wire::ipc::Frame;
+use flint_wire::pipe::now_ms;
+use flint_wire::text as json;
+use flint_wire::view::{self, Head, Layer, Place};
+use std::os::linux;
+use std::vec::Vec;
+
+/// The pipe that the pictures go to, which there is if flint was started with a view.
+pub const PICTURES: u32 = 7;
+
+const EINTR: isize = -4;
+const EAGAIN: isize = -11;
+
+/// The most of a title that is told, in UTF-16 units.
+const TITLE_UNITS: usize = 1024;
+
+/// The least time between two looks at whether the page changed, in milliseconds.
+const LOOK_MS: u64 = 16;
+
+#[derive(Drop)]
+pub struct Screen {
+    place: Option<Place>,
+    live: Live,
+    /// The last input that the page had done with.
+    input: u64,
+    /// The page may have changed since it was looked at, which was then.
+    stirred: bool,
+    looked: u64,
+    /// What the supervisor was told last of the page's title, and whether it has loaded.
+    told: Option<(Vec<u8>, bool)>,
+    /// What waits to be written, and how much of it was.
+    queue: Vec<u8>,
+    sent: usize,
+}
+
+impl Screen {
+    pub fn new() -> Screen {
+        Screen { place: None, live: Live::new(), input: 0, stirred: false, looked: 0, told: None, queue: Vec::new(), sent: 0 }
+    }
+
+    /// Does what a frame of the kind `view` says; None if it is none of schemas/ipc-v1.json.
+    #[unconfined]
+    pub fn take(&mut self, page: &mut Page, frame: &Frame) -> Option<()> {
+        let payload = frame.payload()?;
+        if payload.len() != 1 {
+            return None;
+        }
+        self.stirred = true;
+        if let Some(show) = payload.get("show") {
+            let (width, height) = (json::integer(show.get("width")?, 1, view::MOST.0 as u64)?, json::integer(show.get("height")?, 1, view::MOST.1 as u64)?);
+            let place = Place { width: width as u32, height: height as u32, scale: json::integer(show.get("parts")?, view::ONE as u64, 4 * view::ONE as u64)? as u32 };
+            place.pixels()?;
+            self.place = Some(place);
+            page.viewport = (place.width, place.height);
+            self.fit(page);
+            return Some(());
+        }
+        if payload.get("hide").is_some() {
+            self.place = None;
+            self.live = Live::new();
+            if let Some(agent) = &mut page.agent {
+                live::show(&mut agent.host, None);
+            }
+            return Some(());
+        }
+        let given = payload.get("input")?;
+        let number = json::counter_of(given.get("number")?)?;
+        let events = input::events_of(given.get("events")?)?;
+        for event in &events {
+            let Some(agent) = &mut page.agent else { break };
+            match hand::take(agent, event) {
+                Ok(Copied::Text(copied)) => self.say(b"copied", &text::utf8(&copied)),
+                Ok(Copied::Nothing | Copied::TooLong) => {}
+                Err(abrupt) => {
+                    page.end(abrupt);
+                }
+            }
+        }
+        self.input = number;
+        Some(())
+    }
+
+    /// Has the page be as large as the place that it is shown in.
+    fn fit(&mut self, page: &mut Page) {
+        if let (Some(place), Some(agent)) = (self.place, &mut page.agent) {
+            live::show(&mut agent.host, Some(((place.width, place.height), Scale::of(place.scale as i64))));
+        }
+    }
+
+    /// Notes that the page did something.
+    pub fn stir(&mut self) {
+        self.stirred = true;
+    }
+
+    /// Paints what changed, if the last picture is gone and it is time: in how many milliseconds it is to be asked again, at most `pause`.
+    #[unconfined]
+    pub fn look(&mut self, page: &mut Page, pause: u32) -> u32 {
+        if self.place.is_none() || !self.stirred || self.sent < self.queue.len() {
+            return pause;
+        }
+        let Some(now) = now_ms() else { return pause };
+        let wait = self.live.wait(now).max(LOOK_MS.saturating_sub(now.saturating_sub(self.looked)));
+        if wait > 0 {
+            return pause.min(u32::try_from(wait).unwrap_or(pause));
+        }
+        let held = page.agent.as_ref().map_or(true, |agent| agent.host.events.is_holding());
+        if held {
+            // What blocks its rendering comes, or is given up, by something that stirs it.
+            return pause;
+        }
+        if page.agent.as_ref().map_or(false, |agent| !agent.host.live) {
+            self.fit(page);
+        }
+        self.stirred = false;
+        self.looked = now;
+        let loaded = page.is_whole();
+        let generation = page.generation;
+        let Some(agent) = &mut page.agent else { return pause };
+        let title = html_api::title(&agent.host.nodes.dom, agent.host.page.document).unwrap_or(Vec::new());
+        let title = text::utf8(title.get(..TITLE_UNITS).unwrap_or(&title));
+        if self.told.as_ref() != Some(&(title.clone(), loaded)) {
+            let mut words = json::Text::new();
+            words.raw(b"{\"page\":{\"title\":");
+            words.string(&title);
+            words.raw(b",\"loaded\":");
+            words.boolean(loaded);
+            words.raw(b"}}");
+            self.put(view::words(&words.bytes));
+            self.told = Some((title, loaded));
+        }
+        // What could not be painted is not tried again until something else changes; a page that cannot be shown ends as it does without a view.
+        if let Ok(Some(change)) = self.live.next(&mut agent.host, now) {
+            self.tell(generation, change);
+        }
+        self.flush();
+        pause
+    }
+
+    fn put(&mut self, framed: Option<Vec<u8>>) {
+        if let Some(framed) = framed {
+            self.queue.extend_from_slice(&framed);
+        }
+    }
+
+    /// Words of one member, a text.
+    fn say(&mut self, name: &[u8], value: &[u8]) {
+        let mut words = json::Text::new();
+        words.raw(b"{");
+        words.key(name);
+        words.string(value);
+        words.raw(b"}");
+        self.put(view::words(&words.bytes));
+    }
+
+    fn tell(&mut self, generation: u64, change: Change) {
+        if let Some(part) = &change.page {
+            self.show(generation, Layer::Page, part);
+        }
+        match &change.floats {
+            Some(Floats::Gone) => self.put(view::words(b"{\"float\":null}")),
+            Some(Floats::At { x, y, part }) => {
+                // Its place comes before its picture, which a host shows there.
+                let mut words = json::Text::new();
+                words.raw(b"{\"float\":{\"x\":");
+                flint_automation::result::push_signed(&mut words, *x);
+                words.raw(b",\"y\":");
+                flint_automation::result::push_signed(&mut words, *y);
+                words.raw(b"}}");
+                self.put(view::words(&words.bytes));
+                if let Some(part) = part {
+                    self.show(generation, Layer::Float, part);
+                }
+            }
+            None => {}
+        }
+        if let Some(shape) = change.shape {
+            self.say(b"cursor", shape);
+        }
+    }
+
+    /// A rectangle of a picture, in as many frames as it takes.
+    fn show(&mut self, generation: u64, layer: Layer, part: &Part) {
+        let short = |length: usize| -> u32 { u32::try_from(length).unwrap_or(0) };
+        let (width, height) = (short(part.width), short(part.height));
+        let row = part.width.saturating_mul(4);
+        for (first, rows) in view::parts((width, height)) {
+            let head = Head {
+                page: 0,
+                generation,
+                layer,
+                is_last: first.saturating_add(rows) >= height,
+                input: self.input,
+                whole: (short(part.whole.0), short(part.whole.1)),
+                at: (short(part.x), short(part.y).saturating_add(first)),
+                size: (width, rows),
+            };
+            let from = row.saturating_mul(first as usize);
+            let pixels = part.pixels.get(from..from.saturating_add(row.saturating_mul(rows as usize))).unwrap_or(&[]);
+            self.put(head.frame(pixels));
+        }
+    }
+
+    /// Whether something waits for room in the pipe.
+    pub fn waits(&self) -> bool {
+        self.sent < self.queue.len()
+    }
+
+    /// Writes what there is room for; once nobody takes it any more, nothing is kept.
+    #[unconfined]
+    pub fn flush(&mut self) {
+        while let Some(rest) = self.queue.get(self.sent..) {
+            if rest.len() == 0 {
+                break;
+            }
+            let written = linux::write(PICTURES, rest);
+            if written == EINTR {
+                continue;
+            }
+            if written == EAGAIN {
+                return;
+            }
+            if written <= 0 || written as usize > rest.len() {
+                self.place = None;
+                break;
+            }
+            self.sent = self.sent.saturating_add(written as usize);
+        }
+        self.queue = Vec::new();
+        self.sent = 0;
+    }
+}

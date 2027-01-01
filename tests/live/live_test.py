@@ -16,6 +16,10 @@ import sys
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 
+# Descriptors 3 and 4 are for what is started: were they free, Python would put the pipe there that it learns of a failed start by.
+while os.open(os.devnull, os.O_RDONLY) < 5:
+    pass
+
 W, H = 400, 300
 SELECTED = (0xB4, 0xD5, 0xFE)
 AT = (0x19, 0x67, 0xD2)
@@ -60,7 +64,7 @@ def shown(name, html, steps, scale=100, view=(W, H)):
     cases, codec, font = sys.argv[1:4]
     jobs, answers = os.pipe(), os.pipe()
     helper = subprocess.Popen([codec, os.path.dirname(font)], stdin=jobs[0], stdout=answers[1], stderr=subprocess.DEVNULL)
-    place = lambda: (os.dup2(jobs[1], 13), os.dup2(answers[0], 14), os.dup2(13, 3), os.dup2(14, 4))
+    place = lambda: (os.dup2(jobs[1], 3), os.dup2(answers[0], 4))
     page = subprocess.Popen([cases], stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=place, pass_fds=(3, 4, *jobs, *answers))
     for end in (*jobs, *answers):
         os.close(end)

@@ -1,0 +1,332 @@
+//! The view (docs/specification.md §8.4): between the host, which shows the page and is trusted with what its user does, and the page's worker,
+//! which is trusted with nothing. Each frame of either is checked here before it goes on. A picture gets the page's number and its document's
+//! generation here, so that a page cannot give its own out as another's, and the host is told whose document that is before the first picture
+//! of it.
+
+use crate::os::{self, Read, Written};
+use flint_wire::frame::{Frames, frame};
+use flint_wire::text::{self, Text};
+use flint_wire::view::{self, Layer, Place, Said};
+use jaws::{Kind, Value};
+use std::collections::VecDeque;
+use std::vec::Vec;
+
+/// How many bytes may wait for the host before the worker's pictures are no longer read, which then paints none.
+const MAX_BACKLOG: usize = 1024 * 1024;
+
+/// The session's own page.
+const PAGE: u32 = 0;
+
+/// The longest text that is copied, and the longest title, in bytes.
+const COPIED_BYTES: usize = 1024 * 1024;
+const TITLE_BYTES: usize = 4096;
+
+/// The shapes that CSS names for the pointer (CSS UI 4 §5.1.1).
+const SHAPES: [&str; 36] = ["auto", "default", "none", "context-menu", "help", "pointer", "progress", "wait", "cell", "crosshair", "text", "vertical-text",
+    "alias", "copy", "move", "no-drop", "not-allowed", "grab", "grabbing", "e-resize", "n-resize", "ne-resize", "nw-resize", "s-resize", "se-resize",
+    "sw-resize", "w-resize", "ew-resize", "ns-resize", "nesw-resize", "nwse-resize", "col-resize", "row-resize", "all-scroll", "zoom-in", "zoom-out"];
+
+/// What a document is, as the host is told.
+#[derive(Clone, PartialEq, Drop)]
+pub struct Document {
+    pub generation: u64,
+    pub url: Vec<u8>,
+    pub origin: Vec<u8>,
+    /// It came by HTTPS, or from the computer itself.
+    pub secure: bool,
+}
+
+/// How the page is, as the host was told last.
+#[derive(Clone, PartialEq, Drop)]
+struct Told {
+    document: Document,
+    title: Vec<u8>,
+    loaded: bool,
+}
+
+/// What the host asks of the page's worker: the payload of a frame of the kind `view`.
+pub type Words = Vec<u8>;
+
+#[derive(Drop)]
+pub struct View {
+    /// What came of a frame of the host's, and of the worker's.
+    host: Frames,
+    worker: Frames,
+    place: Option<Place>,
+    document: Option<Document>,
+    title: Vec<u8>,
+    loaded: bool,
+    told: Option<Told>,
+    /// Something floats over the page, as the host was told.
+    floats: bool,
+    /// What waits for the host, and how much of the first was written.
+    queue: VecDeque<Vec<u8>>,
+    sent: usize,
+    waiting: usize,
+    /// The host broke the view: what waits is written, and nothing more is taken from either.
+    over: bool,
+    /// It takes nothing any more.
+    gone: bool,
+}
+
+impl View {
+    pub fn new() -> View {
+        View {
+            host: Frames::new(), worker: Frames::new(), place: None, document: None, title: Vec::new(), loaded: false, told: None, floats: false,
+            queue: VecDeque::new(), sent: 0, waiting: 0, over: false, gone: false,
+        }
+    }
+
+    /// Whether the host is heard, the worker's pictures are taken, and something waits for the host.
+    pub fn hears(&self) -> bool {
+        !self.over
+    }
+
+    pub fn takes(&self) -> bool {
+        !self.over && self.waiting <= MAX_BACKLOG
+    }
+
+    pub fn waits(&self) -> bool {
+        !self.gone && self.waiting > 0
+    }
+
+    /// A host shows the page.
+    pub fn shows(&self) -> bool {
+        self.place.is_some()
+    }
+
+    fn put(&mut self, framed: Option<Vec<u8>>) {
+        if let (Some(framed), false) = (framed, self.gone) {
+            self.waiting = self.waiting.saturating_add(framed.len());
+            self.queue.push_back(framed);
+        }
+    }
+
+    /// Ends the view, and says why in its last frame.
+    fn end(&mut self, why: &[u8]) -> Option<Words> {
+        let mut words = Text::new();
+        words.raw(b"{\"ended\":{\"reason\":");
+        words.string(why);
+        words.raw(b"}}");
+        self.put(view::words(&words.bytes));
+        self.over = true;
+        self.place.take().map(|_| b"{\"hide\":{}}".to_vec())
+    }
+
+    /// Writes what the host takes.
+    #[unconfined]
+    pub fn flush(&mut self) {
+        while let Some(first) = self.queue.front() {
+            let rest = first.get(self.sent..).unwrap_or(&[]);
+            if rest.len() == 0 {
+                self.queue.pop_front();
+                self.sent = 0;
+                continue;
+            }
+            match os::write_some(os::VIEW_OUTPUT, rest) {
+                Written::Bytes(count) => {
+                    self.sent = self.sent.saturating_add(count);
+                    self.waiting = self.waiting.saturating_sub(count);
+                }
+                Written::Full => return,
+                Written::Gone => {
+                    self.gone = true;
+                    self.queue = VecDeque::new();
+                    self.waiting = 0;
+                    self.sent = 0;
+                }
+            }
+        }
+    }
+
+    /// Reads what the host says: what the worker is to be told of it, in order.
+    #[unconfined]
+    pub fn hear(&mut self) -> Vec<Words> {
+        let mut out: Vec<Words> = Vec::new();
+        let mut buffer = [0u8; 65536];
+        let refused = match os::read(os::VIEW_INPUT, &mut buffer) {
+            Read::Nothing => return out,
+            Read::Bytes(count) => if self.host.push(&buffer[..count]) { None } else { Some(b"a frame is longer than 16 MiB, or has no byte".as_slice()) },
+            Read::End | Read::Failed => Some(b"the host ended its stream".as_slice()),
+        };
+        while let Some(body) = self.host.next() {
+            match view::said(&body) {
+                Some(said) => if let Some(words) = self.act(said) {
+                    out.push(words);
+                },
+                None => {
+                    out.extend(self.end(b"a frame is none of schemas/view-v1.json"));
+                    return out;
+                }
+            }
+        }
+        if let Some(why) = refused {
+            out.extend(self.end(why));
+        }
+        out
+    }
+
+    fn act(&mut self, said: Said) -> Option<Words> {
+        match said {
+            Said::Show { page: PAGE, place } => {
+                let words = view::show(&place);
+                self.place = Some(place);
+                self.tell();
+                Some(words)
+            }
+            Said::Hide { page: PAGE } => {
+                self.place = None;
+                self.told = None;
+                self.floats = false;
+                Some(b"{\"hide\":{}}".to_vec())
+            }
+            // What the user did to a document that is not there any more is for no other.
+            Said::Input { page: PAGE, number, generation, events } => {
+                let is_seen = self.place.is_some() && self.document.as_ref().map_or(false, |document| document.generation == generation);
+                if is_seen { Some(view::input(number, &events)) } else { None }
+            }
+            // A page that is not there, as one that closed as the host spoke of it.
+            _ => None,
+        }
+    }
+
+    /// The worker has another document, or none: what of the last one's is not whole is nothing. Where it is to be shown.
+    pub fn enter(&mut self, document: Option<Document>) -> Option<Words> {
+        self.worker = Frames::new();
+        self.title = Vec::new();
+        self.loaded = false;
+        self.document = document;
+        if self.floats {
+            self.floats = false;
+            self.put(view::words(b"{\"float\":{\"page\":0,\"at\":null}}"));
+        }
+        self.tell();
+        self.place.as_ref().map(view::show)
+    }
+
+    /// Tells the host how the page is, if that is other than it was told.
+    fn tell(&mut self) {
+        let (Some(document), true) = (&self.document, self.place.is_some()) else { return };
+        let now = Told { document: document.clone(), title: self.title.clone(), loaded: self.loaded };
+        if self.told.as_ref() == Some(&now) {
+            return;
+        }
+        let mut words = Text::new();
+        words.raw(b"{\"page\":{\"page\":0,\"generation\":");
+        words.counter(now.document.generation);
+        words.raw(b",\"url\":");
+        words.string(&now.document.url);
+        words.raw(b",\"origin\":");
+        words.string(&now.document.origin);
+        words.raw(b",\"secure\":");
+        words.boolean(now.document.secure);
+        words.raw(b",\"loaded\":");
+        words.boolean(now.loaded);
+        words.raw(b",\"title\":");
+        words.string(&now.title);
+        words.raw(b"}}");
+        self.put(view::words(&words.bytes));
+        self.told = Some(now);
+    }
+
+    /// Reads what the worker made for the user: false if it is none of what it may say.
+    #[unconfined]
+    pub fn take(&mut self) -> bool {
+        let mut buffer = [0u8; 65536];
+        match os::read(os::PAGE_PICTURES, &mut buffer) {
+            Read::Nothing => return true,
+            Read::Bytes(count) => if !self.worker.push(&buffer[..count]) {
+                return false;
+            },
+            Read::End | Read::Failed => return false,
+        }
+        while let Some(body) = self.worker.next() {
+            let passed = match body.first() {
+                Some(&view::PICTURE) => self.pass(body),
+                Some(&view::WORDS) => self.words(&body),
+                _ => None,
+            };
+            if passed.is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Passes a picture on, if it is one of the document that there is, as large as the host shows it.
+    fn pass(&mut self, body: Vec<u8>) -> Option<()> {
+        let (head, _) = view::picture(&body)?;
+        let generation = self.document.as_ref()?.generation;
+        if head.generation != generation {
+            return None;
+        }
+        // One that was painted before the host said another size, or that it shows the page no more, is for nobody.
+        let Some(place) = self.place else { return Some(()) };
+        if head.layer == Layer::Page && place.pixels() != Some(head.whole) {
+            return Some(());
+        }
+        self.put(frame(&view::stamped(body, PAGE, generation)));
+        Some(())
+    }
+
+    fn words(&mut self, body: &[u8]) -> Option<()> {
+        let document = text::read(body.get(1..)?).ok()?;
+        let root = document.root();
+        if root.kind() != Kind::Object || root.len() != 1 {
+            return None;
+        }
+        if let Some(page) = root.get("page") {
+            let title = page.get("title")?.as_str()?;
+            if title.len() > TITLE_BYTES {
+                return None;
+            }
+            self.title = title.as_bytes().to_vec();
+            self.loaded = page.get("loaded")?.as_bool()?;
+            self.tell();
+            return Some(());
+        }
+        let mut out = Text::new();
+        if let Some(shape) = root.get("cursor") {
+            let shape = shape.as_str().filter(|shape| SHAPES.contains(shape))?;
+            out.raw(b"{\"cursor\":{\"page\":0,\"shape\":");
+            out.string(shape.as_bytes());
+        } else if let Some(copied) = root.get("copied") {
+            let copied = copied.as_str().filter(|copied| copied.len() <= COPIED_BYTES)?;
+            out.raw(b"{\"copied\":{\"page\":0,\"text\":");
+            out.string(copied.as_bytes());
+        } else {
+            let float = root.get("float")?;
+            out.raw(b"{\"float\":{\"page\":0,\"at\":");
+            self.floats = float.kind() != Kind::Null;
+            if self.floats {
+                push_place(&mut out, float)?;
+            } else {
+                out.raw(b"null");
+            }
+        }
+        out.raw(b"}}");
+        if self.place.is_some() {
+            self.put(view::words(&out.bytes));
+        }
+        Some(())
+    }
+}
+
+/// `{"x","y"}`: where something floats, in CSS pixels, no farther than a page reaches.
+fn push_place(out: &mut Text, float: Value<'_>) -> Option<()> {
+    let along = |name: &str| -> Option<i64> { text::signed(float.get(name)?, -1_000_000, 1_000_000) };
+    let (x, y) = (along("x")?, along("y")?);
+    out.raw(b"{\"x\":");
+    push_signed(out, x);
+    out.raw(b",\"y\":");
+    push_signed(out, y);
+    out.raw(b"}");
+    Some(())
+}
+
+fn push_signed(out: &mut Text, value: i64) {
+    if value < 0 {
+        out.raw(b"-");
+    }
+    out.number(value.unsigned_abs());
+}

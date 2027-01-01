@@ -1,0 +1,340 @@
+"""A host that shows a page, through `flint run --view` (docs/specification.md §8.4, T10): what it gets of the page, and what the page gets of its
+user. The host here is this driver, which has the two streams and nothing else of Flint's.
+
+    view_test.py FLINT [PART...]
+"""
+
+import base64
+import http.server
+import json
+import os
+import select
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from commands_test import FAILURES, check, launcher_of  # noqa: E402
+
+# Descriptors 3 and 4 are for what is started: were they free, Python would put the pipe there that it learns of a failed start by.
+while os.open(os.devnull, os.O_RDONLY) < 5:
+    pass
+
+PAGES = {
+    "/form": """<!doctype html><title>Sign in</title><style>body { margin: 0; font: 20px/30px monospace } input, select { position: absolute; left: 10px; width: 200px; height: 30px; border: 0; padding: 0; margin: 0; font: inherit; background: #eee; outline: 0 }</style>
+<input id=i style="top: 10px"><select style="top: 60px"><option>one<option>two</select><div style="position: absolute; top: 200px; width: 50px; height: 50px; background: #00f; cursor: crosshair" onclick="document.title = 'Clicked'; style.background = '#0f0'"></div>""",
+    "/next": "<!doctype html><title>Next</title><body style='background: #0a0'>",
+    "/busy": "<!doctype html><title>Busy</title><body style='margin: 0'><div id=d style='height: 2000px'></div><script>let n = 0; (function step() { d.style.background = `rgb(${++n % 256}, 0, 0)`; requestAnimationFrame(step); })()</script>",
+}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = PAGES.get(self.path, "").encode()
+        self.send_response(200 if body else 404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def pixels_of(png):
+    """The rows of a PNG of 8 bits a channel, as RGBA."""
+    at, data = 8, b""
+    while at < len(png):
+        length, kind = struct.unpack(">I4s", png[at:at + 8])
+        part = png[at + 8:at + 8 + length]
+        if kind == b"IHDR":
+            width, height, _, color = struct.unpack(">IIBB", part[:10])
+        elif kind == b"IDAT":
+            data += part
+        at += 12 + length
+    size = {2: 3, 6: 4}[color]
+    data, row, out = zlib.decompress(data), bytearray(width * size), bytearray()
+    for y in range(height):
+        start = y * (width * size + 1)
+        how, line = data[start], bytearray(data[start + 1:start + 1 + width * size])
+        for x in range(len(line)):
+            left, up, corner = line[x - size] if x >= size else 0, row[x], row[x - size] if x >= size else 0
+            if how == 1:
+                line[x] = (line[x] + left) & 255
+            elif how == 2:
+                line[x] = (line[x] + up) & 255
+            elif how == 3:
+                line[x] = (line[x] + (left + up) // 2) & 255
+            elif how == 4:
+                near = min((abs(up - corner), 0, left), (abs(left - corner), 1, up), (abs(left + up - 2 * corner), 2, corner))[2]
+                line[x] = (line[x] + near) & 255
+        row = line
+        out += line if size == 4 else b"".join(bytes(line[x:x + 3]) + b"\xff" for x in range(0, len(line), 3))
+    return width, height, bytes(out)
+
+
+class Host:
+    """A session's program and its host in one. The view's ends are `to` and `of`."""
+
+    def __init__(self, launcher, origin, folder):
+        config = os.path.join(folder, "flint.json")
+        with open(config, "w", encoding="utf-8") as out:
+            json.dump({"version": 1, "allowOrigins": [origin], "timeoutMs": 10000}, out)
+        theirs, self.to = os.pipe()
+        self.of, ours = os.pipe()
+        place = lambda: (os.dup2(theirs, 3), os.dup2(ours, 4))
+        self.process = subprocess.Popen([launcher, "run", "--config", config, "--view"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        preexec_fn=place, pass_fds=(3, 4, theirs, ours), env={})
+        os.close(theirs)
+        os.close(ours)
+        self.origin, self.count, self.number = origin, 0, 0
+        self.ready = json.loads(self.process.stdout.readline())
+        self.unread, self.ended = b"", False
+        # What a host keeps: the page's document, its picture, what floats, the pointer's shape, what was copied.
+        self.page, self.picture, self.size, self.at, self.floats, self.shape, self.copied, self.over = None, None, None, None, None, None, None, None
+        self.seen, self.rects, self.whole, self.before = 0, [], True, None
+
+    def ask(self, method, **params):
+        self.count += 1
+        request = {"id": str(self.count), "method": method, "params": params}
+        self.process.stdin.write(json.dumps(request).encode() + b"\n")
+        self.process.stdin.flush()
+        return json.loads(self.process.stdout.readline())
+
+    def say(self, words, kind=1):
+        body = bytes([kind]) + (words if isinstance(words, bytes) else json.dumps(words).encode())
+        os.write(self.to, struct.pack(">I", len(body)) + body)
+
+    def show(self, width=400, height=300, scale=1, page=0):
+        self.say({"show": {"page": page, "width": width, "height": height, "scale": scale}})
+
+    def do(self, *events, generation=None):
+        self.number += 1
+        self.say({"input": {"page": 0, "number": str(self.number), "generation": generation or self.page["generation"], "events": list(events)}})
+        return self.number
+
+    def take(self, wait):
+        """Takes what came within `wait` seconds: whether anything did."""
+        if not select.select([self.of], [], [], wait)[0]:
+            return False
+        got = os.read(self.of, 1 << 20)
+        self.ended = self.ended or not got
+        self.unread += got
+        while len(self.unread) >= 4 and len(self.unread) >= 4 + struct.unpack(">I", self.unread[:4])[0]:
+            length = struct.unpack(">I", self.unread[:4])[0]
+            self.frame(self.unread[4:4 + length])
+            self.unread = self.unread[4 + length:]
+        return bool(got)
+
+    def frame(self, body):
+        if body[0] == 1:
+            words = json.loads(body[1:])
+            for name, value in words.items():
+                if name == "page":
+                    self.page = value
+                elif name == "float":
+                    self.at = value["at"]
+                    self.floats = self.floats if self.at else None
+                elif name == "cursor":
+                    self.shape = value["shape"]
+                elif name == "copied":
+                    self.copied = value["text"]
+                elif name == "ended":
+                    self.over = value["reason"]
+                else:
+                    raise ValueError(name)
+            return
+        page, generation, layer, last, number, width, height, x, y, w, h, later = struct.unpack(">IQBBQIIIIIIQ", body[1:55])
+        # The document that it is of was told before.
+        check(body[0] == 2 and page == 0 and later == 0 and self.page and str(generation) == self.page["generation"], "a picture is of the document that was told last", (page, generation, self.page))
+        pixels = body[55:]
+        check(len(pixels) == w * h * 4, "with a pixel for each of its rectangle's", len(pixels))
+        old = self.picture if layer == 0 else self.floats
+        if old is None or old[:2] != (width, height):
+            check((x, width) == (0, w) and y == 0, "the first of a size is the whole", (x, y, w, h))
+            old = (width, height, bytearray(width * height * 4))
+        for row in range(h):
+            start = ((y + row) * width + x) * 4
+            old[2][start:start + w * 4] = pixels[row * w * 4:(row + 1) * w * 4]
+        if layer == 0:
+            self.picture = old
+            self.rects.append((x, y, w, h))
+            if last:
+                self.seen = number
+        else:
+            self.floats = old
+
+    def until(self, done, seconds=10):
+        """Takes what comes until something is so: whether it became so."""
+        end = time.monotonic() + seconds
+        while not done():
+            if self.ended or time.monotonic() > end:
+                return False
+            self.take(min(0.25, max(0, end - time.monotonic())))
+        return True
+
+    def quiet(self):
+        """Takes all that comes, until nothing has for a while."""
+        while self.take(0.3):
+            pass
+
+    def open(self, path):
+        answer = self.ask("navigate", url=self.origin + path)
+        check(answer["ok"], f"{path} opens", answer)
+        check(self.until(lambda: self.page and self.page["url"].endswith(path) and self.page["loaded"]), f"the host is told of {path}", self.page)
+        self.quiet()
+
+    def same(self, what):
+        """The host has the same as a program that looks."""
+        self.quiet()
+        shot = self.ask("screenshot")["result"]
+        width, height, pixels = pixels_of(base64.b64decode(shot["base64"]))
+        good = self.picture and self.picture[:2] == (width, height) and bytes(self.picture[2]) == pixels
+        check(good, what, (self.picture and self.picture[:2], (width, height)))
+
+    def at_pixel(self, x, y):
+        start = (y * self.picture[0] + x) * 4
+        return tuple(self.picture[2][start:start + 3])
+
+    def close(self):
+        answer = self.ask("close")
+        check(answer["ok"] and self.process.wait(10) == 0, "flint ends with 0", (answer, self.process.poll(), self.process.stderr.read()[-300:]))
+        check(self.until(lambda: self.ended), "and its stream to the host ends", None)
+        os.close(self.to)
+        os.close(self.of)
+
+
+def click(x, y):
+    return [{"type": "move", "x": x, "y": y}, {"type": "down", "x": x, "y": y, "button": "left"}, {"type": "up", "x": x, "y": y, "button": "left"}]
+
+
+def letter(text):
+    return [{"type": "keyDown", "key": text, "text": text}, {"type": "keyUp", "key": text}]
+
+
+def shows(host):
+    host.show()
+    check(not host.take(0.5), "without a document there is nothing to show", host.page)
+    host.open("/form")
+    check(host.page == {"page": 0, "generation": host.page["generation"], "url": host.origin + "/form", "origin": host.origin, "secure": True, "loaded": True, "title": "Sign in"}, "a host is told whose page it is", host.page)
+    host.same("the host has the page's pixels")
+    host.rects.clear()
+    seen = host.do(*click(20, 220))
+    check(host.until(lambda: host.seen >= seen and host.page["title"] == "Clicked"), "what the user does changes the page, and its title", (host.seen, host.page))
+    check(host.at_pixel(20, 220) == (0, 255, 0) and host.rects == [(0, 200, 50, 50)], "only what changed is sent", host.rects)
+    check(host.shape == "crosshair", "and the pointer has the page's shape", host.shape)
+    host.same("still the same")
+    host.show(500, 200)
+    check(host.until(lambda: host.picture[:2] == (500, 200)), "another size has another picture", host.picture[:2])
+    check(host.ask("evaluate", source="() => [innerWidth, innerHeight, devicePixelRatio]", args=[])["result"]["value"] == [500, 200, 1], "which the page has too", None)
+    host.show(400, 300, 1.5)
+    check(host.until(lambda: host.picture[:2] == (600, 450)), "and another scale", host.picture[:2])
+    check(host.ask("evaluate", source="() => devicePixelRatio", args=[])["result"]["value"] == 1.5, "of which it knows", None)
+    old = host.page["generation"]
+    host.open("/next")
+    check(host.page["generation"] != old and host.at_pixel(5, 5) == (0, 0xAA, 0) and host.picture[:2] == (600, 450), "the next document is shown in the same place", host.page)
+    host.do(*click(20, 220), generation=old)
+    host.say({"hide": {"page": 0}})
+    host.quiet()
+    host.rects.clear()
+    host.ask("evaluate", source="() => { document.body.style.background = '#00f' }", args=[])
+    host.quiet()
+    check(host.rects == [], "what is hidden is painted no more", host.rects)
+    host.show()
+    check(host.until(lambda: host.picture[:2] == (400, 300)) and host.at_pixel(5, 5) == (0, 0, 255), "and comes back as it is then", host.picture[:2])
+
+
+def types(host):
+    host.show()
+    host.open("/form")
+    host.do(*click(20, 20))
+    for text in "secret":
+        seen = host.do(*letter(text))
+    check(host.until(lambda: host.seen >= seen), "each letter is seen", host.seen)
+    check(host.ask("evaluate", source="() => i.value", args=[])["result"]["value"] == "secret", "and is in the field", None)
+    host.do({"type": "edit", "command": "selectAll"}, {"type": "edit", "command": "copy"})
+    check(host.until(lambda: host.copied == "secret"), "what is copied goes to the host", host.copied)
+    host.do(*click(20, 70))
+    check(host.until(lambda: host.at and host.floats), "a list opens over the page", host.at)
+    check(host.at == {"x": 10, "y": 90} and host.floats[0] == 200, "with its place, and a picture of its own", (host.at, host.floats and host.floats[:2]))
+    host.do(*click(20, 20))
+    check(host.until(lambda: host.at is None), "and closes", host.at)
+    host.do(*click(20, 70))
+    check(host.until(lambda: host.at and host.floats), "one that is open", host.at)
+    host.open("/next")
+    check(host.at is None, "goes with its page", host.at)
+
+
+def slow(host):
+    """A host that does not read holds up neither the page nor the program, and then gets the newest picture."""
+    host.show(1280, 720, 2)
+    host.ask("navigate", url=host.origin + "/busy")
+    time.sleep(1.5)
+    began = time.monotonic()
+    first = host.ask("evaluate", source="() => n", args=[])["result"]["value"]
+    time.sleep(0.5)
+    second = host.ask("evaluate", source="() => n", args=[])["result"]["value"]
+    check(second > first and time.monotonic() - began < 4, "the page goes on, and the program is answered", (first, second, time.monotonic() - began))
+    check(host.until(lambda: host.picture is not None and host.seen == 0 and len(host.rects) > 8), "the host gets pictures once it reads", len(host.rects))
+
+
+def breaks(host):
+    host.show()
+    host.open("/form")
+    host.say({"show": {"page": 0, "width": 0, "height": 10, "scale": 1}})
+    check(host.until(lambda: host.over), "a host that says what is none of the view's ends it, and is told", host.over)
+    check(host.until(lambda: True) and host.ask("evaluate", source="() => document.title", args=[])["result"]["value"] == "Sign in", "the session and its page go on", None)
+    host.rects.clear()
+    host.ask("evaluate", source="() => { document.body.style.background = '#00f' }", args=[])
+    host.quiet()
+    check(host.rects == [], "and nothing more comes", host.rects)
+
+
+def timed(host):
+    """How long it takes from a key to the picture that has it: told, and held to no time."""
+    host.show(1280, 720)
+    host.open("/form")
+    host.do(*click(20, 20))
+    host.quiet()
+    times = []
+    for text in "abcdefghijklmno":
+        began = time.monotonic()
+        seen = host.do(*letter(text))
+        check(host.until(lambda: host.seen >= seen), "a letter is seen", None)
+        times.append((time.monotonic() - began) * 1000)
+        host.quiet()
+    print(f"from a key to the host's picture at 1280 x 720: median {statistics.median(times):.1f} ms, from {min(times):.1f} to {max(times):.1f}")
+
+
+PARTS = [shows, types, slow, breaks, timed]
+
+
+def main():
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    origin = f"http://127.0.0.1:{server.server_address[1]}"
+    for part in PARTS:
+        if len(sys.argv) > 2 and part.__name__ not in sys.argv[2:]:
+            continue
+        with tempfile.TemporaryDirectory() as folder:
+            host = Host(launcher_of(sys.argv[1]), origin, folder)
+            try:
+                check(host.ready.get("event") == "ready", "flint is ready", host.ready)
+                part(host)
+                host.close()
+            except Exception as error:
+                check(False, f"{part.__name__} went to its end", repr(error))
+                host.process.kill()
+                print(host.process.stderr.read()[-600:].decode(errors="replace"))
+        print(f"{part.__name__} ran")
+    print(f"{len(FAILURES)} failures")
+    return 1 if FAILURES else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
