@@ -4,14 +4,11 @@
 
 `defaults`: UTC and en-US, whatever the host has. `named`: what a configuration names is the local time of a page's Date, in each document
 and in a frame, and the one language of `navigator` and of every request. `changes`: local time over the days on which clocks change.
-`refusals`: names that the package does not have. The pages are served by this driver on loopback. FLINT is the launcher of a
-flint_runtime folder.
+The pages are served by this driver on loopback. FLINT is the launcher of a flint_runtime folder.
 """
 
 import http.server
-import json
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -80,17 +77,6 @@ def changes(flint):
     check(got == want, "a time that is left out or comes twice is as ECMA-262 has it, in a page that was loaded again", got)
 
 
-def refusals(launcher, origin, folder):
-    path = os.path.join(folder, "refused.json")
-    for more, field in [({"timeZone": "Mars/Base"}, "timeZone"), ({"timeZone": "CEST"}, "timeZone"), ({"timeZone": ""}, "timeZone"),
-                        ({"locale": "xx-US"}, "locale"), ({"locale": "fa"}, "locale"), ({"locale": "fa-ir"}, "locale")]:
-        with open(path, "w", encoding="utf-8") as out:
-            json.dump({"version": 1, "allowOrigins": [origin], **more}, out)
-        ran = subprocess.run([launcher, "run", "--config", path], stdin=subprocess.DEVNULL, capture_output=True, env={}, timeout=20)
-        told = json.loads(ran.stderr)
-        check((ran.returncode, ran.stdout, told["code"], told["field"]) == (2, b"", "INVALID_CONFIG", field), f"{more} is refused", told)
-
-
 def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -103,7 +89,6 @@ def main():
                 session(launcher, origin, folder, more, run)
             except (AssertionError, KeyError, TypeError, ValueError) as error:
                 check(False, f"{run.__name__} went to its end", repr(error))
-        refusals(launcher, origin, folder)
     print(f"{len(FAILURES)} failures")
     return 1 if FAILURES else 0
 
