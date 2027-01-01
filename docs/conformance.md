@@ -1399,7 +1399,7 @@ add, is excluded by the Test262 feature that marks it.
 
 | Exclusion | ES2026 text | The cases |
 |---|---|---|
-| `implementation-defined-date-parse` | §21.4.3.2: a string outside the Date Time String Format and the toString and toUTCString forms may be read by implementation heuristics; Flint has none and returns NaN (docs/interfaces.md) | `test/staging/sm/Date/non-iso.js`, which checks SpiderMonkey's own fallback |
+| `implementation-defined-date-parse` | §21.4.3.2: what an implementation reads beside the Date Time String Format and the toString and toUTCString forms is its own; Flint's are written down (docs/interfaces.md), and the forms that this case wants, as `1997-3-8 1:1:1`, are not among them | `test/staging/sm/Date/non-iso.js`, which checks SpiderMonkey's own fallback |
 
 ### Resource budgets
 
