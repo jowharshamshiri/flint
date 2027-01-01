@@ -161,8 +161,9 @@ Each but `text` and `edit` may have `modifiers`: a list of `Shift`, `Control`, `
 - **Places** are in CSS pixels from the top left corner of the viewport. What is held down stays so in the next `input`, until its `up`. A move with a
   button held may leave the viewport, and the page goes on hearing of it.
 - **Arrows**: `ArrowLeft` and `ArrowRight` go the way they point in text of either direction. So does a `command` that moves or selects by
-  characters or words with one of them as its `key`: send the one of a field from left to right, such as `moveWordBackward` with `ArrowLeft`, and
-  flint turns it in a field from right to left. With another key, or as an `edit`, `Backward` and `Forward` go by the order of the text.
+  characters, by words or to an end of the line with one of them as its `key`: send the one of a field from left to right, such as
+  `moveWordBackward` or `moveLineStart` with `ArrowLeft`, and flint turns it in a field from right to left. With another key, or as an `edit`,
+  each command goes by the order of the text.
 - **Commands** say what a key does to a field, since systems have different keys for it: `copy`, `cut`, `paste`, which needs the pasted `text`, and
   `selectAll`; `move` or `select`, with `Backward`, `Forward`, `WordBackward`, `WordForward`, `LineStart`, `LineEnd`, `Start`, `End`, `Up` or `Down` after
   it, as in `selectWordForward`; `delete` with one of the first six. Without a command a key does what `key` has it do, an arrow with Shift selects,
