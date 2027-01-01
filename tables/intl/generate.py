@@ -18,9 +18,12 @@ The file has records, each with a name; crates/wire/src/records.rt reads it. Eve
 | Record | What it has |
 |---|---|
 | `locales` | the locales that a session may have, a line each, sorted: a language of languages.txt and a region that CLDR has for it |
-| `calendars` | the first calendar of each region whose first is not the Gregorian, a line each: `IR persian` |
+| `calendars` | the calendars in use in each region that has others than the Gregorian, the first the one that is used most, a line each: `JP gregory japanese` |
 | `language/NAME` | the texts of a language, and as `language/shared` what all languages have in common, in the form of the can polyglot |
 | `links` | the names of time zones that are others' (ECMA-402 §6.5.1), a line each with the name that is its own: `Asia/Calcutta Asia/Kolkata` |
+| `places` | the time zones of each country by their own names, sorted, a line each: `NZ Pacific/Auckland Pacific/Chatham` |
+| `scripts` | `rtl` with the scripts that are written from right to left, and `ltr` with those from left to right, a line each |
+| `weeks` | the first day of the week of each region and the days of its weekend, from Monday, 1, to Sunday, 7, a line each: `EG 6 56`. The line of `001` is for the others |
 | `zone/NAME` | a time zone by a name of the Time Zone Database, compiled (RFC 9636) |
 """
 
@@ -57,8 +60,45 @@ def locales(languages, archive):
 def calendars(archive):
     with zipfile.ZipFile(archive) as cldr:
         data = json.loads(cldr.read("cldr-core/supplemental/calendarPreferenceData.json"))["supplemental"]["calendarPreferenceData"]
-    first = {region: names.split()[0] if isinstance(names, str) else names[0] for region, names in data.items()}
-    return "".join(f"{region} {name}\n" for region, name in sorted(first.items()) if name != "gregorian").encode("ascii")
+    # BCP 47 has no longer name than eight letters in a part, so there the Gregorian calendar is `gregory`.
+    used = {region: [{"gregorian": "gregory"}.get(name, name) for name in names] for region, names in data.items()}
+    return "".join(f"{region} {' '.join(names)}\n" for region, names in sorted(used.items()) if names != ["gregory"]).encode("ascii")
+
+
+DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+
+def weeks(archive):
+    with zipfile.ZipFile(archive) as cldr:
+        data = json.loads(cldr.read("cldr-core/supplemental/weekData.json"))["supplemental"]["weekData"]
+    first, start, end = data["firstDay"], data["weekendStart"], data["weekendEnd"]
+    out = []
+    for region in sorted({*first, *start, *end}):
+        if "-" in region:
+            continue
+        number = lambda days: DAYS.index(days.get(region, days["001"])) + 1
+        weekend = "".join(str(day) for day in range(number(start), number(end) + 1))
+        if not weekend:
+            sys.exit(f"the weekend of {region} ends before it begins")
+        out.append(f"{region} {number(first)} {weekend}\n")
+    return "".join(out).encode("ascii")
+
+
+def scripts(archive):
+    with zipfile.ZipFile(archive) as cldr:
+        data = json.loads(cldr.read("cldr-core/scriptMetadata.json"))["scriptMetadata"]
+    lines = {"rtl": "YES", "ltr": "NO"}
+    return "".join(f"{name} {' '.join(sorted(s for s, about in data.items() if about['rtl'] == value))}\n" for name, value in lines.items()).encode("ascii")
+
+
+def countries(archive):
+    found = {}
+    with tarfile.open(archive) as source:
+        for line in source.extractfile("zone.tab").read().decode("utf-8").splitlines():
+            if not line.startswith("#"):
+                country, _, name = line.split("\t")[:3]
+                found.setdefault(country, []).append(name)
+    return "".join(f"{country} {' '.join(sorted(names))}\n" for country, names in sorted(found.items())).encode("ascii")
 
 
 def links(archive):
@@ -129,6 +169,9 @@ def main():
     records[b"locales"] = locales(languages, cldr)
     records[b"calendars"] = calendars(cldr)
     records[b"links"] = links(tzdata)
+    records[b"places"] = countries(tzdata)
+    records[b"scripts"] = scripts(cldr)
+    records[b"weeks"] = weeks(cldr)
     names = sorted(records)
     index_start = len(MAGIC) + 16 + len(NOTICE)
     start = index_start + sum(1 + len(name) + 8 for name in names)
