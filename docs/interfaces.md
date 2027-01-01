@@ -347,7 +347,7 @@ its kind, its generation, and an id that is one more than the last. The supervis
 What a process does not read waits in a queue; while over 4 MiB waits, what fills the queue is not read. A codec helper that
 breaks ends its page; a network helper that breaks fails the requests that are open and is started again. One
 that does not start by the time that the command being served has for its answer is ended, the session is Failed, and the next
-navigation starts another. `flint` ends with 4 if one cannot be started at all, or takes 5 s between commands.
+navigation starts another. A command that ran out of its time before that is `TIMEOUT` all the same; `PROCESS_CRASH` is one for which the helper broke, or would not start. `flint` ends with 4 if one cannot be started at all, or takes 5 s between commands.
 
 ### Network helper requests
 

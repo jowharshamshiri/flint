@@ -307,6 +307,25 @@ def watchdog(launcher, origin):
         check(session.go("/")["status"] == 200, "and the next has a new one")
         session.end()
 
+    # After a time-out the network helper is started again, which is no matter of the command: it is TIMEOUT however late the new one is.
+    session = ready()
+    launched = lambda: set(map(int, open(f"/proc/{session.flint.process.pid}/task/{session.flint.process.pid}/children", encoding="ascii").read().split()))
+    held = []
+    def hold():
+        time.sleep(TIMEOUT / 1000 - 0.1)
+        there = launched()
+        until = time.monotonic() + 1
+        while not held and time.monotonic() < until:
+            for child in launched() - there:
+                os.kill(child, signal.SIGSTOP)
+                held.append(child)
+    holder = threading.Thread(target=hold)
+    holder.start()
+    in_time(session, "navigate of which the next network helper is late", ["TIMEOUT"], "navigate", url=origin + "/part")
+    holder.join()
+    check(held and session.go("/")["status"] == 200, "and the next navigation starts one that is in time", held)
+    session.end()
+
     # A server that does not answer, and scripts without an end.
     for path, expected in [("/never", ["TIMEOUT"]), ("/part", ["TIMEOUT"]), ("/image", ["TIMEOUT"]), ("/jobs", ["TIMEOUT", "RESOURCE_LIMIT"])]:
         for state in ["Idle", "Ready", "Failed"]:
