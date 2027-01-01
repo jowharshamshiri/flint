@@ -119,6 +119,7 @@ def plain_js(name, lines):
             "@js_string//:js_string",
             "@mathcan//:mathcan",
             "@strike//:strike",
+            "@sundial//:sundial",
         ],
         test_deps = ["@seeded_random//:seeded_random"],
     )
