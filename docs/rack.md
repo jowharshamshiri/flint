@@ -14,6 +14,9 @@ In the crate's folder:
 | Build it, prove it and run its tests | `rack test` |
 | Check every proof from scratch | `rack verify` |
 
+Before a crate is proved, `python3 -I tests/sizes/sizes.py crates/FOLDER` (`python3` is deps.lock's Python, `@python`) says within seconds which recursive
+functions have no size, which sizes no longer fit or have to rise, and which modules have no line in `specs/Allows.antt`; it fails if there are any.
+
 For every crate, at flint's root:
 
 ```sh
