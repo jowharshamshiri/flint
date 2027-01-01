@@ -251,6 +251,39 @@ def selecting(page):
     page.same("() => at('m')", [12, 13, "forward"], "an arrow with Shift selects where no command is named")
 
 
+def arrows(page):
+    """An arrow key goes where it points, in text from either side (docs/specification.md §8.2)."""
+    page.open("/text")
+    fields = [("input", "rtl", "\u0633\u0644\u0627\u0645"), ("textarea", "rtl", "\u05e9\u05dc\u05d5\u05dd"), ("textarea", "auto", "\u0633\u0644\u0627\u0645"), ("input", "auto", "\u05e9\u05dc\u05d5\u05dd"), ("input", "ltr", "\u0633\u0644\u0627\u0645")]
+    make = "(tag, dir, text) => { const e = document.createElement(tag); e.id = 'a'; e.dir = dir; document.body.prepend(e); e.value = text; e.focus(); e.setSelectionRange(0, 0); }"
+    for tag, direction, text in fields:
+        name = f"{tag} dir={direction}"
+        page.flint.ask("evaluate", source=make, args=[tag, direction, text])
+        page.do(*page.tap("ArrowLeft", "ArrowLeft"), *page.tap("ArrowLeft", "ArrowLeft"))
+        page.same("() => at('a')", [2, 2, "none"], f"{name}: the left arrow goes on in a word from the right")
+        page.do(*page.tap("ArrowRight", "ArrowRight", modifiers=["Shift"]))
+        page.same("() => at('a')", [1, 2, "backward"], f"{name}: the right one with Shift selects back")
+        page.do(*page.tap("ArrowLeft", "ArrowLeft"))
+        # What is selected gives way to the end that is on the left in a field from the right, and to the start in the other.
+        page.same("() => at('a')", [1, 1, "none"] if direction == "ltr" else [2, 2, "none"], f"{name}: an arrow without Shift leaves the selection")
+        check(page.flint.ask("key", key="ArrowRight") == {}, f"{name}: a key of the program's")
+        page.same("() => at('a')", [0, 0, "none"] if direction == "ltr" else [1, 1, "none"], f"{name}: goes the same way")
+        page.run("() => $('a').remove()")
+    words = "\u06cc\u06a9 \u062f\u0648 \u0633\u0647"
+    for direction, left, right in [("rtl", "moveWordBackward", "moveWordForward"), ("ltr", "moveWordBackward", "moveWordForward")]:
+        page.flint.ask("evaluate", source=make, args=["input", direction, words])
+        page.run("() => $('a').setSelectionRange(3, 3)")
+        page.do(*page.tap("ArrowLeft", "ArrowLeft", modifiers=["Control"], command=left))
+        page.same("() => at('a')", [5, 5, "none"] if direction == "rtl" else [0, 0, "none"], f"dir={direction}: by words with the left arrow, in the field's direction")
+        page.run("() => $('a').setSelectionRange(3, 3)")
+        page.do(*page.tap("ArrowRight", "ArrowRight", modifiers=["Control", "Shift"], command=right.replace("move", "select")))
+        page.same("() => at('a')", [0, 3, "backward"] if direction == "rtl" else [3, 5, "forward"], f"dir={direction}: and with Shift and the right one")
+        page.run("() => $('a').setSelectionRange(3, 3)")
+        page.do(*page.tap("b", "KeyB", modifiers=["Control"], command="moveBackward"), edit("moveWordForward"))
+        page.same("() => at('a')", [5, 5, "none"], f"dir={direction}: a command with another key or none goes by the order of the text")
+        page.run("() => $('a').remove()")
+
+
 def editing(page):
     page.open("/text")
     page.run("() => { $('t').focus(); $('t').setSelectionRange(8, 8); }")
@@ -331,7 +364,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    parts = [pointer, wheel, keys, selecting, editing, code, framed, refused]
+    parts = [pointer, wheel, keys, selecting, arrows, editing, code, framed, refused]
     for part in [part for part in parts if len(sys.argv) < 3 or part.__name__ in sys.argv[2:]]:
         with tempfile.TemporaryDirectory() as folder:
             flint = Flint(launcher_of(sys.argv[1]), [origin], folder)

@@ -1439,6 +1439,14 @@ What still reaches past the border is cut. At 16px in such a field that is part 
 letters, and under a deep final letter, as in عٍ or جٍ, up to 5 rows in Noto Sans Arabic and 2 in Noto Naskh Arabic. No letter, other vowel sign or
 Latin text is cut, and nothing is with 8px of padding. A `height` or `line-height` that a page sets smaller cuts more.
 
+## The arrow keys in a field
+
+No standard says where an arrow key leads in text of two directions. flint goes by what is seen, and by the direction of the field at the end of
+a line (docs/specification.md §8.2). WPT has two cases of it that fit flint, both tentative, which the manifests leave out:
+`/selection/bidi/textarea-bidi-navigation.tentative.html` passes, and of `textarea-bidi-line-start.tentative.html` beside it all but one
+subtest. That wants ArrowRight to lead somewhere at the right end of the last line, a Hebrew one in a field from left to right. flint stays
+there, as at the end of any text: the line above is the only other, and a key held down would go back and forth between the two.
+
 ## Borders and outlines
 
 CSS Backgrounds 3 leaves the patterns of `dotted`, `dashed` and `double` to the implementation, and how sides meet in a corner ("Line Patterns: the
