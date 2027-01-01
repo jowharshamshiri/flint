@@ -41,12 +41,14 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | PNG, JPEG, and SVG shapes, in HTML, as pictures and as masks | Other picture formats, audio, video |
 | The scale of a page that a host shows ([API reference](api-reference.md#the-view)), which `devicePixelRatio` tells: text, lines, shadows and SVG are drawn for it | `srcset` and `image-set()` by that scale: the picture for a scale of 1 is shown. Media queries for the resolution |
 | Canvas 2D: shapes, text, images, transforms, pixels. `getTransform` gives a `DOMMatrix`, and through it a `DOMMatrixReadOnly`, whose numbers script reads and sets | WebGL, WebGPU. Gradients, patterns, `Path2D`, shadows, filters and `toDataURL` of a canvas. A constructor or transform methods of `DOMMatrix` |
-| Text in any direction; Noto Sans, Serif and Mono, and WOFF2, TrueType and OpenType fonts that a page brings | Fonts of the host, which flint never reads |
+| Text in any direction; Noto Sans, Serif and Mono, with Noto Sans Arabic, Noto Naskh Arabic, Noto Sans Hebrew and Noto Serif Hebrew, and WOFF2, TrueType and OpenType fonts that a page brings | Fonts of the host, which flint never reads |
 
 An `img` with `loading=lazy` is fetched once it is rendered within 1250 CSS pixels of the viewport, or of the part that a scroll container
 around it shows, and the load event does not wait for it. With `sizes=auto` its source is chosen by the width it is rendered at.
 
-The bundled fonts have Latin, Greek and Cyrillic letters. A page in another script brings its own font.
+The bundled fonts have the letters of Latin, Greek, Cyrillic, Arabic, with Persian's and Urdu's, and Hebrew, regular and bold. Those of Arabic and
+Hebrew need not be named: a page gets them letter by letter where its own font has none. They have no italic, and Urdu is drawn in Naskh and not in
+Nastaliq. A page in another script brings its own font.
 
 ## Forms and input
 
