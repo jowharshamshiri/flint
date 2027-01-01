@@ -91,6 +91,10 @@ refused timeout_60001 timeoutMs "{\"version\":1,$ok_origins,\"timeoutMs\":60001}
 refused timeout_negative timeoutMs "{\"version\":1,$ok_origins,\"timeoutMs\":-1}"
 refused timeout_string timeoutMs "{\"version\":1,$ok_origins,\"timeoutMs\":\"30000\"}"
 
+# events
+refused events_word events "{\"version\":1,$ok_origins,\"events\":\"yes\"}"
+refused events_number events "{\"version\":1,$ok_origins,\"events\":1}"
+
 # maxParallelRequests
 refused parallel_0 maxParallelRequests "{\"version\":1,$ok_origins,\"maxParallelRequests\":0}"
 refused parallel_9 maxParallelRequests "{\"version\":1,$ok_origins,\"maxParallelRequests\":9}"

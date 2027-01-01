@@ -36,11 +36,12 @@ A JSON file of at most 64 KiB. A member that is not listed here is refused.
 | `viewport` | `{"width","height"}` in CSS pixels, at most 1920 by 1080 | 1280 by 720 |
 | `timeoutMs` | How long a command may take, 100 to 60000 | 30000 |
 | `maxParallelRequests` | How many requests the page may have open at once, 1 to 8 | 8 |
+| `events` | Whether flint writes [events](#events) unasked, `true` or `false` | `false` |
 | `caBundle` | A PEM file of the certificate authorities to trust in place of the packaged ones, at most 4 MiB. A relative path starts at the configuration's folder | the packaged public authorities |
 
 ## The protocol
 
-Each line is one JSON object in UTF-8, at most 16 MiB. flint first writes the ready line. Then send one request, wait for its response, and
+Each line is one JSON object in UTF-8, at most 16 MiB. flint first writes the ready line, and others unasked only as [events](#events), if you asked for them. Then send one request, wait for its response, and
 send the next.
 
 ```jsonl
@@ -223,6 +224,26 @@ response: use `wait` for what they make of it.
 response comes without `Set-Cookie`, `Set-Cookie2`, `Cookie`, `Cookie2`, `Authorization`, `Authentication-Info` and headers that start with `Proxy-`. **Bodies and addresses are as they were
 sent.** A password that the page posts, or a token that a site puts in a body, an address or a header of its own, is there: keep what you take as you would keep a password.
 
+## Events
+
+With `"events": true` in the configuration flint writes a line whenever the session is other than it last said, the first one after the ready
+line:
+
+```json
+{"event":"session","shown":true,"holder":"both","pages":[{"page":"0","opener":null,"url":"https://app.example/","refused":null}]}
+```
+
+| Member | What it says |
+|---|---|
+| `shown` | A host shows the page ([The view](#the-view)) |
+| `holder` | `host` while the page is [handed over](#handing-the-page-over), and else `both` |
+| `url` | The page's address, null without a document |
+| `refused` | The origin that the page asked to go to and `allowOrigins` does not have, until the page's next document: where a sign-in goes by way of another site, this names it |
+
+`pages` has one page, `"0"`, whose `opener` is null. An event may come before the answer to the command that made it, and never within one: a
+line with `event` is no answer. It says how things are and not each step to there. A program that does not read holds up nothing, and finds the
+newest.
+
 ## The view
 
 An application can show a session's page in a place of its own window. It starts `flint run --config PATH --view` with two more descriptors: flint
@@ -244,7 +265,7 @@ session's page.
 
 | flint says | With | When |
 |---|---|---|
-| `page` | `page`, `generation`, `url`, `origin`, `secure`, `loaded`, `title` | Before the first picture of a document, and as one of them changes |
+| `page` | `page`, `generation`, `url`, `origin`, `secure`, `loaded`, `title`, `failed` | Before the first picture of a document, and as one of them changes. `failed` is null, or the [code](#errors) by which the page could not be loaded or ended; `url` is that page's then. Show that there is none, and not the last picture |
 | `cursor` | `page`, `shape` | The pointer has another shape: a name of CSS's `cursor` |
 | `float` | `page`, `at`: `x` and `y` in CSS pixels, or null | Something lies over the page at this place, such as an open list, whose picture follows; or nothing does any more |
 | `unused` | `page`, `number`, `event` | A key went down, by this event of this input, and neither script nor the page did anything with it. The host may take it for a shortcut of its own |
