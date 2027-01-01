@@ -74,12 +74,11 @@ def named(flint):
 
 
     # Without a Last-Modified it is the time now, to a second.
-    got = value(flint, """() => { const [M, D, Y, h, m, s] = document.lastModified.split(/[^0-9]/);
-        return [document.lastModified, Math.abs(new Date(Y, M - 1, D, h, m, s) - Date.now()) < 5000]; }""")
+    got = value(flint, "() => [document.lastModified, Math.abs(new Date(document.lastModified) - Date.now()) < 5000]")
     check(got[1] is True, "document.lastModified is in local time", got)
     flint.ask("navigate", url=value(flint, "() => origin") + "/dated")
-    got = value(flint, "() => document.lastModified")
-    check(got == "07/15/2026 15:30:00", "so is that which a response names", got)
+    got = value(flint, "() => [document.lastModified, new Date(document.lastModified).toISOString()]")
+    check(got == ["07/15/2026 15:30:00", "2026-07-15T12:00:00.000Z"], "so is that which a response names, and Date reads it back", got)
 
 
 def changes(flint):
