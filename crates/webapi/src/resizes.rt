@@ -1,0 +1,551 @@
+//! Resize observers as scripts see them (Resize Observer): the elements that each observes, the sizes that it was told of last, and the
+//! steps of a frame that tell it of others.
+//!
+//! What an observer does may change sizes again. The same frame tells of those that are deeper in the tree than the shallowest element
+//! it told of before, and the next frame of the rest, so that each frame ends.
+
+use crate::collections::platform;
+use crate::cssom::frozen;
+use crate::events::{self, member_value};
+use crate::frames;
+use crate::geometry;
+use crate::inspect::Boxes;
+use crate::interfaces::*;
+use crate::node_api::node_argument;
+use crate::nodes::{done, forget_freed, object};
+use crate::realm::Interfaces;
+use crate::text as units;
+use crate::view::{self, Rendered};
+use crate::window::{Window, call_back, report_from, text};
+use flint_js::agent::{Abrupt, Agent, Completion};
+use flint_js::builtins::argument;
+use flint_js::convert::is_callable;
+use flint_js::heap::Roots;
+use flint_js::number::divide;
+use flint_js::value::{Ref, Value, from_i64};
+use flint_layout::geom::{self, Rect};
+use flint_layout::style::Display;
+use nest::events::Target;
+use nest::node::NodeId;
+use std::vec::Vec;
+
+/// The boxes that an observation may be of, by their names.
+const BOXES: [&[u8]; 3] = [b"content-box", b"border-box", b"device-pixel-content-box"];
+
+/// The getters of an entry's values, in the order they are kept.
+const VALUES: [u32; 5] = [
+    RESIZE_OBSERVER_ENTRY_TARGET,
+    RESIZE_OBSERVER_ENTRY_CONTENT_RECT,
+    RESIZE_OBSERVER_ENTRY_BORDER_BOX_SIZE,
+    RESIZE_OBSERVER_ENTRY_CONTENT_BOX_SIZE,
+    RESIZE_OBSERVER_ENTRY_DEVICE_PIXEL_CONTENT_BOX_SIZE,
+];
+
+const LOOP_ERROR: &[u8] = b"ResizeObserver loop completed with undelivered notifications.";
+
+/// A width and a height in layout units.
+type Size = (i32, i32);
+
+#[derive(Clone, Copy)]
+struct Observation {
+    target: NodeId,
+    /// The box that is observed, by its place in `BOXES`.
+    of: usize,
+    /// The size that the observer was told of last: no box has the first.
+    last: Size,
+}
+
+#[derive(Drop)]
+struct Observer {
+    object: Ref,
+    callback: Value,
+    /// The realm of its document.
+    realm: u32,
+    /// Its place among those that were made.
+    made: u64,
+    targets: Vec<Observation>,
+}
+
+/// An entry or a size that script has.
+#[derive(Drop)]
+struct Held {
+    object: Ref,
+    values: Vec<Value>,
+}
+
+/// The resize observers of the page and its frames, and the entries that script has.
+#[derive(Drop)]
+pub struct Resizes {
+    observers: Vec<Option<Observer>>,
+    held: Vec<Option<Held>>,
+    free: Vec<usize>,
+    made: u64,
+    /// The changes of each document when the observed elements were last looked at: None once there is another to look at.
+    looked: Option<Vec<(u32, u64, u64)>>,
+}
+
+impl Resizes {
+    pub fn new() -> Resizes {
+        Resizes { observers: Vec::new(), held: Vec::new(), free: Vec::new(), made: 0, looked: None }
+    }
+
+    fn observer(&self, handle: u64) -> Option<&Observer> {
+        match self.observers.get(handle as usize) {
+            Some(Some(observer)) => Some(observer),
+            _ => None,
+        }
+    }
+
+    fn observer_mut(&mut self, handle: u64) -> Option<&mut Observer> {
+        match self.observers.get_mut(handle as usize) {
+            Some(Some(observer)) => Some(observer),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> (usize, usize) {
+        (self.observers.iter().filter(|slot| slot.is_some()).count(), self.held.iter().filter(|slot| slot.is_some()).count())
+    }
+
+    fn is_busy(&self) -> bool {
+        self.observers.iter().any(|slot| matches!(slot, Some(observer) if observer.targets.len() > 0))
+    }
+
+    /// Forgets what a collection freed the object of, if it was one of these.
+    pub fn forget(&mut self, class: u32, handle: u64) {
+        let index = handle as usize;
+        if class == I_RESIZE_OBSERVER as u32 {
+            if let Some(slot) = self.observers.get_mut(index) {
+                *slot = None;
+            }
+        } else if let Some(slot) = self.held.get_mut(index) {
+            if slot.take().is_some() {
+                self.free.push(index);
+            }
+        }
+    }
+
+    /// Forgets an element that is gone.
+    pub fn forget_node(&mut self, node: NodeId) {
+        for slot in &mut self.observers {
+            if let Some(observer) = slot {
+                observer.targets.retain(|one| one.target != node);
+            }
+        }
+    }
+
+    /// The collector's roots: an element holds the observers that observe it, an observer its callback, and an entry its values.
+    pub fn trace(&self, objects: &[Option<Ref>], out: &mut Roots) {
+        for slot in &self.observers {
+            let Some(observer) = slot else { continue };
+            out.links.push((observer.object, observer.callback));
+            for one in &observer.targets {
+                if let Some(&Some(target)) = objects.get(one.target) {
+                    out.links.push((target, Value::Object(observer.object)));
+                }
+            }
+        }
+        for slot in &self.held {
+            let Some(held) = slot else { continue };
+            for &value in &held.values {
+                out.links.push((held.object, value));
+            }
+        }
+    }
+}
+
+/// Whether the objects of the interface at `class` are of this module.
+pub fn is_resize(class: u32) -> bool {
+    class == I_RESIZE_OBSERVER as u32 || class == I_RESIZE_OBSERVER_ENTRY as u32 || class == I_RESIZE_OBSERVER_SIZE as u32
+}
+
+// ---- Sizes
+
+/// What a frame found of an element, in layout units and without its transforms: its content box, in its padding box, and its border box.
+#[derive(Clone, Copy)]
+struct Measured {
+    content: Rect,
+    border: Size,
+    /// The content box in whole pixels of the device, which are those of CSS.
+    device: Size,
+}
+
+const NOTHING: Measured = Measured { content: Rect { x0: 0, y0: 0, x1: 0, y1: 0 }, border: (0, 0), device: (0, 0) };
+
+fn size(rect: &Rect) -> Size {
+    (geom::max(geom::sub(rect.x1, rect.x0), 0), geom::max(geom::sub(rect.y1, rect.y0), 0))
+}
+
+/// The sides of a rectangle on the page, each at the nearest whole pixel, in layout units.
+fn snapped(rect: &Rect) -> Size {
+    let whole = |units: i32| -> i32 { geom::add(units, 32).div_euclid(64).saturating_mul(64) };
+    size(&Rect { x0: whole(rect.x0), y0: whole(rect.y0), x1: whole(rect.x1), y1: whole(rect.y1) })
+}
+
+/// The sizes of an element's first box ("calculate box size", §3.4.3). One that has none, as an inline box that is no picture, is of no size;
+/// a shape of an `svg` element has the rectangle around it.
+fn measured(rendered: &Rendered, target: NodeId) -> Measured {
+    let boxes = Boxes::of(&rendered.tree, &[target]);
+    let Some(id) = boxes.first(target) else {
+        let Some(around) = geometry::bounds_of(rendered, &boxes, target) else { return NOTHING };
+        let (width, height) = size(&around);
+        return Measured { content: Rect { x0: 0, y0: 0, x1: width, y1: height }, border: (width, height), device: snapped(&around) };
+    };
+    let (Some(found), Some(geometry)) = (rendered.tree.get(id), rendered.layout.get(id)) else { return NOTHING };
+    if !geometry.placed || (matches!(found.style.display, Display::Inline) && found.replaced.is_none()) {
+        return NOTHING;
+    }
+    let (content, padding) = (geometry.content_box(), geometry.padding_box());
+    Measured {
+        content: content.translate(geom::sub(0, padding.x0), geom::sub(0, padding.y0)),
+        border: size(&geometry.border_box),
+        device: snapped(&content),
+    }
+}
+
+impl Measured {
+    /// The size of the box that an observation is of.
+    fn of(&self, which: usize) -> Size {
+        match which {
+            0 => size(&self.content),
+            1 => self.border,
+            _ => self.device,
+        }
+    }
+}
+
+// ---- A frame
+
+/// The changes of every document that is shown.
+fn changes(host: &Window) -> Vec<(u32, u64, u64)> {
+    let mut out: Vec<(u32, u64, u64)> = Vec::new();
+    for realm in host.shown_realms() {
+        if let Some(local) = host.local(realm) {
+            out.push((realm, local.styles.changes, local.view.count()));
+        }
+    }
+    out
+}
+
+/// Whether a frame has observed elements to look at: something changed since it did, or there is another.
+pub fn wants_look(host: &Window) -> bool {
+    if !host.resizes.is_busy() || !view::can_be_shown(host) {
+        return false;
+    }
+    host.resizes.looked.is_none() || host.page.styles.has_changed() || host.resizes.looked.as_ref() != Some(&changes(host))
+}
+
+/// Lays out every document that is shown.
+#[unconfined]
+fn lay_out(agent: &mut Agent<Window>) -> Completion<()> {
+    for realm in agent.host.shown_realms() {
+        if agent.host.local(realm).map_or(true, |local| !local.active) {
+            continue;
+        }
+        let before = frames::enter(agent, realm)?;
+        if view::update(&mut agent.host).is_err() {
+            view::note_unshown(&mut agent.host);
+        }
+        frames::leave(agent, before)?;
+    }
+    Ok(())
+}
+
+/// The observations of an observer whose sizes are not those it was told of, each with what it is now.
+#[derive(Drop)]
+struct Active {
+    handle: u64,
+    made: u64,
+    found: Vec<(NodeId, usize, Measured)>,
+}
+
+/// "Gather active observations at depth" (§3.4.1) for the observers of a document: those deeper than `depth`, the depth of the shallowest of
+/// them, and whether others are not.
+#[unconfined]
+fn gather(agent: &mut Agent<Window>, realm: u32, depth: Option<usize>) -> Completion<(Vec<Active>, usize, bool)> {
+    let mut order: Vec<(u64, usize)> = Vec::new();
+    for (handle, slot) in agent.host.resizes.observers.iter().enumerate() {
+        if let Some(observer) = slot {
+            if observer.realm == realm && observer.targets.len() > 0 {
+                order.push((observer.made, handle));
+            }
+        }
+    }
+    order.sort();
+    let (mut out, mut shallowest, mut is_skipped) = (Vec::new(), usize::MAX, false);
+    for (made, handle) in order {
+        let Some(observer) = agent.host.resizes.observer(handle as u64) else { continue };
+        let targets = observer.targets.clone();
+        let mut found: Vec<(NodeId, usize, Measured)> = Vec::new();
+        for one in &targets {
+            agent.charge(1)?;
+            let document = done!(agent, agent.host.nodes.dom.node_document(one.target));
+            let rendered = agent.host.realm_of_document(document).and_then(|realm| agent.host.local(realm)).and_then(|local| local.view.rendered());
+            let now = rendered.map_or(NOTHING, |rendered| measured(rendered, one.target));
+            if now.of(one.of) == one.last {
+                continue;
+            }
+            let at = done!(agent, agent.host.nodes.dom.depth(one.target));
+            if depth.map_or(true, |depth| at > depth) {
+                shallowest = shallowest.min(at);
+                found.push((one.target, one.of, now));
+            } else {
+                is_skipped = true;
+            }
+        }
+        if found.len() > 0 {
+            out.push(Active { handle: handle as u64, made, found });
+        }
+    }
+    Ok((out, shallowest, is_skipped))
+}
+
+/// The steps of a frame for the resize observers of every document (HTML §8.1.7.3, step 16).
+#[unconfined]
+pub fn look(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    if !wants_look(&agent.host) {
+        return Ok(());
+    }
+    lay_out(agent)?;
+    agent.host.resizes.looked = Some(changes(&agent.host));
+    for realm in agent.host.shown_realms() {
+        if agent.host.local(realm).map_or(true, |local| !local.active) {
+            continue;
+        }
+        let before = frames::enter(agent, realm)?;
+        let looked = look_in(agent, realm, budget);
+        frames::leave(agent, before)?;
+        looked?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn look_in(agent: &mut Agent<Window>, realm: u32, budget: u32) -> Completion<()> {
+    let mut depth: Option<usize> = None;
+    // Each round is of deeper elements than the one before.
+    for _ in 0..agent.host.nodes.dom.capacity().saturating_add(1) {
+        let (active, shallowest, is_skipped) = gather(agent, realm, depth)?;
+        if active.len() == 0 {
+            if is_skipped {
+                // The next frame tells of them.
+                agent.host.resizes.looked = None;
+                agent.host.events.want_frame();
+                return loop_error(agent, budget);
+            }
+            return Ok(());
+        }
+        for one in &active {
+            tell(agent, one, budget)?;
+        }
+        depth = Some(shallowest);
+        lay_out(agent)?;
+    }
+    Ok(())
+}
+
+/// "Deliver resize loop error" (§3.4.6).
+#[unconfined]
+fn loop_error(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let message = agent.ascii(LOOP_ERROR)?;
+    let values = [(ERROR_EVENT_MESSAGE, message), (ERROR_EVENT_ERROR, Value::Null)];
+    if events::fire(agent, Target::Host(agent.host.page.window), None, b"error", I_ERROR_EVENT, (false, true), &values, budget)? {
+        agent.host.log_error(LOOP_ERROR);
+    }
+    Ok(())
+}
+
+/// Calls an observer's callback with entries of what a frame found for it ("broadcast active observations", §3.4.5).
+#[unconfined]
+fn tell(agent: &mut Agent<Window>, active: &Active, budget: u32) -> Completion<()> {
+    // An earlier one's callback may have let go of it, or of its elements.
+    let Some(observer) = agent.host.resizes.observer_mut(active.handle) else { return Ok(()) };
+    if observer.made != active.made {
+        return Ok(());
+    }
+    let mut found: Vec<(NodeId, Measured)> = Vec::new();
+    for &(target, of, now) in &active.found {
+        for one in observer.targets.iter_mut() {
+            if one.target == target && one.of == of {
+                one.last = now.of(of);
+                found.push((target, now));
+            }
+        }
+    }
+    if found.len() == 0 {
+        return Ok(());
+    }
+    let (callback, this) = (observer.callback, Value::Object(observer.object));
+    let base = agent.roots.len();
+    agent.roots.push(this);
+    let outcome = call(agent, callback, this, &found, budget);
+    agent.roots.truncate(base);
+    match outcome {
+        Ok(_) => Ok(()),
+        Err(Abrupt::Throw(error)) => report_from(agent, callback, error, budget),
+        Err(limit) => Err(limit),
+    }
+}
+
+#[unconfined]
+fn call(agent: &mut Agent<Window>, callback: Value, this: Value, found: &[(NodeId, Measured)], budget: u32) -> Completion<Value> {
+    let mut entries: Vec<Value> = Vec::new();
+    for (target, now) in found {
+        let base = agent.roots.len();
+        let made = entry(agent, *target, now, budget);
+        agent.roots.truncate(base);
+        let made = made?;
+        agent.roots.push(made);
+        entries.push(made);
+    }
+    let list = agent.create_array_from_list(&entries, budget)?;
+    agent.roots.push(list);
+    call_back(agent, callback, callback, this, &[list, this], budget)
+}
+
+/// A ResizeObserverEntry of what a frame found; what it holds is rooted until the caller lets go.
+#[unconfined]
+fn entry(agent: &mut Agent<Window>, target: NodeId, now: &Measured, budget: u32) -> Completion<Value> {
+    let element = object(agent, target)?;
+    agent.roots.push(element);
+    let rect = geometry::rect_object(agent, I_DOM_RECT_READ_ONLY, &now.content, budget)?;
+    agent.roots.push(rect);
+    let mut values: Vec<Value> = vec![element, rect];
+    for of in [1, 0, 2] {
+        // What runs along a line is the width: every line of Flint's is horizontal.
+        let (width, height) = now.of(of);
+        let px = |units: i32| Value::Number(divide(from_i64(units as i64), from_i64(64)));
+        let made = hold(agent, I_RESIZE_OBSERVER_SIZE, vec![px(width), px(height)])?;
+        agent.roots.push(made);
+        let list = frozen(agent, &[made], budget)?;
+        agent.roots.push(list);
+        values.push(list);
+    }
+    hold(agent, I_RESIZE_OBSERVER_ENTRY, values)
+}
+
+/// An object of the interface at `place` with these values, which are held elsewhere until it holds them.
+#[unconfined]
+fn hold(agent: &mut Agent<Window>, place: u8, values: Vec<Value>) -> Completion<Value> {
+    forget_freed(agent)?;
+    let store = &mut agent.host.resizes;
+    let handle = match store.free.pop() {
+        Some(handle) => handle,
+        None => {
+            store.held.push(None);
+            store.held.len().saturating_sub(1)
+        }
+    };
+    let made = Interfaces::own_object(agent, place, handle as u64)?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    if let Some(slot) = agent.host.resizes.held.get_mut(handle) {
+        *slot = Some(Held { object, values });
+    }
+    Ok(made)
+}
+
+/// An entry of an element without a box, for the tests of a page that has no layout.
+#[cfg(test)]
+#[unconfined]
+pub fn empty_entry(agent: &mut Agent<Window>) -> Completion<Value> {
+    let document = agent.host.page.document;
+    let element = done!(agent, agent.host.nodes.dom.document_element(document));
+    let Some(element) = element else { return Err(Abrupt::Defect) };
+    let base = agent.roots.len();
+    let made = entry(agent, element, &NOTHING, 1000);
+    agent.roots.truncate(base);
+    made
+}
+
+// ---- Members
+
+/// `new ResizeObserver(callback)`.
+#[unconfined]
+fn construct(agent: &mut Agent<Window>, callback: Value, new_target: Value, budget: u32) -> Completion<Value> {
+    if !is_callable(&agent.heap, callback) {
+        return Err(agent.type_error(b"The callback is not a function"));
+    }
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.page.interfaces.prototype(I_RESIZE_OBSERVER) };
+    forget_freed(agent)?;
+    let realm = agent.host.page.realm;
+    let store = &mut agent.host.resizes;
+    let vacant = store.observers.iter().position(|slot| slot.is_none());
+    let handle = match vacant {
+        Some(handle) => handle,
+        None => {
+            store.observers.push(None);
+            store.observers.len().saturating_sub(1)
+        }
+    };
+    store.made = store.made.saturating_add(1);
+    let number = store.made;
+    let made = Interfaces::create(agent, I_RESIZE_OBSERVER, handle as u64, prototype, &[])?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    if let Some(slot) = agent.host.resizes.observers.get_mut(handle) {
+        *slot = Some(Observer { object, callback, realm, made: number, targets: Vec::new() });
+    }
+    Ok(made)
+}
+
+/// An `Element` argument.
+#[unconfined]
+fn element(agent: &mut Agent<Window>, value: Value) -> Completion<NodeId> {
+    let node = node_argument(agent, value)?;
+    if done!(agent, agent.host.nodes.dom.node(node)).is_element() { Ok(node) } else { Err(agent.type_error(b"The argument is not an Element")) }
+}
+
+/// The box that the options of `observe` name, by its place in `BOXES`.
+#[unconfined]
+fn box_option(agent: &mut Agent<Window>, options: Value, budget: u32) -> Completion<usize> {
+    if !options.is_nullish() && !options.is_object() {
+        return Err(agent.type_error(b"The options are no object"));
+    }
+    let given = member_value(agent, options, b"box", budget)?;
+    if given == Value::Undefined {
+        return Ok(0);
+    }
+    let name = units::utf8(&text(agent, given, budget)?);
+    match BOXES.iter().position(|&known| known == name.as_slice()) {
+        Some(of) => Ok(of),
+        None => Err(agent.type_error(b"The box is not one that is observed")),
+    }
+}
+
+/// The members of ResizeObserver, ResizeObserverEntry and ResizeObserverSize; None if `id` is of another interface.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    if id == NEW_RESIZE_OBSERVER {
+        return Ok(Some(construct(agent, argument(arguments, 0), new_target, budget)?));
+    }
+    let Some((class, handle)) = platform(agent, this) else { return Ok(None) };
+    if !is_resize(class) {
+        return Ok(None);
+    }
+    if class != I_RESIZE_OBSERVER as u32 {
+        let at = match id {
+            RESIZE_OBSERVER_SIZE_INLINE_SIZE => Some(0),
+            RESIZE_OBSERVER_SIZE_BLOCK_SIZE => Some(1),
+            _ => VALUES.iter().position(|&getter| getter == id),
+        };
+        return match (at, agent.host.resizes.held.get(handle as usize)) {
+            (Some(at), Some(Some(held))) => Ok(Some(argument(&held.values, at))),
+            _ => Err(Abrupt::Defect),
+        };
+    }
+    let target = if id == RESIZE_OBSERVER_DISCONNECT { None } else { Some(element(agent, argument(arguments, 0))?) };
+    let of = if id == RESIZE_OBSERVER_OBSERVE { box_option(agent, argument(arguments, 1), budget)? } else { 0 };
+    let Some(observer) = agent.host.resizes.observer_mut(handle) else { return Err(Abrupt::Defect) };
+    match target {
+        // One that is observed already is observed anew.
+        Some(target) => observer.targets.retain(|one| one.target != target),
+        None => observer.targets = Vec::new(),
+    }
+    if let (Some(target), true) = (target, id == RESIZE_OBSERVER_OBSERVE) {
+        observer.targets.push(Observation { target, of, last: (-1, -1) });
+        agent.host.resizes.looked = None;
+        agent.host.events.want_frame();
+    }
+    Ok(Some(Value::Undefined))
+}

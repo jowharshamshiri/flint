@@ -244,7 +244,8 @@ HEADER = '''// Derived from web-platform-tests (BSD-3-Clause): licenses/web-plat
 // Performance Timeline, https://w3c.github.io/performance-timeline/;
 // User Timing, https://w3c.github.io/user-timing/;
 // Resource Timing, https://w3c.github.io/resource-timing/;
-// Navigation Timing Level 2, https://w3c.github.io/navigation-timing/.
+// Navigation Timing Level 2, https://w3c.github.io/navigation-timing/;
+// Resize Observer Module Level 1, https://drafts.csswg.org/resize-observer-1/.
 // Copyright © 2026 World Wide Web Consortium. https://www.w3.org/copyright/software-license-2023/
 
 //! The Web IDL interfaces a page's realm has, written by tables/webapi/generate.py from Flint's profile

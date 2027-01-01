@@ -1,4 +1,5 @@
-"""What the scripts of large pages do as they start, through `flint run`: marks and measures, and how the page says that it was come to.
+"""What the scripts of large pages do as they start, through `flint run`: marks and measures, and how the page says that it was come to;
+requests and listeners that a signal ends; and the sizes that observers are told of.
 
     scripts_test.py FLINT [PART...]
 
@@ -10,6 +11,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
@@ -23,17 +25,39 @@ const shell = performance.measure('shell', 'start', 'end'), told = [];
 new PerformanceObserver((list, observer) => { told.push(...list.getEntries().map(entry => entry.name)); observer.disconnect(); }).observe({ type: 'measure', buffered: true });
 class t { #t = 1; static one() { return new t().#t; } }
 document.getElementById('p').textContent = `${performance.getEntriesByName('start')[0].detail.part} ${shell.duration >= 0} ${t.one()}`;"""
+SIZES = """<!doctype html><title>Sizes</title><style>body { margin: 0 } #box { width: 200px; height: 50px; padding: 5px 7px; border: 2px solid }</style>
+<div id=box><p id=in>a</p></div><span id=line>text</span><svg width=40 height=30><rect id=shape width=20 height=10 /></svg>
+<script>var log = [], errors = []; addEventListener('error', e => { errors.push(e.message); e.preventDefault(); });
+const say = e => { const s = l => [l[0].inlineSize, l[0].blockSize]; return [e.target.id, e.contentRect.x, e.contentRect.y, e.contentRect.width, e.contentRect.height, ...s(e.borderBoxSize), ...s(e.contentBoxSize), ...s(e.devicePixelContentBoxSize)]; };
+const $ = id => document.getElementById(id), frame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r)));</script>"""
 PAGES = {
     "/": ("text/html", "<!doctype html><title>Home</title><p>home</p>"),
     "/marked": ("text/html", MARKED),
+    "/sizes": ("text/html", SIZES),
     "/late.js": ("text/javascript", LATE),
 }
+
+# The requests that the page gave up.
+LEFT = []
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def do_GET(self):
+        if self.path == "/slow":
+            # A body that never ends, until the page gives it up.
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "1000000")
+            self.end_headers()
+            try:
+                for _ in range(400):
+                    self.wfile.write(b"x" * 100)
+                    time.sleep(0.05)
+            except OSError:
+                LEFT.append(self.path)
+            return
         kind, text = PAGES.get(self.path, ("text/plain", ""))
         body = text.encode()
         self.send_response(200 if body else 404)
@@ -79,12 +103,48 @@ def performance(page):
     check(framed == ["navigate", "reload"], "  and a frame says the same of itself", framed)
 
 
+def signals(page):
+    page.go("/")
+    got = page.run("""async () => { const c = new AbortController(), log = []; const r = await fetch('/slow', { signal: c.signal }); log.push(r.status);
+        const body = r.text().catch(e => log.push(e.name, e === c.signal.reason)); document.body.addEventListener('click', () => log.push('click'), c); c.abort(); document.body.click(); await body; return log; }""")
+    check(got == [200, "AbortError", True], "a signal ends the body of a response, and a listener", got)
+    for _ in range(50):
+        if LEFT:
+            break
+        time.sleep(0.1)
+    check(LEFT == ["/slow"], "  and the connection is given up", LEFT)
+    got = page.run("async () => { const began = performance.now(); try { await fetch('/slow', { signal: AbortSignal.timeout(200) }).then(r => r.text()); } catch (e) { return [e.name, performance.now() - began >= 199]; } }")
+    check(got == ["TimeoutError", True], "a request has a time of its own", got)
+
+
+def sizes(page):
+    page.go("/sizes")
+    first = page.run("async () => { window.o = new ResizeObserver(function (l, self) { log.push(...l.map(say), this === o && self === o); }); o.observe($('box')); await frame(); await frame(); return log; }")
+    check(first == [["box", 7, 5, 200, 50, 218, 64, 200, 50, 200, 50], True], "an observer is told of the size that an element has", first)
+    later = page.run("async () => { log = []; $('box').style.padding = '0'; await frame(); await frame(); const none = log.length; $('box').style.width = '120.5px'; await frame(); await frame(); return [none, log.map(l => l[3])]; }")
+    check(later == [0, [120.5, None]], "  and of another, but not of a border box when it asked for the content", later)
+    gone = page.run("async () => { log = []; $('box').style.display = 'none'; await frame(); await frame(); o.disconnect(); $('box').style.display = ''; await frame(); await frame(); return log.map(l => l && l.length ? l.slice(0, 5) : l); }")
+    check(gone == [["box", 0, 0, 0, 0], True], "  and of none, until it lets go", gone)
+    others = page.run("""async () => { log = []; const p = new ResizeObserver(l => log.push(...l.map(e => say(e).slice(0, 5)))); p.observe($('line')); p.observe($('shape')); await frame(); await frame(); p.disconnect(); return log; }""")
+    check(others == [["line", 0, 0, 0, 0], ["shape", 0, 0, 20, 10]], "a line of text has no box to observe, and a shape the one around it", others)
+    border = page.run("""async () => { log = []; const p = new ResizeObserver(l => log.push(l[0].borderBoxSize[0].inlineSize)); p.observe($('box'), { box: 'border-box' }); await frame(); await frame();
+        $('box').style.borderWidth = '10px'; await frame(); await frame(); p.disconnect(); return log; }""")
+    check(border == [124.5, 140.5], "a border box is observed where that is asked for", border)
+    # What a callback makes deeper is told of in the same frame, and what is as deep or less in the next, with an error.
+    loops = page.run("""async () => { log = []; errors = []; let n = 0; const p = new ResizeObserver(l => { for (const e of l) { log.push(e.target.id + n); } if (n++ === 0) { $('box').style.width = '300px'; $('in').style.width = '100px'; } });
+        p.observe($('box')); p.observe($('in')); await frame(); await frame(); await frame(); p.disconnect(); return [log, errors]; }""")
+    check(loops == [["box0", "in0", "in1", "box2"], ["ResizeObserver loop completed with undelivered notifications."]], "a frame ends though what observers do changes sizes", loops)
+    order = page.run("""async () => { log = []; const p = new ResizeObserver(() => log.push('resize')); p.observe($('box')); requestAnimationFrame(() => log.push('frame')); const i = new IntersectionObserver(() => log.push('seen')); i.observe($('box'));
+        await frame(); await frame(); p.disconnect(); i.disconnect(); return log; }""")
+    check(order == ["frame", "resize", "seen"], "sizes are told after the frame's callbacks and before what is seen", order)
+
+
 def main():
     launcher = launcher_of(sys.argv[1])
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [performance]:
+    for part in [performance, signals, sizes]:
         if len(sys.argv) > 2 and part.__name__ not in sys.argv[2:]:
             continue
         with tempfile.TemporaryDirectory() as folder:
