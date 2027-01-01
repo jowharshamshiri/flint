@@ -159,7 +159,8 @@ Each but `text` and `edit` may have `modifiers`: a list of `Shift`, `Control`, `
   it, as in `selectWordForward`; `delete` with one of the first six. Without a command a key does what `key` has it do, an arrow with Shift selects,
   the space bar clicks a button or a checkbox as it goes up, and `PageUp` and `PageDown` scroll.
 - **Text** goes to the field that has the focus. Without one it is lost, and that is no error.
-- **`copied`** is never a password, unless the page's own script gives it.
+- **`copied`** is never a password, unless the page's own script gives it. A text over 1 MiB is neither copied nor cut: the answer is `RESOURCE_LIMIT`, with the
+  events before it done and those after it not.
 - One event that is not as the table says makes the whole `INVALID_REQUEST`, and nothing of it is done.
 
 ## Errors
@@ -236,6 +237,7 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | `selector`, `name` | 4096 bytes | `INVALID_REQUEST` |
 | `text` of `type` and of `input` | 65,536 bytes; 64 as what a key types | `INVALID_REQUEST` |
 | `events` of `input` | 256 | `INVALID_REQUEST` |
+| `copied` of `input` | 1 MiB | `RESOURCE_LIMIT`; the page stays, and nothing is cut |
 | `source`; `args` | 262,144 bytes; 1 MiB | `INVALID_REQUEST` |
 | Value of `evaluate` | 1 MiB | `RESOURCE_LIMIT`; the page stays |
 | Console message; messages kept | 4096 bytes; 128 | Cut short; the oldest goes |
