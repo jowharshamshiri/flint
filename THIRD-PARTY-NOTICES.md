@@ -283,7 +283,9 @@ URLs, forms and origins have the can `slither` built in, which follows the URL S
 | `public-suffix-list` | data | MPL-2.0 |
 | `tzdata` | data | Public domain |
 | `tzcode` | tool | Public domain, and BSD-3-Clause for date.c, newstrftime.3 and strftime.c, which are not used |
+| `cldr-common` | data | Unicode-3.0 |
 | `cldr-json` | data | Unicode-3.0 |
+| `polyglot-source` | test-suite | Apache-2.0 |
 | `w3c-xml-stylesheet` | data | W3C Document License |
 | `unicode-data` | data | Unicode-3.0 |
 | `unicode-east-asian-width` | data | Unicode-3.0 |
