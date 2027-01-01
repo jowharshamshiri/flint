@@ -86,6 +86,11 @@ def main(argv):
     drawn = idl.parse("[Exposed=Window] interface A { undefined f(Dropped d, long x); undefined f(long x); }; [Exposed=Window] interface Dropped {};")
     f = bindings.model(drawn, {"files": [], "drop": ["Dropped"], "interfaces": {"A": {}}})["interfaces"][0]["members"][0]
     check(len(f["overloads"]) == 1 and f["length"] == 1, "an overload that needs a dropped type is left out")
+    lent = bindings.model(tiny, {**good, "interfaces": {"A": {}, "B": {}, "C": {"also": {"A": ["f"]}}}})["interfaces"]
+    f = [x for i in lent if i["name"] == "C" for x in i["members"]]
+    check([x["name"] for x in f] == ["f"] and f[0]["length"] == 0 and len(f[0]["overloads"]) == 2, "an interface has another's member where the profile says so")
+    refused(bindings, tiny, {**good, "interfaces": {"A": {}, "B": {}, "C": {"also": {"A": ["nope"]}}}}, "A.nope, which A does not have", "giving a member that the other lacks")
+    refused(bindings, tiny, {**good, "interfaces": {"A": {"also": {"A": ["f"]}}, "B": {}, "C": {}}}, "which A has itself", "giving a member that there is")
     refused(bindings, tiny, {"interfaces": {"A": {}, "B": {}}}, "B inherits from C", "a parent the profile leaves out")
     refused(bindings, tiny, {"interfaces": {"A": {}}}, "A.b names B", "a member naming an interface left out")
     refused(bindings, tiny, {"interfaces": {"W": {}}}, "not exposed to Window", "an interface not exposed to Window")
