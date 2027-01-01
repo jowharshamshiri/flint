@@ -194,14 +194,14 @@ def judging(gate, rules_path, bindings_path, root):
     check(not v["passed"] and [f["name"] for f in v["failures"]] == ["decode: utf-8"], "a failure beside a set aside one")
 
     # A page whose first script stops on an absent name: the subtests the manifest requires must have run and passed.
-    blocked = {"id": "/x/e.html", "partial": ["structured-clone"], "required": ["blocked"],
-               "set_aside": [{"exclusion": "structured-clone", "names": ["allowed"]}]}
-    error = {"status": "ERROR", "message": "ReferenceError: postMessage is not defined"}
+    blocked = {"id": "/x/e.html", "partial": ["streams"], "required": ["blocked"],
+               "set_aside": [{"exclusion": "streams", "names": ["allowed"]}]}
+    error = {"status": "ERROR", "message": "ReferenceError: ReadableStream is not defined"}
     both = [subtest("allowed", "FAIL", "[object ErrorEvent]"), subtest("blocked", "PASS")]
     check(gate.judge(blocked, error, both, absent)["passed"], "an absent name's uncaught error, with what is required")
-    called = {"status": "ERROR", "message": "TypeError: window.postMessage is not a function"}
+    called = {"status": "ERROR", "message": "TypeError: window.ReadableStream is not a function"}
     check(gate.judge(blocked, called, both, absent)["passed"], "the same through the window, where it is a TypeError")
-    check(not gate.judge(blocked, {"status": "ERROR", "message": "RangeError: window.postMessage is not a function"}, both,
+    check(not gate.judge(blocked, {"status": "ERROR", "message": "RangeError: window.ReadableStream is not a function"}, both,
                          absent)["passed"], "but no other error of that text")
     elsewhere = dict(blocked, partial=["encodings"], set_aside=[{"exclusion": "encodings", "names": ["allowed"]}])
     check(not gate.judge(elsewhere, called, both, absent)["passed"], "nor on a page that is partial for another exclusion")
@@ -213,7 +213,7 @@ def judging(gate, rules_path, bindings_path, root):
     check(not gate.judge({k: v for k, v in blocked.items() if k != "required"}, error, both, absent)["passed"],
           "an uncaught error fails a case that requires no subtest by name")
 
-    rejected = {"status": "ERROR", "message": "Unhandled rejection: postMessage is not defined"}
+    rejected = {"status": "ERROR", "message": "Unhandled rejection: ReadableStream is not defined"}
     check(gate.judge(blocked, rejected, both, absent)["passed"], "the same as a promise's rejection")
     check(not gate.judge(blocked, dict(rejected, message="Unhandled rejection: other is not defined"), both, absent)["passed"],
           "but no other rejection")

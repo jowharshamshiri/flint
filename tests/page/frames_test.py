@@ -336,13 +336,19 @@ def domains(page):
     page.same("() => { " + name + """ const w = f.contentWindow, d = f.contentDocument, l = w.location; w.eval('document.domain = document.domain');
         return [nameOf(() => w.v), nameOf(() => l.href), nameOf(() => l.reload()), nameOf(() => w.frameElement), nameOf(() => { w.v = 1; }), nameOf(() => delete w.v), nameOf(() => Object.defineProperty(w, 'v', {})), nameOf(() => w.addEventListener('x', null)), nameOf(() => EventTarget.prototype.addEventListener.call(w, 'x', null)),
             f.contentWindow === w, w === frames[0], w.parent === window, w.length, w.closed, w.location === l, f.contentDocument, d.title, w.then, nameOf(() => 'nothing' in w), 'then' in w,
-            w.postMessage, 'postMessage' in w, Object.getOwnPropertyDescriptor(w, 'postMessage'), nameOf(() => w.postMessage('x', '*')), nameOf(() => { w.postMessage = 1; })]; }""",
+            typeof w.postMessage, 'postMessage' in w, Object.getOwnPropertyDescriptor(w, 'postMessage').writable, nameOf(() => w.postMessage('x', '*')), nameOf(() => { w.postMessage = 1; })]; }""",
               ["SecurityError"] * 9 + [True, True, True, 0, False, True, None, "Inner", None, "SecurityError", True,
-                                     None, False, None, "other TypeError: w.postMessage is not a function", "SecurityError"], "a frame that sets its domain is closed to the page, but for what is any origin's")
+                                     "function", True, False, [None], "SecurityError"], "a frame that sets its domain is closed to the page, but for what is any origin's")
     page.same("() => { " + name + """ const w = f.contentWindow, l = w.location, d = Object.getOwnPropertyDescriptor(w, 'parent'); return [Object.getPrototypeOf(w), Object.getPrototypeOf(l), nameOf(() => Object.setPrototypeOf(w, {}).x), Reflect.setPrototypeOf(l, null), Object.isExtensible(w), Reflect.preventExtensions(l),
             Reflect.ownKeys(l).map(String), typeof d.get, d.set === undefined, d.enumerable, d.configurable, Object.getPrototypeOf(d.get) === Function.prototype, nameOf(() => l.assign)]; }""",
               [None, None, "other TypeError: Cannot set the prototype", True, True, False, ["href", "replace", "then", "Symbol(Symbol.toStringTag)", "Symbol(Symbol.hasInstance)", "Symbol(Symbol.isConcatSpreadable)"],
                "function", True, False, True, True, "SecurityError"], "and has no prototype and few properties")
+    page.frame("<iframe src=/inner></iframe>")
+    page.same("async () => { " + name + """ const w = f.contentWindow; w.eval(`onmessage = e => { const see = f => { try { return [f()]; } catch (x) { return x.name; } };
+            e.source.postMessage([see(() => e.source.document), see(() => e.source === parent), e.data.a, e.data instanceof Object, e.origin === location.origin], '*'); }; document.domain = document.domain`);
+        const back = new Promise(r => { onmessage = r; }); w.postMessage({ a: 1 }, location.origin); const e = await back; onmessage = null;
+        return [e.data, nameOf(() => e.source.document), e.source === w]; }""",
+              [["SecurityError", [True], 1, True, True], "SecurityError", True], "the two speak by messages, and neither gets at the other by what it hears")
     page.same("() => { const w = f.contentWindow; document.domain = document.domain; return [w.v, w.frameElement === f, f.contentDocument.title, w.location.pathname, w.eval('parent.document.title')]; }", [7, True, "Inner", "/inner", "Empty"],
               "until the page sets it too")
     page.same("() => new Promise(r => { f.onload = () => r([f.contentDocument, f.contentWindow === frames[0]]); f.contentWindow.location.href = '/two'; })", [None, True], "and a document that comes later has not set it")

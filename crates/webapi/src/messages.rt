@@ -1,0 +1,494 @@
+//! Messages between documents (HTML §9.3, "cross-document messaging", and §9.4, "channel messaging"): `postMessage` of a window, and ports in
+//! pairs. A message is made of parts that no realm has (`clone`), and is put together in the document that it goes to, in a task of its own.
+//!
+//! A port that goes with a message is another object where it arrives. What stays is its end of the channel, which has the messages that
+//! nobody has had yet: an object shows an end, or none any more once it was sent away.
+
+use crate::clone::{self, Part};
+use crate::collections::platform;
+use crate::cssom;
+use crate::events::{self, member_value};
+use crate::exception;
+use crate::frames;
+use crate::interfaces::*;
+use crate::nodes::forget_freed;
+use crate::realm::Interfaces;
+use crate::text as units;
+use crate::things::{self, Thing};
+use crate::window::Window;
+use flint_js::agent::{Abrupt, Agent, Completion};
+use flint_js::atom::Key;
+use flint_js::builtins::{argument, symbol_key};
+use flint_js::heap::Roots;
+use flint_js::object::Kind;
+use flint_js::realm::Intrinsic;
+use flint_js::value::{Ref, Value};
+use flint_policy::origin::Origin;
+use flint_policy::url;
+use nest::events::Target;
+use std::collections::{HashMap, VecDeque};
+use std::vec::Vec;
+
+/// The task that gives a document the next message that is for it.
+pub const MESSAGE_TASK: u64 = (1 << 63) + 12;
+
+/// A message on its way: the value, and the ends of the ports that go with it.
+#[derive(Drop)]
+struct Message {
+    parts: Vec<Part>,
+    ports: Vec<u64>,
+}
+
+/// The object that shows an end: its document's realm, and its number among the event targets.
+#[derive(Clone, Copy)]
+struct Shown {
+    realm: u32,
+    number: u64,
+    object: Ref,
+}
+
+/// An end of a channel.
+#[derive(Drop)]
+struct End {
+    other: Option<u64>,
+    shown: Option<Shown>,
+    /// Its messages are given to script, as they come.
+    started: bool,
+    /// `close()` was called on it: it cannot go anywhere any more.
+    closed: bool,
+    queue: VecDeque<Message>,
+}
+
+/// What a task does.
+#[derive(Drop)]
+enum Due {
+    /// A window's message, with the origin that it is for, if it is not for any, and who sent it.
+    Window { message: Message, wanted: Option<Origin>, origin: Vec<u8>, source: u32 },
+    /// The next message of an end.
+    Port(u64),
+}
+
+/// The channels of a page and its frames, and the messages that wait for a task: by the realm that each is for.
+#[derive(Drop)]
+pub struct Ports {
+    ends: HashMap<u64, End>,
+    /// The end that each port shows, by its number among the event targets.
+    shown: HashMap<u64, u64>,
+    next: u64,
+    due: VecDeque<(u32, Due)>,
+}
+
+impl Ports {
+    pub fn new() -> Ports {
+        Ports { ends: HashMap::new(), shown: HashMap::new(), next: 0, due: VecDeque::new() }
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn pair(&mut self) -> (u64, u64) {
+        let first = self.next;
+        let second = first.saturating_add(1);
+        self.next = second.saturating_add(1);
+        for (own, other) in [(first, second), (second, first)] {
+            self.ends.insert(own, End { other: Some(other), shown: None, started: false, closed: false, queue: VecDeque::new() });
+        }
+        (first, second)
+    }
+
+    /// Ends a channel: what the other end has still comes to it.
+    fn part(&mut self, end: u64) {
+        let other = self.ends.get_mut(&end).and_then(|end| end.other.take());
+        if let Some(other) = other.and_then(|other| self.ends.get_mut(&other)) {
+            other.other = None;
+        }
+    }
+
+    /// Forgets the port whose object a collection freed: nobody can send by it, nor hear what comes to it.
+    pub fn forget(&mut self, number: u64) {
+        let Some(end) = self.shown.remove(&number) else { return };
+        self.part(end);
+        let left = self.ends.remove(&end);
+        // Nor what comes to the ports that were on their way to it.
+        let mut lost: Vec<u64> = Vec::new();
+        for message in left.map_or(VecDeque::new(), |end| end.queue) {
+            lost.extend_from_slice(&message.ports);
+        }
+        while let Some(end) = lost.pop() {
+            self.part(end);
+            for message in self.ends.remove(&end).map_or(VecDeque::new(), |end| end.queue) {
+                lost.extend_from_slice(&message.ports);
+            }
+        }
+    }
+
+    /// The collector's roots: a port that has messages to give lives until it gave them, and the two of a channel live as long as one
+    /// does, or as one is on its way.
+    pub fn trace(&self, out: &mut Roots) {
+        for (_, end) in &self.ends {
+            let Some(shown) = end.shown else { continue };
+            if end.started && end.queue.len() > 0 {
+                out.values.push(Value::Object(shown.object));
+            }
+            match end.other.and_then(|other| self.ends.get(&other)).map(|other| other.shown) {
+                Some(Some(other)) => out.links.push((shown.object, Value::Object(other.object))),
+                Some(None) => out.values.push(Value::Object(shown.object)),
+                None => {}
+            }
+        }
+    }
+}
+
+/// Makes the object that shows an end, in the entered document.
+#[unconfined]
+fn show(agent: &mut Agent<Window>, end: u64) -> Completion<Value> {
+    forget_freed(agent)?;
+    let number = agent.host.targets.new_target();
+    let prototype = agent.host.page.interfaces.prototype(I_MESSAGE_PORT);
+    let made = Interfaces::create(agent, I_MESSAGE_PORT, number, prototype, &[])?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    agent.host.targets.set_target(number, object);
+    let realm = agent.host.page.realm;
+    agent.host.ports.shown.insert(number, end);
+    if let Some(end) = agent.host.ports.ends.get_mut(&end) {
+        end.shown = Some(Shown { realm, number, object });
+    }
+    Ok(made)
+}
+
+/// `new MessageChannel()`: it keeps its two ports.
+#[unconfined]
+fn channel(agent: &mut Agent<Window>, new_target: Value, budget: u32) -> Completion<Value> {
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.page.interfaces.prototype(I_MESSAGE_CHANNEL) };
+    let (first, second) = agent.host.ports.pair();
+    let base = agent.roots.len();
+    agent.roots.push(prototype);
+    let first = show(agent, first)?;
+    agent.roots.push(first);
+    let second = show(agent, second)?;
+    agent.roots.push(second);
+    let made = match agent.create_array_from_list(&[first, second], budget) {
+        Ok(ports) => things::add(agent, I_MESSAGE_CHANNEL as u32, prototype, Thing::Channel, ports),
+        Err(abrupt) => Err(abrupt),
+    };
+    agent.roots.truncate(base);
+    Ok(made?.1)
+}
+
+/// One of a channel's two ports.
+#[unconfined]
+fn port_at(agent: &mut Agent<Window>, channel: Value, index: u32, budget: u32) -> Completion<Option<Value>> {
+    let Some((_, handle)) = platform(agent, channel) else { return Err(Abrupt::Defect) };
+    let ports = agent.host.things.held(handle);
+    let Value::Object(list) = ports else { return Err(Abrupt::Defect) };
+    Ok(Some(agent.get(list, Key::Index(index), ports, budget)?))
+}
+
+/// A port's number among the event targets; None for a value that is no port.
+fn port_of(agent: &Agent<Window>, value: Value) -> Option<u64> {
+    platform(agent, value).filter(|&(class, _)| class == I_MESSAGE_PORT as u32).map(|(_, number)| number)
+}
+
+// ---- Sending
+
+fn refused(agent: &mut Agent<Window>, why: &[u8]) -> Abrupt {
+    exception::throw(agent, b"DataCloneError", why)
+}
+
+/// What goes with a message, from its `transfer`: the ports, and the buffers that the sender has no more then ("StructuredSerializeWithTransfer",
+/// §2.7.7).
+#[unconfined]
+fn transferred(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<(Vec<Ref>, Vec<Ref>)> {
+    let (mut ports, mut buffers): (Vec<Ref>, Vec<Ref>) = (Vec::new(), Vec::new());
+    if given == Value::Undefined {
+        return Ok((ports, buffers));
+    }
+    if !given.is_object() {
+        return Err(agent.type_error(b"What is to be transferred is no list"));
+    }
+    for value in agent.iterable_to_list(given, budget)? {
+        agent.roots.push(value);
+        let Value::Object(object) = value else { return Err(agent.type_error(b"What is to be transferred is no object")) };
+        if ports.contains(&object) || buffers.contains(&object) {
+            return Err(refused(agent, b"Something is to be transferred twice"));
+        }
+        let is_buffer = matches!(agent.heap.object(object).map(|object| &object.kind), Some(Kind::ArrayBuffer(_)));
+        if is_buffer {
+            buffers.push(object);
+        } else if port_of(agent, value).is_some() {
+            ports.push(object);
+        } else {
+            return Err(refused(agent, b"Something cannot be transferred"));
+        }
+    }
+    Ok((ports, buffers))
+}
+
+/// Makes a message of a value and what is to go with it, which the sender has no more after that. `own` is the port that it is sent by.
+#[unconfined]
+fn packed(agent: &mut Agent<Window>, value: Value, transfer: Value, own: Option<u64>, budget: u32) -> Completion<Message> {
+    let base = agent.roots.len();
+    let made = packed_steps(agent, value, transfer, own, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+#[unconfined]
+fn packed_steps(agent: &mut Agent<Window>, value: Value, transfer: Value, own: Option<u64>, budget: u32) -> Completion<Message> {
+    agent.roots.push(value);
+    let (ports, buffers) = transferred(agent, transfer, budget)?;
+    if own.is_some() && ports.iter().any(|&port| port_of(agent, Value::Object(port)) == own) {
+        return Err(refused(agent, b"A port cannot go by itself"));
+    }
+    let parts = clone::serialize(agent, value, &ports, budget)?;
+    for &buffer in &buffers {
+        if agent.buffer_byte_length(buffer)?.is_none() {
+            return Err(refused(agent, b"A buffer that is to be transferred is detached"));
+        }
+    }
+    let mut ends: Vec<u64> = Vec::new();
+    for &port in &ports {
+        let end = port_of(agent, Value::Object(port)).and_then(|number| agent.host.ports.shown.get(&number).copied());
+        match end.filter(|end| agent.host.ports.ends.get(end).map_or(false, |end| !end.closed)) {
+            Some(end) => ends.push(end),
+            None => return Err(refused(agent, b"A port that is to be transferred was so before, or is closed")),
+        }
+    }
+    for &buffer in &buffers {
+        agent.detach_array_buffer(buffer)?;
+    }
+    for &end in &ends {
+        if let Some(end) = agent.host.ports.ends.get_mut(&end) {
+            end.started = false;
+            if let Some(shown) = end.shown.take() {
+                agent.host.ports.shown.remove(&shown.number);
+            }
+        }
+    }
+    Ok(Message { parts, ports: ends })
+}
+
+/// Queues a task of a document's, if it is shown still.
+#[unconfined]
+fn queue(agent: &mut Agent<Window>, realm: u32, due: Due) -> Completion<()> {
+    if agent.host.local(realm).is_none() {
+        return Ok(());
+    }
+    agent.host.ports.due.push_back((realm, due));
+    let before = frames::enter_state(agent, realm)?;
+    let queued = match agent.host.elapsed() {
+        Ok(now) => {
+            agent.host.queue(MESSAGE_TASK, now);
+            Ok(())
+        }
+        Err(abrupt) => Err(abrupt),
+    };
+    frames::leave(agent, before)?;
+    queued
+}
+
+/// The document whose script calls, which the running function is of (§8.1.3.6, "incumbent settings object"). Where no script runs, as the
+/// function itself is a promise's handler or a timer's, it is that of the script that gave it as such.
+fn caller(agent: &Agent<Window>) -> u32 {
+    let realm = match agent.frames.last() {
+        Some(frame) => frame.realm,
+        None => agent.host.realm_of_script(agent.active_referrer()).unwrap_or(agent.host.asking),
+    };
+    if agent.host.local(realm).is_some() { realm } else { agent.host.page.realm }
+}
+
+/// `postMessage` of the entered document's window (§9.3.3, "window post message steps").
+#[unconfined]
+fn post_to_window(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<()> {
+    let source = caller(agent);
+    let second = argument(arguments, 1);
+    // The second of the two overloads has one argument more at the most, an object or none.
+    let (wanted, transfer) = if arguments.len() > 2 || !(second.is_nullish() || second.is_object()) {
+        (things::scalar(agent, second, budget)?, argument(arguments, 2))
+    } else {
+        let given = if second.is_nullish() { Value::Undefined } else { member_value(agent, second, b"targetOrigin", budget)? };
+        let wanted = if given == Value::Undefined { units::units(b"/") } else { things::scalar(agent, given, budget)? };
+        (wanted, if second.is_nullish() { Value::Undefined } else { member_value(agent, second, b"transfer", budget)? })
+    };
+    let Some(sender) = agent.host.local(source).map(|local| local.origin.clone()) else { return Err(Abrupt::Defect) };
+    let wanted = if wanted.as_slice() == [0x2A] {
+        None
+    } else if wanted.as_slice() == [0x2F] {
+        Some(sender.clone())
+    } else {
+        match url::parse(&units::utf8(&wanted), None) {
+            Ok(url) => Some(Origin::of(&url)),
+            Err(_) => return Err(exception::throw(agent, b"SyntaxError", b"The origin that the message is for is no URL")),
+        }
+    };
+    let message = packed(agent, argument(arguments, 0), transfer, None, budget)?;
+    let realm = agent.host.page.realm;
+    queue(agent, realm, Due::Window { message, wanted, origin: sender.serialize(), source })
+}
+
+/// `postMessage` of a port (§9.4.4, "message port post message steps"): one whose channel is over has the value serialized all the same.
+#[unconfined]
+fn post_to_port(agent: &mut Agent<Window>, number: u64, arguments: &[Value], budget: u32) -> Completion<()> {
+    let second = argument(arguments, 1);
+    let transfer = if !second.is_object() {
+        if second.is_nullish() { Value::Undefined } else { return Err(agent.type_error(b"What is to be transferred is no list")) }
+    } else {
+        // A list, or a dictionary that has one: Web IDL tells them by whether it can be iterated.
+        let key = symbol_key(agent.intrinsic(Intrinsic::SymbolIterator))?;
+        let Value::Object(object) = second else { return Err(Abrupt::Defect) };
+        if agent.get(object, key, second, budget)?.is_nullish() { member_value(agent, second, b"transfer", budget)? } else { second }
+    };
+    let other = agent.host.ports.shown.get(&number).and_then(|end| agent.host.ports.ends.get(end)).and_then(|end| end.other);
+    let message = packed(agent, argument(arguments, 0), transfer, Some(number), budget)?;
+    let Some(other) = other else { return Ok(()) };
+    // One that takes its own other end along is lost, and the channel with it.
+    if message.ports.contains(&other) {
+        agent.host.ports.part(other);
+        return Ok(());
+    }
+    let Some(end) = agent.host.ports.ends.get_mut(&other) else { return Ok(()) };
+    end.queue.push_back(message);
+    match (end.started, end.shown) {
+        (true, Some(shown)) => queue(agent, shown.realm, Due::Port(other)),
+        _ => Ok(()),
+    }
+}
+
+/// `structuredClone` (§2.7.10): a message that goes nowhere.
+#[unconfined]
+fn copied(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let options = argument(arguments, 1);
+    let transfer = if options.is_nullish() { Value::Undefined } else { member_value(agent, options, b"transfer", budget)? };
+    let message = packed(agent, argument(arguments, 0), transfer, None, budget)?;
+    // The copy is of the realm of the window that it is asked of, which the function need not be of.
+    let realm = agent.host.page.realm;
+    let before = frames::enter(agent, realm)?;
+    let made = put_together(agent, &message, budget);
+    frames::leave(agent, before)?;
+    made
+}
+
+/// The value of a message in the entered realm, with ports of its own for those that came with it.
+#[unconfined]
+fn put_together(agent: &mut Agent<Window>, message: &Message, budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let mut ports: Vec<Value> = Vec::new();
+    for &end in &message.ports {
+        let port = show(agent, end)?;
+        agent.roots.push(port);
+        ports.push(port);
+    }
+    let made = clone::deserialize(agent, &message.parts, &ports, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+/// Has a port give what came and what comes: `start()`, or the first `onmessage` that it gets.
+#[unconfined]
+pub fn start(agent: &mut Agent<Window>, number: u64) -> Completion<()> {
+    let Some(&own) = agent.host.ports.shown.get(&number) else { return Ok(()) };
+    let Some(end) = agent.host.ports.ends.get_mut(&own) else { return Ok(()) };
+    if end.started {
+        return Ok(());
+    }
+    end.started = true;
+    let (waiting, shown) = (end.queue.len(), end.shown);
+    for _ in 0..waiting {
+        if let Some(shown) = shown {
+            queue(agent, shown.realm, Due::Port(own))?;
+        }
+    }
+    Ok(())
+}
+
+// ---- Hearing
+
+/// Gives the entered document the next message that is for it.
+#[unconfined]
+pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let own = agent.host.page.realm;
+    let Some(at) = agent.host.ports.due.iter().position(|(realm, _)| *realm == own) else { return Ok(()) };
+    let Some((_, due)) = agent.host.ports.due.remove(at) else { return Ok(()) };
+    match due {
+        Due::Window { message, wanted, origin, source } => {
+            // What it is for is asked now: another document may be there since.
+            if wanted.map_or(false, |wanted| !wanted.same(&agent.host.page.origin)) {
+                return Ok(());
+            }
+            let source = agent.host.local(source).map_or(Value::Null, |local| local.this);
+            hear(agent, Target::Host(agent.host.page.window), message, &origin, source, budget)
+        }
+        Due::Port(end) => {
+            let Some(end) = agent.host.ports.ends.get_mut(&end) else { return Ok(()) };
+            // It may have gone elsewhere, and there it starts anew.
+            let Some(shown) = end.shown.filter(|shown| end.started && shown.realm == own) else { return Ok(()) };
+            let Some(message) = end.queue.pop_front() else { return Ok(()) };
+            agent.roots.push(Value::Object(shown.object));
+            hear(agent, Target::Host(shown.number), message, b"", Value::Null, budget)
+        }
+    }
+}
+
+/// Fires the `message` event of a message, or `messageerror` if it cannot be put together here.
+#[unconfined]
+fn hear(agent: &mut Agent<Window>, target: Target, message: Message, origin: &[u8], source: Value, budget: u32) -> Completion<()> {
+    let base = agent.roots.len();
+    let heard = hear_steps(agent, target, message, origin, source, budget);
+    agent.roots.truncate(base);
+    heard
+}
+
+#[unconfined]
+fn hear_steps(agent: &mut Agent<Window>, target: Target, message: Message, origin: &[u8], source: Value, budget: u32) -> Completion<()> {
+    agent.roots.push(source);
+    let mut ports: Vec<Value> = Vec::new();
+    for &end in &message.ports {
+        let port = show(agent, end)?;
+        agent.roots.push(port);
+        ports.push(port);
+    }
+    let origin = agent.string(&units::units(origin))?;
+    agent.roots.push(origin);
+    let given = match clone::deserialize(agent, &message.parts, &ports, budget) {
+        Ok(data) => Some(data),
+        Err(Abrupt::Throw(_)) => None,
+        Err(abrupt) => return Err(abrupt),
+    };
+    let data = given.unwrap_or(Value::Null);
+    agent.roots.push(data);
+    let list = cssom::frozen(agent, if given.is_some() { &ports } else { &[] }, budget)?;
+    let values = [(MESSAGE_EVENT_DATA, data), (MESSAGE_EVENT_ORIGIN, origin), (MESSAGE_EVENT_SOURCE, source), (MESSAGE_EVENT_PORTS, list)];
+    let name: &[u8] = if given.is_some() { b"message" } else { b"messageerror" };
+    events::fire(agent, target, None, name, I_MESSAGE_EVENT, (false, false), &values, budget)?;
+    Ok(())
+}
+
+/// The constructor of MessageChannel, and the members of it, of MessagePort and of a window that this module has; None if `id` is another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    match id {
+        NEW_MESSAGE_CHANNEL => return Ok(Some(channel(agent, new_target, budget)?)),
+        MESSAGE_CHANNEL_PORT1 => return port_at(agent, this, 0, budget),
+        MESSAGE_CHANNEL_PORT2 => return port_at(agent, this, 1, budget),
+        WINDOW_POST_MESSAGE => post_to_window(agent, arguments, budget)?,
+        WINDOW_STRUCTURED_CLONE => return Ok(Some(copied(agent, arguments, budget)?)),
+        MESSAGE_PORT_POST_MESSAGE | MESSAGE_PORT_START | MESSAGE_PORT_CLOSE => {
+            let Some(number) = port_of(agent, this) else { return Err(Abrupt::Defect) };
+            match id {
+                MESSAGE_PORT_POST_MESSAGE => post_to_port(agent, number, arguments, budget)?,
+                MESSAGE_PORT_START => start(agent, number)?,
+                _ => if let Some(&end) = agent.host.ports.shown.get(&number) {
+                    agent.host.ports.part(end);
+                    if let Some(end) = agent.host.ports.ends.get_mut(&end) {
+                        end.closed = true;
+                    }
+                },
+            }
+        }
+        _ => return Ok(None),
+    }
+    Ok(Some(Value::Undefined))
+}
