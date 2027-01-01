@@ -59,22 +59,52 @@ struct Committed {
     status: u16,
 }
 
-pub struct Session {
-    id: Vec<u8>,
+/// Where a page is, and where it was: what its navigations change.
+#[derive(Drop)]
+struct Course {
+    /// The page's number.
+    number: u32,
     state: State,
-    viewport: Viewport,
-    timeout_ms: u32,
-    hub: Hub,
     history: History,
     document: Option<Committed>,
-    next_generation: u64,
     /// The navigation that is under way.
     travel: Option<Travel>,
     /// Where the page was that is no more, until why is noted in `failure`, and that until the host was told.
     gone: Option<Url>,
     failure: Option<(Url, Code)>,
+}
+
+impl Course {
+    fn new(number: u32) -> Course {
+        Course { number, state: State::Idle, history: History::new(), document: None, travel: None, gone: None, failure: None }
+    }
+}
+
+pub struct Session {
+    id: Vec<u8>,
+    viewport: Viewport,
+    timeout_ms: u32,
+    hub: Hub,
+    /// The page that is served now: the session's own, which every command is for, but while another has its turn (`turn_to`).
+    at: Course,
+    others: Vec<Course>,
+    next_generation: u64,
     /// The console's last entries.
     console: Console,
+}
+
+/// Has another page be the one that is served: false if there is none of this number.
+fn turn_to(session: &mut Session, number: u32) -> bool {
+    if session.at.number == number {
+        return true;
+    }
+    match session.others.iter_mut().find(|other| other.number == number) {
+        Some(other) => {
+            std::mem::swap(&mut session.at, other);
+            true
+        }
+        None => false,
+    }
 }
 
 /// The folder part of `path`, with its slash; empty for a bare name.
@@ -200,13 +230,13 @@ fn retire(session: &mut Session, broken: Broken) -> Result<Ended, Broken> {
 /// the launcher could not end it, or if a network helper could not be started.
 #[unconfined]
 fn fail_session(session: &mut Session) -> Result<Ended, Broken> {
-    session.state = State::Failed;
-    if let Some(url) = session.document.take().and_then(|document| url::parse(&document.url, None).ok()) {
-        session.gone = Some(url);
+    session.at.state = State::Failed;
+    if let Some(url) = session.at.document.take().and_then(|document| url::parse(&document.url, None).ok()) {
+        session.at.gone = Some(url);
     }
-    session.travel = None;
-    session.hub.drop_own(OWN);
-    let ended = session.hub.end_worker(OWN);
+    session.at.travel = None;
+    session.hub.drop_own(session.at.number);
+    let ended = session.hub.end_worker(session.at.number);
     if session.hub.is_unstarted() { Err(Broken::Refused) } else { ended }
 }
 
@@ -222,20 +252,20 @@ fn note_gone(session: &mut Session, astray: &Astray) {
     if astray.stays {
         return;
     }
-    let was = session.gone.take();
+    let was = session.at.gone.take();
     if let Some(url) = astray.goal.clone().or(was) {
-        session.failure = Some((url, astray.code));
+        session.at.failure = Some((url, astray.code));
     }
 }
 
 /// Tells the host and the program how things are, where that is other than they were told.
 fn note(session: &mut Session) {
-    if let (Some(view), Some((url, code))) = (session.hub.view.as_mut(), session.failure.take()) {
+    if let (Some(view), Some((url, code))) = (session.hub.view.as_mut(), session.at.failure.take()) {
         view.fail(&url, code);
     }
     if session.hub.events.is_on() {
         let (shown, held) = session.hub.view.as_ref().map_or((false, false), |view| (view.own().shows(), view.own().is_held()));
-        let url = session.document.as_ref().map(|document| document.url.as_slice());
+        let url = session.at.document.as_ref().map(|document| document.url.as_slice());
         let line = envelope::session_event(shown, held, url, session.hub.refused.as_deref());
         session.hub.events.note(line);
     }
@@ -392,10 +422,10 @@ fn feed_request(bytes: &[u8], is_last: bool) -> Vec<u8> {
 
 /// Whether a page wants no more of its document while that still comes: it stopped the load, or goes to another that it may go to.
 fn wants_no_more(session: &Session) -> bool {
-    session.hub.pages.own.news.iter().any(|news| match news {
+    session.hub.news(session.at.number).iter().any(|news| match news {
         News::Stopped | News::Reload { .. } => true,
         News::Navigate { url, .. } => session.hub.broker.allow.authorize(url).is_ok(),
-        News::Traverse { delta, .. } => session.history.at(*delta).is_some(),
+        News::Traverse { delta, .. } => session.at.history.at(*delta).is_some(),
         _ => false,
     })
 }
@@ -481,21 +511,21 @@ fn depart(session: &mut Session, url: Url, post: Option<(Vec<u8>, Vec<u8>)>, by:
     -> Result<(), Astray>
 {
     let allowed = session.hub.authorize(&url, by.is_some());
-    let mut trip = Trip::new(OWN, url, by.as_ref(), source.clone(), post, deadline);
+    let mut trip = Trip::new(session.at.number, url, by.as_ref(), source.clone(), post, deadline);
     trip.is_hushed = held;
     if let Err(failure) = allowed {
         session.hub.heed_trip(Ticket::Refused, &mut trip);
         session.hub.responses.ended(Ticket::Refused, Some(Code::PolicyDenied));
         return Err(failed(session, failure));
     }
-    session.hub.drop_own(OWN);
-    session.travel = Some(Travel { trip, delivery: None, step, target, source, by_page: by.is_some(), deadline });
+    session.hub.drop_own(session.at.number);
+    session.at.travel = Some(Travel { trip, delivery: None, step, target, source, by_page: by.is_some(), deadline });
     Ok(())
 }
 
 /// Whether a document is on its way to its worker: there is no page until it is there.
 fn is_delivering(session: &Session) -> bool {
-    match &session.travel {
+    match &session.at.travel {
         Some(travel) => travel.delivery.is_some(),
         None => false,
     }
@@ -516,7 +546,7 @@ fn ask_redirect(session: &mut Session, redirect: &(u64, Url, Url, u8), deadline:
     question.raw(b",\"redirects\":");
     question.number(*redirects as u64);
     question.raw(b"}}");
-    session.hub.give_up(OWN, os::now_ms().saturating_add(DRAIN_MS).min(deadline));
+    session.hub.give_up(session.at.number, os::now_ms().saturating_add(DRAIN_MS).min(deadline));
     let message: &[u8] = match ask(&mut session.hub, &question.bytes, 0, deadline) {
         Asked::Done(_) => return Ok(()),
         Asked::Refused(Code::PolicyDenied, _) => b"the page's form-action does not let its form go where it is redirected",
@@ -535,18 +565,18 @@ fn advance(session: &mut Session) -> Result<bool, Astray> {
 
 /// Where the navigation that is under way goes, or went last.
 fn goal_of(session: &Session) -> Option<Url> {
-    session.travel.as_ref().map(|travel| travel.trip.goal().clone())
+    session.at.travel.as_ref().map(|travel| travel.trip.goal().clone())
 }
 
 /// As `advance`.
 #[unconfined]
 fn go_on(session: &mut Session) -> Result<bool, Astray> {
     loop {
-        let Some(mut travel) = session.travel.take() else { return Ok(true) };
+        let Some(mut travel) = session.at.travel.take() else { return Ok(true) };
         if os::remaining(travel.deadline) == 0 {
             session.hub.responses.ended(Ticket::Document, Some(Code::Timeout));
-            return Err(if travel.delivery.is_some() && session.hub.pages.own.is_asked() {
-                lost(session, Who::Worker(OWN), Broken::Timeout)
+            return Err(if travel.delivery.is_some() && session.hub.is_asked(session.at.number) {
+                lost(session, Who::Worker(session.at.number), Broken::Timeout)
             } else {
                 failed(session, Failure::Broken(Broken::Timeout))
             });
@@ -556,27 +586,27 @@ fn go_on(session: &mut Session) -> Result<bool, Astray> {
                 Ok(None) => {
                     if let Some(redirect) = travel.trip.take_redirect() {
                         ask_redirect(session, &redirect, travel.deadline)?;
-                        session.travel = Some(travel);
+                        session.at.travel = Some(travel);
                         continue;
                     }
-                    session.travel = Some(travel);
+                    session.at.travel = Some(travel);
                     return Ok(false);
                 }
                 Ok(Some(fetched)) => {
                     if let Some(end) = stays(&fetched, travel.by_page) {
-                        session.hub.drop_own(OWN);
+                        session.hub.drop_own(session.at.number);
                         return end;
                     }
                     travel.delivery = Some(deliver(session, fetched, travel.step, travel.target, travel.deadline)?);
-                    session.travel = Some(travel);
+                    session.at.travel = Some(travel);
                 }
                 Err(failure) => return Err(failed(session, failure)),
             }
             continue;
         };
-        if session.hub.pages.own.is_asked() {
-            let Some(answer) = session.hub.pages.own.answered() else {
-                session.travel = Some(travel);
+        if session.hub.is_asked(session.at.number) {
+            let Some(answer) = session.hub.answered(session.at.number) else {
+                session.at.travel = Some(travel);
                 return Ok(false);
             };
             match judged(answer) {
@@ -587,7 +617,7 @@ fn go_on(session: &mut Session) -> Result<bool, Astray> {
                         None => false,
                     };
                     if !confirmed {
-                        return Err(lost(session, Who::Worker(OWN), Broken::Violation(Violation::Malformed)));
+                        return Err(lost(session, Who::Worker(session.at.number), Broken::Violation(Violation::Malformed)));
                     }
                 },
                 // The document is not one that the page shows: it has failed, as one that was not fetched.
@@ -605,19 +635,19 @@ fn go_on(session: &mut Session) -> Result<bool, Astray> {
         let part = match delivery.first.pop_front() {
             Some(part) => part,
             None => {
-                let piece = if !session.hub.pages.own.is_sent_done() && wants_no_more(session) {
+                let piece = if !session.hub.is_sent_done(session.at.number) && wants_no_more(session) {
                     // What it has by now is its document, and the rest is dropped.
-                    session.hub.drop_own(OWN);
+                    session.hub.drop_own(session.at.number);
                     Piece::Bytes(Vec::new(), true)
                 } else {
-                    match session.hub.own_piece(OWN, FEED_BYTES) {
+                    match session.hub.own_piece(session.at.number, FEED_BYTES) {
                         Ok(piece) => piece,
                         Err(broken) => return Err(failed(session, Failure::Broken(broken))),
                     }
                 };
                 match piece {
                     Piece::Nothing => {
-                        session.travel = Some(travel);
+                        session.at.travel = Some(travel);
                         return Ok(false);
                     }
                     Piece::Bytes(bytes, is_last) => {
@@ -633,10 +663,10 @@ fn go_on(session: &mut Session) -> Result<bool, Astray> {
                 }
             }
         };
-        if let Err((who, broken)) = session.hub.begin(OWN, &part, 0) {
+        if let Err((who, broken)) = session.hub.begin(session.at.number, &part, 0) {
             return Err(lost(session, who, broken));
         }
-        session.travel = Some(travel);
+        session.at.travel = Some(travel);
     }
 }
 
@@ -663,7 +693,7 @@ fn deliver(session: &mut Session, fetched: Fetched, step: Move, target: Option<u
     let drained = os::now_ms().saturating_add(DRAIN_MS).min(deadline);
     // The page that is left does nothing more: a script of it that waits for its user is not waited for.
     let _ = session.hub.dismiss(Ends::Program);
-    session.hub.give_up(OWN, drained);
+    session.hub.give_up(session.at.number, drained);
     let _ = drain_console(session, drained);
     tell_notes(session);
     // Where it was scrolled is told by now; where it wants to go counts no more.
@@ -671,21 +701,21 @@ fn deliver(session: &mut Session, fetched: Fetched, step: Move, target: Option<u
     // The document's own generation, with a worker of its own.
     let generation = session.next_generation;
     session.next_generation = session.next_generation.saturating_add(1);
-    session.state = State::Loading;
-    session.document = None;
-    if let Err(broken) = session.hub.start_worker(OWN, generation, Some(fetched.url.clone())) {
-        session.state = State::Failed;
-        let (code, message) = broken_code(&session.hub, Who::Worker(OWN), broken, false);
+    session.at.state = State::Loading;
+    session.at.document = None;
+    if let Err(broken) = session.hub.start_worker(session.at.number, generation, Some(fetched.url.clone())) {
+        session.at.state = State::Failed;
+        let (code, message) = broken_code(&session.hub, Who::Worker(session.at.number), broken, false);
         return Err(astray(code, message, broken.is_fatal()));
     }
-    let count = session.history.entries.len();
-    let at = target.unwrap_or(session.history.index);
+    let count = session.at.history.entries.len();
+    let at = target.unwrap_or(session.at.history.index);
     let visit: &'static [u8] = match target {
-        Some(entry) if entry == session.history.index => b"reload",
+        Some(entry) if entry == session.at.history.index => b"reload",
         Some(_) => b"back_forward",
         None => b"navigate",
     };
-    let place = match (step, session.history.entries.get(at)) {
+    let place = match (step, session.at.history.entries.get(at)) {
         (Move::Replace, Some(entry)) => Place {
             before: at,
             after: count.saturating_sub(at).saturating_sub(1),
@@ -704,7 +734,7 @@ fn deliver(session: &mut Session, fetched: Fetched, step: Move, target: Option<u
             first.push_back(part);
         }
     }
-    if let Err((who, broken)) = session.hub.begin(OWN, &request::viewport(size_of(session.viewport)), 0) {
+    if let Err((who, broken)) = session.hub.begin(session.at.number, &request::viewport(size_of(session.viewport)), 0) {
         return Err(lost(session, who, broken));
     }
     Ok(Delivery { generation, fetched, place, first, sizing: true, fed: false })
@@ -715,17 +745,17 @@ fn commit(session: &mut Session, step: Move, target: Option<usize>, source: Opti
     let url = delivery.fetched.url.to_string().into_bytes();
     let entry = Entry { url: url.clone(), state: delivery.place.state.clone(), scroll: delivery.place.scroll, generation: delivery.generation, source };
     if let Some(index) = target {
-        session.history.index = index;
+        session.at.history.index = index;
     }
     match step {
-        Move::Push => session.history.push(entry),
-        Move::Replace => session.history.replace(entry),
+        Move::Push => session.at.history.push(entry),
+        Move::Replace => session.at.history.replace(entry),
     }
-    session.document = Some(Committed { generation: delivery.generation, url, status: delivery.fetched.status });
-    session.state = State::Ready;
+    session.at.document = Some(Committed { generation: delivery.generation, url, status: delivery.fetched.status });
+    session.at.state = State::Ready;
     session.hub.refused = None;
-    session.gone = None;
-    session.failure = None;
+    session.at.gone = None;
+    session.at.failure = None;
 }
 
 /// Waits until the navigation that is under way has come to its document.
@@ -733,7 +763,7 @@ fn commit(session: &mut Session, step: Move, target: Option<usize>, source: Opti
 fn arrive(session: &mut Session) -> Result<(), Astray> {
     while !advance(session)? {
         note(session);
-        let deadline = match &session.travel {
+        let deadline = match &session.at.travel {
             Some(travel) => travel.deadline,
             None => return Ok(()),
         };
@@ -742,7 +772,7 @@ fn arrive(session: &mut Session) -> Result<(), Astray> {
         }
         // A page may think better of where it goes, while it is there.
         if !is_delivering(session) {
-            let by_page = match &session.travel {
+            let by_page = match &session.at.travel {
                 Some(travel) => travel.by_page,
                 None => false,
             };
@@ -769,20 +799,20 @@ fn unsettled(session: &mut Session, who: Who, broken: Broken) -> Result<(), Astr
 fn settle_broken(session: &mut Session, who: Who, broken: Broken) -> Result<(), Astray> {
     match (who, is_delivering(session)) {
         (Who::Network, false) => {
-            session.travel = None;
+            session.at.travel = None;
             session.hub.responses.ended(Ticket::Document, Some(Code::NetworkError));
             Err(failed(session, Failure::Broken(broken)))
         }
         // The page's own requests fail with it, and so does the rest of its document.
         (Who::Network, true) => {
-            if !session.hub.pages.own.is_sent_done() {
+            if !session.hub.is_sent_done(session.at.number) {
                 return Err(failed(session, Failure::Broken(broken)));
             }
             if session.hub.restart_network() { Ok(()) } else { Err(lost(session, who, broken)) }
         }
         (_, true) => Err(lost(session, who, broken)),
         // The page that is left ends sooner.
-        (_, false) => if session.hub.end_worker(OWN).is_ok() { Ok(()) } else { Err(astray(Code::Internal, b"the launcher could not end a child", true)) },
+        (_, false) => if session.hub.end_worker(session.at.number).is_ok() { Ok(()) } else { Err(astray(Code::Internal, b"the launcher could not end a child", true)) },
     }
 }
 
@@ -818,31 +848,31 @@ enum Wanted {
 #[unconfined]
 fn absorb(session: &mut Session) -> Option<Wanted> {
     let mut wanted: Option<Wanted> = None;
-    for news in std::mem::replace(&mut session.hub.pages.own.news, Vec::new()) {
-        let Some(document) = &mut session.document else { return None };
+    for news in session.hub.take_news(session.at.number) {
+        let Some(document) = &mut session.at.document else { return None };
         match news {
-            News::Scrolled(x, y) => session.history.scroll((x, y)),
+            News::Scrolled(x, y) => session.at.history.scroll((x, y)),
             News::Entry { url, state, replace } => {
                 // The entries are others now: a move among them that is under way is over.
-                if session.travel.as_ref().is_some_and(|travel| travel.target.is_some() && travel.delivery.is_none()) {
-                    session.travel = None;
-                    session.hub.drop_own(OWN);
+                if session.at.travel.as_ref().is_some_and(|travel| travel.target.is_some() && travel.delivery.is_none()) {
+                    session.at.travel = None;
+                    session.hub.drop_own(session.at.number);
                 }
                 document.url = url.to_string().into_bytes();
-                let source = match session.history.current() {
+                let source = match session.at.history.current() {
                     Some(entry) => entry.source.clone(),
                     None => None,
                 };
                 let entry = Entry { url: document.url.clone(), state, scroll: (0, 0), generation: document.generation, source };
-                if replace { session.history.replace(entry) } else { session.history.push(entry) }
+                if replace { session.at.history.replace(entry) } else { session.at.history.push(entry) }
             }
             News::Moved(delta) => {
-                let found = match session.history.at(delta) {
+                let found = match session.at.history.at(delta) {
                     Some((place, entry)) if entry.generation == document.generation => Some((place, entry.url.clone())),
                     _ => None,
                 };
                 if let Some((place, url)) = found {
-                    session.history.index = place;
+                    session.at.history.index = place;
                     document.url = url;
                 }
             }
@@ -863,7 +893,7 @@ const MAX_FOLLOWED: usize = 20;
 fn set_off(session: &mut Session, wanted: Wanted, deadline: u64) -> Result<bool, Astray> {
     match wanted {
         Wanted::To(asked, replace, form, post, policy, upgrades, held) => {
-            let by = session.hub.pages.own.url.clone();
+            let by = session.hub.url(session.at.number);
             let upgrade = match &by {
                 Some(page) if upgrades => Some(Upgrade { place: url::host_and_port(page), form: form.is_some() }),
                 _ => None,
@@ -873,20 +903,20 @@ fn set_off(session: &mut Session, wanted: Wanted, deadline: u64) -> Result<bool,
                 upgrade.apply(&mut url);
             }
             // The page says how much is told of it; where it is, the session knows.
-            let source = match &session.document {
+            let source = match &session.at.document {
                 Some(document) => url::parse(&document.url, None).ok().map(|url| Source { url, policy }),
                 None => None,
             };
             let sent = form.map(|number| (number, url.clone()));
             depart(session, url, post, by, source, if replace { Move::Replace } else { Move::Push }, None, held, deadline)?;
-            if let Some(travel) = session.travel.as_mut() {
+            if let Some(travel) = session.at.travel.as_mut() {
                 travel.trip.form = sent;
                 travel.trip.upgrade = upgrade;
             }
         }
         Wanted::Reload(held) => revisit_entry(session, 0, true, held, deadline)?,
         Wanted::Traverse(delta, held) => {
-            if session.history.at(delta).is_none() {
+            if session.at.history.at(delta).is_none() {
                 return Ok(false);
             }
             revisit_entry(session, delta, true, held, deadline)?;
@@ -911,14 +941,14 @@ fn follow(session: &mut Session, deadline: u64) -> Result<(), Astray> {
 /// Starts to load the document of the entry `delta` from the current one, which there is, again.
 #[unconfined]
 fn revisit_entry(session: &mut Session, delta: i32, by_page: bool, held: bool, deadline: u64) -> Result<(), Astray> {
-    let Some((place, target, source)) = session.history.at(delta).map(|(place, entry)| (place, entry.url.clone(), entry.source.clone())) else {
+    let Some((place, target, source)) = session.at.history.at(delta).map(|(place, entry)| (place, entry.url.clone(), entry.source.clone())) else {
         return Err(astray(Code::NoHistory, b"there is no history entry to go to", false));
     };
     let Ok(url) = url::parse(target.as_slice(), None) else {
         return Err(astray(Code::Internal, b"a history entry's URL did not parse", false));
     };
     depart(session, url, None, None, source, Move::Replace, Some(place), held, deadline)?;
-    if let Some(travel) = session.travel.as_mut() {
+    if let Some(travel) = session.at.travel.as_mut() {
         travel.by_page = by_page;
     }
     Ok(())
@@ -929,7 +959,7 @@ fn arrived(session: &mut Session, id: &[u8], gone: Result<(), Astray>) -> Handle
     if let Err(astray) = gone {
         return failure_of(session, id, astray);
     }
-    let Some(document) = &session.document else { return answer(envelope::failure(Some(id), Code::Internal, b"there is no document")) };
+    let Some(document) = &session.at.document else { return answer(envelope::failure(Some(id), Code::Internal, b"there is no document")) };
     let mut result = Text::new();
     result.raw(b"{\"url\":");
     result.string(document.url.as_slice());
@@ -945,18 +975,18 @@ fn arrived(session: &mut Session, id: &[u8], gone: Result<(), Astray>) -> Handle
 /// navigation is over. A page that does not answer soon is not waited for.
 #[unconfined]
 fn tell_leaving(session: &mut Session) {
-    if session.document.is_none() || session.hub.pages.own.worker.is_none() {
+    if session.at.document.is_none() || !session.hub.has_worker(session.at.number) {
         return;
     }
     let _ = session.hub.dismiss(Ends::Program);
     let until = os::now_ms().saturating_add(DRAIN_MS);
-    if session.hub.begin(OWN, b"{\"leave\":{}}", 0).is_err() {
+    if session.hub.begin(session.at.number, b"{\"leave\":{}}", 0).is_err() {
         return;
     }
-    while session.hub.pages.own.answered().is_none() {
+    while session.hub.answered(session.at.number).is_none() {
         if os::remaining(until) == 0 {
             // Its time is over: it is given up without another wait.
-            session.hub.give_up(OWN, until);
+            session.hub.give_up(session.at.number, until);
             return;
         }
         if let Err((who, _)) = session.hub.round(false, until) {
@@ -1005,14 +1035,14 @@ fn revisit(session: &mut Session, id: &[u8], method: Method) -> Handled {
         Method::Forward => 1,
         _ => 0,
     };
-    let generation = match session.history.at(delta) {
+    let generation = match session.at.history.at(delta) {
         Some((_, entry)) => entry.generation,
         None => {
             let code = if delta == 0 { Code::NoDocument } else { Code::NoHistory };
             return answer(envelope::failure(Some(id), code, b"there is no history entry to go to"));
         }
     };
-    let same = match &session.document {
+    let same = match &session.at.document {
         Some(document) => document.generation == generation,
         None => false,
     };
@@ -1041,6 +1071,23 @@ fn revisit(session: &mut Session, id: &[u8], method: Method) -> Handled {
 /// and the console. False if the supervisor cannot go on.
 #[unconfined]
 fn drift(session: &mut Session) -> bool {
+    let mut goes_on = drift_page(session);
+    let mut others: Vec<u32> = Vec::new();
+    for other in &session.others {
+        others.push(other.number);
+    }
+    for number in others {
+        if goes_on && turn_to(session, number) {
+            goes_on = drift_page(session);
+        }
+    }
+    turn_to(session, OWN);
+    goes_on
+}
+
+/// `drift` of the page that is served.
+#[unconfined]
+fn drift_page(session: &mut Session) -> bool {
     if !is_delivering(session) {
         if let Some(wanted) = absorb(session) {
             let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
@@ -1060,7 +1107,7 @@ fn drift(session: &mut Session) -> bool {
 /// Tells in the console what the page had for it when it ended, and of the cookies and resources that there was no room for.
 fn tell_notes(session: &mut Session) {
     let generation = session.next_generation.saturating_sub(1);
-    for (severity, message) in std::mem::replace(&mut session.hub.pages.own.words, Vec::new()) {
+    for (severity, message) in session.hub.take_words(session.at.number) {
         session.console.push(generation, &severity, message);
     }
     for note in std::mem::replace(&mut session.hub.broker.notes, Vec::new()) {
@@ -1090,7 +1137,7 @@ fn export_state(session: &Session) -> Vec<u8> {
 #[unconfined]
 fn import_state(session: &mut Session, request: &Request) -> Handled {
     let id = &request.id;
-    if session.state != State::Idle && session.state != State::Failed {
+    if session.at.state != State::Idle && session.at.state != State::Failed {
         return answer(envelope::failure(Some(id), Code::InvalidRequest, b"importState is accepted only in Idle or Failed"));
     }
     let Some(given) = request.parameter("snapshot") else {
@@ -1128,7 +1175,7 @@ fn import_state(session: &mut Session, request: &Request) -> Handled {
 
 /// Whether a request's node handle is of the document that the page has.
 fn is_current(session: &Session, request: &Request) -> bool {
-    match (request::generation_of(request), &session.document) {
+    match (request::generation_of(request), &session.at.document) {
         (None, _) => true,
         (Some(Some(generation)), Some(committed)) => committed.generation == generation,
         _ => false,
@@ -1190,7 +1237,7 @@ fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled 
     let mut asked = false;
     loop {
         if asked && !is_delivering(session) {
-            if let Some(answered) = session.hub.pages.own.answered() {
+            if let Some(answered) = session.hub.answered(session.at.number) {
                 return page_answer(session, request, judged(answered), false, answer_by);
             }
         }
@@ -1205,11 +1252,11 @@ fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled 
             },
         }
         // Another document's worker was started, or the page was asked something else: the wait asks again.
-        if session.next_generation != generation || !session.hub.pages.own.is_asked() {
+        if session.next_generation != generation || !session.hub.is_asked(session.at.number) {
             asked = false;
         }
         if !asked && !is_delivering(session) {
-            if let Err((who, broken)) = session.hub.begin(OWN, &request::to_page(request, Some(os::remaining(ends) as u64)), 0) {
+            if let Err((who, broken)) = session.hub.begin(session.at.number, &request::to_page(request, Some(os::remaining(ends) as u64)), 0) {
                 return broke(session, id, who, broken);
             }
             asked = true;
@@ -1223,7 +1270,7 @@ fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled 
             return answer(envelope::failure(Some(id), Code::Timeout, b"the element did not come to the state in time"));
         }
         if let Err((who, broken)) = session.hub.round(false, until) {
-            if who == Who::Network && session.travel.is_none() {
+            if who == Who::Network && session.at.travel.is_none() {
                 if !session.hub.restart_network() {
                     return broke(session, id, who, broken);
                 }
@@ -1257,16 +1304,16 @@ fn take(session: &mut Session, request: &Request) -> Handled {
             return answer(envelope::success(id, &result));
         }
         // Without a page, or a filter, nothing comes.
-        let comes = session.hub.responses.is_asked() && (session.travel.is_some() || session.document.is_some() && !session.hub.pages.own.has_ended());
+        let comes = session.hub.responses.is_asked() && (session.at.travel.is_some() || session.at.document.is_some() && !session.hub.has_ended(session.at.number));
         if !comes || os::remaining(ends) == 0 {
             return answer(envelope::success(id, &session.hub.responses.nothing()));
         }
         if let Err((who, broken)) = session.hub.round(false, ends) {
-            if who == Who::Network && session.travel.is_none() {
+            if who == Who::Network && session.at.travel.is_none() {
                 if !session.hub.restart_network() {
                     return broke(session, id, who, broken);
                 }
-            } else if session.travel.is_none() {
+            } else if session.at.travel.is_none() {
                 return broke(session, id, who, broken);
             } else if let Err(astray) = unsettled(session, who, broken) {
                 return failure_of(session, id, astray);
@@ -1291,7 +1338,7 @@ fn go_along(session: &mut Session) -> Result<bool, Astray> {
 /// it broke.
 #[unconfined]
 fn drain_console(session: &mut Session, deadline: u64) -> Result<bool, (Who, Broken)> {
-    match session.document.as_ref().map(|document| document.generation) {
+    match session.at.document.as_ref().map(|document| document.generation) {
         Some(generation) => drain_page(session, generation, deadline),
         None => Ok(true),
     }
@@ -1382,7 +1429,7 @@ fn carry_out(session: &mut Session, request: Request) -> Handled {
             }
         }
     }
-    match state::admit(session.state, request.method) {
+    match state::admit(session.at.state, request.method) {
         Admission::Refuse(code) => {
             let message: &[u8] = match code {
                 Code::NoHistory => b"there is no history to move through",
@@ -1395,9 +1442,9 @@ fn carry_out(session: &mut Session, request: Request) -> Handled {
     }
     match request.method {
         Method::Info => {
-            let document = session.document.as_ref().map(|document| (document.url.as_slice(), document.generation));
+            let document = session.at.document.as_ref().map(|document| (document.url.as_slice(), document.generation));
             let shown = session.hub.view.as_ref().and_then(|view| view.own().shown());
-            answer(envelope::success(id, &result::info(release::VERSION, &session.id, session.state, document, shown.unwrap_or(size_of(session.viewport)))))
+            answer(envelope::success(id, &result::info(release::VERSION, &session.id, session.at.state, document, shown.unwrap_or(size_of(session.viewport)))))
         }
         Method::HandOver | Method::TakeBack => {
             let held = request.method == Method::HandOver;
@@ -1410,7 +1457,7 @@ fn carry_out(session: &mut Session, request: Request) -> Handled {
             }
         }
         Method::Close => {
-            session.state = State::Closed;
+            session.at.state = State::Closed;
             Handled { response: envelope::success(id, b"{}"), close: true, fatal: false }
         }
         Method::Viewport => {
@@ -1422,7 +1469,7 @@ fn carry_out(session: &mut Session, request: Request) -> Handled {
                 return answer(envelope::failure(Some(id), Code::InvalidRequest, b"a host shows the page, which has the size of its place there"));
             }
             let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
-            if session.hub.pages.own.worker.is_some() {
+            if session.hub.has_worker(session.at.number) {
                 match resize(&mut session.hub, wanted, deadline) {
                     Asked::Done(_) => {}
                     Asked::Refused(code, message) => return answer(envelope::failure(Some(id), code, &message)),
@@ -1505,16 +1552,12 @@ fn start(config: Config, ca_bundle: Vec<u8>, views: bool) -> Result<Session, u8>
     }
     Ok(Session {
         id,
-        state: State::Idle,
         viewport: config.viewport,
         timeout_ms: config.timeout_ms,
         hub,
-        history: History::new(),
-        document: None,
+        at: Course::new(OWN),
+        others: Vec::new(),
         next_generation: IDLE_GENERATION + 1,
-        travel: None,
-        gone: None,
-        failure: None,
         console: Console::new(),
     })
 }
@@ -1569,17 +1612,22 @@ fn serve(mut session: Session) -> u8 {
         }
         note(&mut session);
         let mut until = os::now_ms().saturating_add(60_000);
-        if let Some(travel) = &session.travel {
-            until = until.min(travel.deadline);
+        for course in std::iter::once(&session.at).chain(session.others.iter()) {
+            if let Some(travel) = &course.travel {
+                until = until.min(travel.deadline);
+            }
         }
         let ready = match session.hub.round(true, until) {
             Ok(ready) => ready,
             Err((who, broken)) => {
+                if let Who::Worker(number) | Who::Codec(number) = who {
+                    turn_to(&mut session, number);
+                }
                 let went_on = if who != Who::Network {
                     let astray = lost(&mut session, who, broken);
                     note_gone(&mut session, &astray);
                     !astray.fatal
-                } else if session.travel.is_some() {
+                } else if session.at.travel.is_some() {
                     match unsettled(&mut session, who, broken) {
                         Ok(()) => true,
                         Err(astray) => tell_astray(&mut session, astray),
@@ -1587,6 +1635,7 @@ fn serve(mut session: Session) -> u8 {
                 } else {
                     session.hub.restart_network()
                 };
+                turn_to(&mut session, OWN);
                 if !went_on {
                     let status = fail(EXIT_FATAL, Diagnostic::Fatal, b"", b"a child could not be ended or started again");
                     return shut_down(session, status);
