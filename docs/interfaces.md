@@ -655,7 +655,7 @@ unbounded computation therefore pays for each round it makes, which is what the 
 million short iterations costs a million steps rather than ten million. Charging one step per op would bound the
 same computations but spend the budget on straight-line code; Test262's generated property-escape tests loop over
 every code point in script and fit only with the first accounting. A BigInt is charged by the
-work that its size gives: 128 products of two of its 32-bit limbs are a step, as in multiplying, 32 where its digits are written, and 16 in dividing. Text is charged by the 64 code units for the same
+work that its size gives: 512 products of two of its 32-bit limbs are a step, as in multiplying, 128 where its digits are written, and 64 in dividing. So three powers of 4,096 bits modulo such a number, as logins have them, go through in a task. Text is charged by the 64 code units for the same
 reason: work on text is still paid in proportion to its length, but a call on a short string costs its call's step,
 and Test262's URI tests, which decode every four-byte UTF-8 sequence one call at a time, fit. The matcher is charged
 by the 64 instructions for the same reason: a match pays in proportion to the instructions it runs, backtracking
