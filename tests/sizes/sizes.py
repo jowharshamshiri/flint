@@ -1,7 +1,7 @@
 """What a crate's proofs lack before they can be checked: sizes.py CRATE...
 
 Rattle wants a size for every function that may come back to itself, and a line in specs/Allows.antt for every module that may do more than
-allocate. This reads the sources, and says without a proof, for each folder CRATE:
+allocate. This reads the sources, and says without a proof, for each folder CRATE, its library and its programs:
   - the recursive functions that have no size;
   - the sizes that no longer fit: their function is gone, or has other parameters;
   - the sizes that have to rise, since their function calls one whose size is no smaller;
@@ -77,7 +77,9 @@ class Function:
 class Crate:
     def __init__(self, folder):
         self.folder, self.functions, self.uses, self.modules, self.texts = folder, {}, {}, {}, {}
-        self.read(folder / "src", folder / "src" / "lib.rt", (), False)
+        # A program has its sources in its own folder.
+        place, root = (folder, "main.rt") if (folder / "main.rt").exists() else (folder / "src", "lib.rt")
+        self.read(place, place / root, (), False)
         self.sizes = {}
         for path in sorted((folder / "proofs").rglob("*.antt")):
             for name, arguments, value in SIZE.findall(path.read_text()):
@@ -355,9 +357,11 @@ def main():
         named = {re.search(r'^name = "(.*)"', p.read_text(), re.M)[1]: p.parent for p in root.rglob("rack.toml")}
         uses = {m[1] for p in (folder / "src").rglob("*.rt") for m in re.finditer(r"\buse (\w+)::", p.read_text())}
         others = {n: Crate(f) for n, f in named.items() if n in uses and f != folder and (f / "src" / "lib.rt").exists()}
-        for problem in check(folder, others):
-            print(f"{folder.name}: {problem}")
-            failed = True
+        library = [folder] if (folder / "src" / "lib.rt").exists() else []
+        for each in library + sorted(p.parent for p in folder.glob("src/bin/*/main.rt")):
+            for problem in check(each, others):
+                print(f"{each.name}: {problem}")
+                failed = True
     sys.exit(failed)
 
 

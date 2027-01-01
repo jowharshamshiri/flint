@@ -55,7 +55,7 @@ ALLOWS = """allowances = [
 
 def found(**changed):
     """What sizes.py says of the crate with these of its texts changed, each by what stands for what."""
-    texts = {"lib": LIB, "page": PAGE, "depth": DEPTH, "sizes": SIZES, "allows": ALLOWS}
+    texts = {"lib": LIB, "page": PAGE, "depth": DEPTH, "sizes": SIZES, "allows": ALLOWS, "program": "fn main() {}\n"}
     for name, (old, new) in changed.items():
         assert texts[name].count(old) == 1, (name, old)
         texts[name] = texts[name].replace(old, new)
@@ -65,6 +65,7 @@ def found(**changed):
             "engine/rack.toml": 'name = "flint_engine"\n', "engine/src/lib.rt": ENGINE, "engine/src/agent.rt": AGENT,
             "web/rack.toml": 'name = "flint_web"\n', "web/src/lib.rt": texts["lib"], "web/src/page.rt": texts["page"],
             "web/src/depth.rt": texts["depth"], "web/src/one_tests.rt": "", "web/src/two_tests.rt": "", "web/src/three_tests.rt": "",
+            "web/src/bin/tool/main.rt": texts["program"], "web/src/bin/tool/specs/Allows.antt": '  ("", allocations),\n',
             "web/proofs/Invariants.antt": texts["sizes"], "web/specs/Allows.antt": texts["allows"],
         }
         for name, text in files.items():
@@ -98,6 +99,8 @@ def main():
         ("a size that has to rise", {"sizes": ("budget * 1000 + 0", "budget * 1000 + 4")},
          ["web: page-outer: its size adds 1, and has to add 5, since it calls page-inner"]),
         ("a smaller budget, with which it need not", {"sizes": ("budget * 1000 + 0", "budget * 1000 + 4"), "page": ("inner(agent, budget);", "inner(agent, budget - 1);")}, []),
+        ("a program", {"program": ("fn main() {}", "fn main() { again(2) }\nfn again(n: u32) { if n > 0 { again(n - 1) } }")},
+         ["tool: again: is recursive and has no size; by its calls, 0"]),
         ("a module of tests", {"lib": ("mod two_tests;\n", "mod two_tests;\n#[cfg(test)]\nmod three_tests;\n")}, ["web: three_tests: has no line in specs/Allows.antt"]),
     ]
     for name, changed, wanted in cases:
