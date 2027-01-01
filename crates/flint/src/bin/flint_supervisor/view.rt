@@ -3,6 +3,7 @@
 //! generation here, so that a page cannot give its own out as another's, and the host is told whose document that is before the first picture
 //! of it.
 
+use crate::hub::OWN;
 use crate::os::{self, Read, Written};
 use flint_policy::origin::{self, Origin};
 use flint_wire::errors::Code;
@@ -16,9 +17,6 @@ use std::vec::Vec;
 
 /// How many bytes may wait for the host before the worker's pictures are no longer read, which then paints none.
 const MAX_BACKLOG: usize = 1024 * 1024;
-
-/// The session's own page.
-const PAGE: u32 = 0;
 
 /// The longest text that is copied, and the longest title, in bytes.
 const COPIED_BYTES: usize = 1024 * 1024;
@@ -82,13 +80,243 @@ pub fn margin(time: u64) -> u64 {
 /// The longest text of a dialog, in bytes: what the worker cuts it to, at most 3 a UTF-16 unit.
 const DIALOG_BYTES: usize = 3 * 4096;
 
+/// What the host is to be told, as far as it takes it.
+#[derive(Drop)]
+struct Out {
+    /// What waits for the host, and how much of the first was written.
+    queue: VecDeque<Vec<u8>>,
+    sent: usize,
+    waiting: usize,
+    /// It takes nothing any more.
+    gone: bool,
+}
+
+impl Out {
+    /// Takes what a page has for the host.
+    fn take(&mut self, page: &mut Shown) {
+        for framed in std::mem::replace(&mut page.said, Vec::new()) {
+            self.put(framed);
+        }
+    }
+
+    fn put(&mut self, framed: Vec<u8>) {
+        if !self.gone {
+            self.waiting = self.waiting.saturating_add(framed.len());
+            self.queue.push_back(framed);
+        }
+    }
+
+    /// Writes what the host takes: false once it takes nothing any more.
+    #[unconfined]
+    fn flush(&mut self) -> bool {
+        while let Some(first) = self.queue.front() {
+            let rest = first.get(self.sent..).unwrap_or(&[]);
+            if rest.len() == 0 {
+                self.queue.pop_front();
+                self.sent = 0;
+                continue;
+            }
+            match os::write_some(os::VIEW_OUTPUT, rest) {
+                Written::Bytes(count) => {
+                    self.sent = self.sent.saturating_add(count);
+                    self.waiting = self.waiting.saturating_sub(count);
+                }
+                Written::Full => return true,
+                Written::Gone => {
+                    self.gone = true;
+                    self.queue = VecDeque::new();
+                    self.waiting = 0;
+                    self.sent = 0;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// The host's two streams, and what it has of each page.
 #[derive(Drop)]
 pub struct View {
-    /// What came of a frame of the host's, and of the worker's.
+    /// What came of a frame of the host's.
     host: Frames,
+    out: Out,
+    /// The host broke the view: what waits is written, and nothing more is taken from either.
+    over: bool,
+    /// The session's own page, and those that it opened.
+    own: Shown,
+    opened: Vec<Shown>,
+}
+
+impl View {
+    pub fn new() -> View {
+        View { host: Frames::new(), out: Out { queue: VecDeque::new(), sent: 0, waiting: 0, gone: false }, over: false, own: Shown::new(OWN), opened: Vec::new() }
+    }
+
+    /// Whether the host is heard, the workers' pictures are taken, and something waits for the host.
+    pub fn hears(&self) -> bool {
+        !self.over
+    }
+
+    pub fn takes(&self) -> bool {
+        !self.over && self.out.waiting <= MAX_BACKLOG
+    }
+
+    pub fn waits(&self) -> bool {
+        !self.out.gone && self.out.waiting > 0
+    }
+
+    /// The session's own page, as the host has it.
+    pub fn own(&self) -> &Shown {
+        &self.own
+    }
+
+    /// The program gave its page this size.
+    pub fn size(&mut self, size: (u32, u32)) {
+        self.own.program = size;
+    }
+
+    /// Ends the view, and says why in its last frame: what the workers are to be told.
+    fn end(&mut self, why: &[u8]) -> Vec<(u32, Words)> {
+        let mut words = Text::new();
+        words.raw(b"{\"ended\":{\"reason\":");
+        words.string(why);
+        words.raw(b"}}");
+        let gone = self.leave();
+        if let Some(framed) = view::words(&words.bytes) {
+            self.out.put(framed);
+        }
+        gone
+    }
+
+    /// Nobody shows a page any more: what the workers are to be told.
+    fn leave(&mut self) -> Vec<(u32, Words)> {
+        self.over = true;
+        let mut out: Vec<(u32, Words)> = Vec::new();
+        for page in std::iter::once(&mut self.own).chain(self.opened.iter_mut()) {
+            if let Some(words) = page.leave() {
+                out.push((page.number, words));
+            }
+            self.out.take(page);
+        }
+        out
+    }
+
+    /// Writes what the host takes. Once it takes nothing any more the view is over, which the workers are to be told.
+    #[unconfined]
+    pub fn flush(&mut self) -> Vec<(u32, Words)> {
+        if self.out.flush() { Vec::new() } else { self.leave() }
+    }
+
+    /// Reads what the host says: what the workers are to be told of it, in order.
+    #[unconfined]
+    pub fn hear(&mut self) -> Vec<(u32, Words)> {
+        let mut out: Vec<(u32, Words)> = Vec::new();
+        let mut buffer = [0u8; 65536];
+        let refused = match os::read(os::VIEW_INPUT, &mut buffer) {
+            Read::Nothing => return out,
+            Read::Bytes(count) => if self.host.push(&buffer[..count]) { None } else { Some(b"a frame is longer than 16 MiB, or has no byte".as_slice()) },
+            Read::End | Read::Failed => Some(b"the host ended its stream".as_slice()),
+        };
+        while let Some(body) = self.host.next() {
+            match view::said(&body) {
+                Some(said) => {
+                    // One that is not there, as one that closed as the host spoke of it, hears nothing.
+                    let Some(page) = find(&mut self.own, &mut self.opened, page_of(&said)) else { continue };
+                    if let Some(words) = page.act(said) {
+                        out.push((page.number, words));
+                    }
+                    self.out.take(page);
+                }
+                None => {
+                    out.extend(self.end(b"a frame is none of schemas/view-v1.json"));
+                    return out;
+                }
+            }
+        }
+        if let Some(why) = refused {
+            out.extend(self.end(why));
+        }
+        out
+    }
+
+    /// A page's worker has another document, or none: what it is to be told.
+    pub fn enter(&mut self, number: u32, document: Option<Document>) -> Option<Words> {
+        let page = find(&mut self.own, &mut self.opened, number)?;
+        let words = page.enter(document);
+        self.out.take(page);
+        words
+    }
+
+    /// A page's request `request` asks its user by a dialog, which the host is told of: false if it is none as the worker may ask.
+    pub fn ask(&mut self, number: u32, request: u64, dialog: Value<'_>) -> bool {
+        let Some(page) = find(&mut self.own, &mut self.opened, number) else { return false };
+        let is_one = page.ask(request, dialog);
+        self.out.take(page);
+        is_one
+    }
+
+    /// Hands the session's own page to its user alone, or back to the program too: what the worker is to be told.
+    pub fn hand_over(&mut self, held: bool) -> Option<Words> {
+        let words = self.own.hand_over(held);
+        self.out.take(&mut self.own);
+        words
+    }
+
+    /// Ends the dialog of a page that is open, as if the user had dismissed it, unless it asks whether the page may be left.
+    pub fn dismiss(&mut self, number: u32, why: Ends) {
+        if let Some(page) = find(&mut self.own, &mut self.opened, number) {
+            page.dismiss(why);
+            self.out.take(page);
+        }
+    }
+
+    /// What pages are to be told of their dialogs.
+    pub fn take_answers(&mut self) -> Vec<(u32, Answer)> {
+        let mut out: Vec<(u32, Answer)> = Vec::new();
+        for page in std::iter::once(&mut self.own).chain(self.opened.iter_mut()) {
+            if let Some(answer) = page.answer.take() {
+                out.push((page.number, answer));
+            }
+        }
+        out
+    }
+
+    /// The document of the session's own page could not be loaded, or its worker is no more: its URL, and why.
+    pub fn fail(&mut self, url: &Url, code: Code) {
+        self.own.fail(url, code);
+        self.out.take(&mut self.own);
+    }
+
+    /// Reads what a page's worker made for the user, from its line `pictures`: false if it is none of what it may say.
+    #[unconfined]
+    pub fn take(&mut self, number: u32, pictures: u32) -> bool {
+        let Some(page) = find(&mut self.own, &mut self.opened, number) else { return true };
+        let is_sound = page.take(pictures);
+        self.out.take(page);
+        is_sound
+    }
+}
+
+fn find<'a>(own: &'a mut Shown, opened: &'a mut [Shown], number: u32) -> Option<&'a mut Shown> {
+    if number == own.number { Some(own) } else { opened.iter_mut().find(|page| page.number == number) }
+}
+
+/// The page that the host speaks of.
+fn page_of(said: &Said) -> u32 {
+    match said {
+        Said::Show { page, .. } | Said::Hide { page } | Said::Focus { page, .. } | Said::Done { page } | Said::Answer { page, .. } | Said::Input { page, .. } => *page,
+    }
+}
+
+/// A page as the host has it, which shows it or does not.
+#[derive(Drop)]
+pub struct Shown {
+    number: u32,
+    /// What came of a frame of the worker's.
     worker: Frames,
     place: Option<Place>,
-    /// It can show dialogs, and the one that is open.
+    /// The host can show dialogs, and the one that is open.
     dialogs: bool,
     /// The page is its user's alone.
     held: bool,
@@ -114,40 +342,16 @@ pub struct View {
     floats: bool,
     caret: bool,
     shaped: bool,
-    /// What waits for the host, and how much of the first was written.
-    queue: VecDeque<Vec<u8>>,
-    sent: usize,
-    waiting: usize,
-    /// The host broke the view: what waits is written, and nothing more is taken from either.
-    over: bool,
-    /// It takes nothing any more.
-    gone: bool,
+    /// What the host is to be told of it: the view takes that at once.
+    said: Vec<Vec<u8>>,
 }
 
-impl View {
-    pub fn new() -> View {
-        View {
-            host: Frames::new(), worker: Frames::new(), place: None, dialogs: false, held: false, attended: true, dialog: None, asked: 0, answer: None, program: (1280, 720), document: None, title: Vec::new(), loaded: false, failure: None, ended: None, told: None, floats: false, caret: false, shaped: false,
-            queue: VecDeque::new(), sent: 0, waiting: 0, over: false, gone: false,
+impl Shown {
+    fn new(number: u32) -> Shown {
+        Shown {
+            number, worker: Frames::new(), place: None, dialogs: false, held: false, attended: true, dialog: None, asked: 0, answer: None, program: (1280, 720), document: None, title: Vec::new(),
+            loaded: false, failure: None, ended: None, told: None, floats: false, caret: false, shaped: false, said: Vec::new(),
         }
-    }
-
-    /// Whether the host is heard, the worker's pictures are taken, and something waits for the host.
-    pub fn hears(&self) -> bool {
-        !self.over
-    }
-
-    pub fn takes(&self) -> bool {
-        !self.over && self.waiting <= MAX_BACKLOG
-    }
-
-    pub fn waits(&self) -> bool {
-        !self.gone && self.waiting > 0
-    }
-
-    /// The program gave the page this size.
-    pub fn size(&mut self, size: (u32, u32)) {
-        self.program = size;
     }
 
     /// A host shows the page.
@@ -161,86 +365,32 @@ impl View {
     }
 
     fn put(&mut self, framed: Option<Vec<u8>>) {
-        if let (Some(framed), false) = (framed, self.gone) {
-            self.waiting = self.waiting.saturating_add(framed.len());
-            self.queue.push_back(framed);
+        if let Some(framed) = framed {
+            self.said.push(framed);
         }
     }
 
-    /// Ends the view, and says why in its last frame.
-    fn end(&mut self, why: &[u8]) -> Option<Words> {
+    /// Begins words for the host: `name` with the page's number, and what comes after.
+    fn begin(&self, name: &[u8], after: &[u8]) -> Text {
         let mut words = Text::new();
-        words.raw(b"{\"ended\":{\"reason\":");
-        words.string(why);
-        words.raw(b"}}");
+        words.raw(b"{\"");
+        words.raw(name);
+        words.raw(b"\":{\"page\":");
+        words.number(self.number as u64);
+        words.raw(after);
+        words
+    }
+
+    /// Nobody shows the page any more: what the worker is to be told.
+    fn leave(&mut self) -> Option<Words> {
         self.dismiss(Ends::Host);
         self.set_holder(false);
-        self.put(view::words(&words.bytes));
-        self.over = true;
         self.place.take().map(|_| view::hide(self.program))
-    }
-
-    /// Writes what the host takes. Once it takes nothing any more the view is over, which the worker is to be told.
-    #[unconfined]
-    pub fn flush(&mut self) -> Option<Words> {
-        while let Some(first) = self.queue.front() {
-            let rest = first.get(self.sent..).unwrap_or(&[]);
-            if rest.len() == 0 {
-                self.queue.pop_front();
-                self.sent = 0;
-                continue;
-            }
-            match os::write_some(os::VIEW_OUTPUT, rest) {
-                Written::Bytes(count) => {
-                    self.sent = self.sent.saturating_add(count);
-                    self.waiting = self.waiting.saturating_sub(count);
-                }
-                Written::Full => return None,
-                Written::Gone => {
-                    self.gone = true;
-                    self.over = true;
-                    self.queue = VecDeque::new();
-                    self.waiting = 0;
-                    self.sent = 0;
-                    self.dismiss(Ends::Host);
-                    self.held = false;
-                    return self.place.take().map(|_| view::hide(self.program));
-                }
-            }
-        }
-        None
-    }
-
-    /// Reads what the host says: what the worker is to be told of it, in order.
-    #[unconfined]
-    pub fn hear(&mut self) -> Vec<Words> {
-        let mut out: Vec<Words> = Vec::new();
-        let mut buffer = [0u8; 65536];
-        let refused = match os::read(os::VIEW_INPUT, &mut buffer) {
-            Read::Nothing => return out,
-            Read::Bytes(count) => if self.host.push(&buffer[..count]) { None } else { Some(b"a frame is longer than 16 MiB, or has no byte".as_slice()) },
-            Read::End | Read::Failed => Some(b"the host ended its stream".as_slice()),
-        };
-        while let Some(body) = self.host.next() {
-            match view::said(&body) {
-                Some(said) => if let Some(words) = self.act(said) {
-                    out.push(words);
-                },
-                None => {
-                    out.extend(self.end(b"a frame is none of schemas/view-v1.json"));
-                    return out;
-                }
-            }
-        }
-        if let Some(why) = refused {
-            out.extend(self.end(why));
-        }
-        out
     }
 
     fn act(&mut self, said: Said) -> Option<Words> {
         match said {
-            Said::Show { page: PAGE, place, dialogs } => {
+            Said::Show { place, dialogs, .. } => {
                 let words = view::show(&place, dialogs, self.attended, self.held);
                 self.dialogs = dialogs;
                 if !dialogs {
@@ -250,19 +400,19 @@ impl View {
                 self.tell();
                 Some(words)
             }
-            Said::Answer { page: PAGE, number, accepts, text } => {
+            Said::Answer { number, accepts, text, .. } => {
                 // One to a dialog that was dismissed meanwhile is none.
                 if let Some(dialog) = self.dialog.take_if(|dialog| dialog.number == number) {
                     self.answer = Some((dialog.request, result_of(accepts, false, &text)));
                 }
                 None
             }
-            Said::Focus { page: PAGE, has, to_end } => {
+            Said::Focus { has, to_end, .. } => {
                 self.attended = has;
                 if self.place.is_some() { Some(view::focus(has, to_end)) } else { None }
             }
-            Said::Done { page: PAGE } => self.hand_over(false),
-            Said::Hide { page: PAGE } => {
+            Said::Done { .. } => self.hand_over(false),
+            Said::Hide { .. } => {
                 self.set_holder(false);
                 self.attended = true;
                 self.dismiss(Ends::Host);
@@ -272,18 +422,16 @@ impl View {
                 Some(view::hide(self.program))
             }
             // What the user did to a document that is not there any more is for no other.
-            Said::Input { page: PAGE, number, generation, events } => {
+            Said::Input { number, generation, events, .. } => {
                 // The page does nothing while it waits for its user, and what was done meanwhile was not meant for what comes after.
                 let is_seen = self.dialog.is_none() && self.place.is_some() && self.document.as_ref().map_or(false, |document| document.generation == generation);
                 if is_seen { Some(view::input(number, &events)) } else { None }
             }
-            // A page that is not there, as one that closed as the host spoke of it.
-            _ => None,
         }
     }
 
     /// The worker has another document, or none: what of the last one's is not whole is nothing. Where it is to be shown.
-    pub fn enter(&mut self, document: Option<Document>) -> Option<Words> {
+    fn enter(&mut self, document: Option<Document>) -> Option<Words> {
         // The page that waited for it is gone.
         self.dismiss(Ends::Host);
         self.answer = None;
@@ -301,7 +449,7 @@ impl View {
     }
 
     /// The page's request `request` asks its user by a dialog, which the host is told of: false if it is none as the worker may ask.
-    pub fn ask(&mut self, request: u64, dialog: Value<'_>) -> bool {
+    fn ask(&mut self, request: u64, dialog: Value<'_>) -> bool {
         let Some((kind, text, offered)) = dialog_of(dialog) else { return false };
         let (Some(document), None, true) = (&self.document, &self.dialog, self.dialogs && self.place.is_some()) else {
             // It asks as the host goes, or more than one at a time.
@@ -309,8 +457,7 @@ impl View {
             return true;
         };
         self.asked = self.asked.saturating_add(1);
-        let mut words = Text::new();
-        words.raw(b"{\"dialog\":{\"page\":0,\"open\":{\"number\":");
+        let mut words = self.begin(b"dialog", b",\"open\":{\"number\":");
         words.counter(self.asked);
         words.raw(b",\"kind\":");
         words.string(kind);
@@ -337,12 +484,12 @@ impl View {
             return false;
         }
         self.held = held;
-        self.put(view::words(if held { b"{\"holder\":{\"page\":0,\"host\":true}}" } else { b"{\"holder\":{\"page\":0,\"host\":false}}" }));
+        self.put(view::words(&self.begin(b"holder", if held { b",\"host\":true}}" } else { b",\"host\":false}}" }).bytes));
         true
     }
 
     /// Hands the page to its user alone, or back to the program too: what the worker is to be told.
-    pub fn hand_over(&mut self, held: bool) -> Option<Words> {
+    fn hand_over(&mut self, held: bool) -> Option<Words> {
         if self.set_holder(held) { Some(view::holder(held)) } else { None }
     }
 
@@ -352,35 +499,30 @@ impl View {
     }
 
     /// Ends the dialog that is open, as if the user had dismissed it, unless it asks whether the page may be left.
-    pub fn dismiss(&mut self, why: Ends) {
+    fn dismiss(&mut self, why: Ends) {
         if let Some(dialog) = self.dialog.take() {
             // A page that asks before it is left is left where nobody is there to say so, and stays where somebody is and did not.
             self.answer = Some((dialog.request, result_of(dialog.leaves && why == Ends::Host, why == Ends::Time, b"")));
-            self.put(view::words(b"{\"dialog\":{\"page\":0,\"open\":null}}"));
+            self.put(view::words(&self.begin(b"dialog", b",\"open\":null}}").bytes));
         }
-    }
-
-    /// What the page is to be told of its dialog.
-    pub fn take_answer(&mut self) -> Option<Answer> {
-        self.answer.take()
     }
 
     /// Takes back what the host was told of the state of a page that is no more: the next one's worker tells only what is other than at a
     /// page's start.
     fn clear(&mut self) {
-        for (was, words) in [
-            (std::mem::replace(&mut self.floats, false), b"{\"float\":{\"page\":0,\"at\":null}}".as_slice()),
-            (std::mem::replace(&mut self.caret, false), b"{\"caret\":{\"page\":0,\"at\":null}}"),
-            (std::mem::replace(&mut self.shaped, false), b"{\"cursor\":{\"page\":0,\"shape\":\"default\"}}"),
+        for (was, name, none) in [
+            (std::mem::replace(&mut self.floats, false), b"float".as_slice(), b",\"at\":null}}".as_slice()),
+            (std::mem::replace(&mut self.caret, false), b"caret", b",\"at\":null}}"),
+            (std::mem::replace(&mut self.shaped, false), b"cursor", b",\"shape\":\"default\"}}"),
         ] {
             if was {
-                self.put(view::words(words));
+                self.put(view::words(&self.begin(name, none).bytes));
             }
         }
     }
 
     /// The page's document could not be loaded, or its worker is no more: its URL, and why.
-    pub fn fail(&mut self, url: &Url, code: Code) {
+    fn fail(&mut self, url: &Url, code: Code) {
         self.document = None;
         self.clear();
         self.failure = Some((url.clone(), code));
@@ -398,8 +540,7 @@ impl View {
             (None, Some((url, code))) => (Document::of(0, url), Some(*code)),
             (None, None) => return,
         };
-        let mut words = Text::new();
-        words.raw(b"{\"page\":{\"page\":0,\"generation\":");
+        let mut words = self.begin(b"page", b",\"generation\":");
         words.counter(document.generation);
         words.raw(b",\"url\":");
         words.string(&document.url);
@@ -425,7 +566,7 @@ impl View {
 
     /// Reads what the worker made for the user, from its line `pictures`: false if it is none of what it may say.
     #[unconfined]
-    pub fn take(&mut self, pictures: u32) -> bool {
+    fn take(&mut self, pictures: u32) -> bool {
         let mut buffer = [0u8; 65536];
         match os::read(pictures, &mut buffer) {
             Read::Nothing => return true,
@@ -459,7 +600,7 @@ impl View {
         if head.layer == Layer::Page && place.pixels() != Some(head.whole) {
             return Some(());
         }
-        self.put(frame(&view::stamped(body, PAGE, generation)));
+        self.put(frame(&view::stamped(body, self.number, generation)));
         Some(())
     }
 
@@ -484,14 +625,14 @@ impl View {
             self.tell();
             return Some(());
         }
-        let mut out = Text::new();
+        let mut out: Text;
         if let Some(shape) = root.get("cursor") {
             let shape = shape.as_str().filter(|shape| SHAPES.contains(shape))?;
-            out.raw(b"{\"cursor\":{\"page\":0,\"shape\":");
+            out = self.begin(b"cursor", b",\"shape\":");
             out.string(shape.as_bytes());
             self.shaped = shape != "default";
         } else if let Some(caret) = root.get("caret") {
-            out.raw(b"{\"caret\":{\"page\":0,\"at\":");
+            out = self.begin(b"caret", b",\"at\":");
             self.caret = caret.kind() != Kind::Null;
             if !self.caret {
                 out.raw(b"null");
@@ -499,20 +640,20 @@ impl View {
                 push_place(&mut out, caret, &["x", "y", "width", "height"])?;
             }
         } else if let Some(unused) = root.get("unused") {
-            out.raw(b"{\"unused\":{\"page\":0,\"number\":");
+            out = self.begin(b"unused", b",\"number\":");
             out.counter(text::counter_of(unused.get("number")?)?);
             out.raw(b",\"event\":");
             out.number(text::integer(unused.get("event")?, 0, 255)?);
         } else if let Some(leave) = root.get("leave") {
-            out.raw(b"{\"leave\":{\"page\":0,\"back\":");
+            out = self.begin(b"leave", b",\"back\":");
             out.boolean(leave.get("back")?.as_bool()?);
         } else if let Some(copied) = root.get("copied") {
             let copied = copied.as_str().filter(|copied| copied.len() <= COPIED_BYTES)?;
-            out.raw(b"{\"copied\":{\"page\":0,\"text\":");
+            out = self.begin(b"copied", b",\"text\":");
             out.string(copied.as_bytes());
         } else {
             let float = root.get("float")?;
-            out.raw(b"{\"float\":{\"page\":0,\"at\":");
+            out = self.begin(b"float", b",\"at\":");
             self.floats = float.kind() != Kind::Null;
             if self.floats {
                 push_place(&mut out, float, &["x", "y"])?;
