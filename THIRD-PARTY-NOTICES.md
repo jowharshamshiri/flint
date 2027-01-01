@@ -242,6 +242,11 @@ Database 18.0.0 (© 1991-2026 Unicode, Inc.), under the Unicode licence: [licens
 Layout and line breaking have the can `kink` built in, whose tables are made from the Unicode Character Database 18.0.0 (© 1991-2026 Unicode, Inc.),
 under the Unicode licence: [licenses/unicode.txt](licenses/unicode.txt).
 
+JavaScript's dates have the can `almanac` built in. Its table of the months of the calendar of Umm al-Qura is made from the file i18n/islamcal.cpp of
+[ICU 78.3](https://github.com/unicode-org/icu/releases/tag/release-78.3) (© 2016 and later: Unicode, Inc. and others; Copyright (C) 2003-2015, International
+Business Machines Corporation and others. All Rights Reserved.), under the Unicode licence and, for what was in ICU before 2016, the ICU licence:
+[licenses/icu.txt](licenses/icu.txt) has both.
+
 CSS and painting have the can `coral` built in. It includes material copied from or derived from
 [CSS Color Module Level 4](https://www.w3.org/TR/2026/CRD-css-color-4-20261217/) (Copyright © 2026 World Wide Web Consortium), the matrices of
 its color spaces and its named colors, under the W3C Software and Document License: [licenses/w3c-software.txt](licenses/w3c-software.txt).
@@ -275,7 +280,7 @@ URLs, forms and origins have the can `slither` built in, which follows the URL S
 | `woff2` | library | MIT |
 | `glibc` | library | LGPL-2.1-or-later |
 | `mathcan` | can | Apache-2.0, with a part made from musl (MIT) |
-| `almanac` | can | Apache-2.0 |
+| `almanac` | can | Apache-2.0, with a table made from ICU's source (Unicode-3.0 AND ICU) |
 | `shed` | can | Apache-2.0 |
 | `ampersnake` | can | Apache-2.0 |
 | `jaws` | can | Apache-2.0 |
