@@ -105,7 +105,12 @@ class Crate:
         for m in re.finditer(r"((?:#\[[^\n]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?(?:const )?fn (\w+)\s*(<[^(]*>)?\(", text):
             last = closing(text, m.end() - 1)
             begin = text.find("{", last)
-            if begin < 0 or ";" in re.sub(r"\[[^\]]*\]", "", text[last:begin]) or "#[partial]" in m[1]:
+            # A contract stands between the head and the body, each clause in brackets of its own.
+            after = last
+            while begin >= 0 and re.search(r"\b(?:requires|ensures|total_if)(?:\s+\w+)?\s*$", text[after:begin]):
+                after = closing(text, begin) + 1
+                begin = text.find("{", after)
+            if begin < 0 or ";" in re.sub(r"\[[^\]]*\]", "", text[after:begin]) or "#[partial]" in m[1]:
                 continue
             owner, number = next(((h, n) for a, b, h, n in owners if a < m.start() < b), (None, []))
             kind, trait, spelled = None, None, []

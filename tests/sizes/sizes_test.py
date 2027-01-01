@@ -88,6 +88,8 @@ def main():
         ("a function without a size", {"sizes": ("page-inner-size agent budget = budget * 1000 + 0\n", "")},
          ["web: page-inner: is recursive and has no size; by its calls, budget * 1000 + 0"]),
         ("one that calls itself", {"sizes": ("depth-down-size depth = depth\n", "")}, ["web: depth-down: is recursive and has no size; by its calls, 0"]),
+        ("a function with a contract", {"depth": ("fn down(depth: u32) {", "fn down(depth: u32)\n    requires { depth < 9 }\n    ensures result { true }\n    total_if { true }\n{"), "sizes": ("depth-down-size depth = depth\n", "")},
+         ["web: depth-down: is recursive and has no size; by its calls, 0"]),
         ("a closure", {"page": ("{ agent.run(budget - 1) }", "{ each(|n| agent.run(n)) }")},
          ["web: page-inner-closure-1: is recursive and has no size; by its calls, budget * 1000 + 0"]),
         ("a function that calls a generic one", {"page": ("inner(agent, budget); pair }", "uses(agent); pair }\nfn uses(agent: &mut Agent<Window>) { shared(agent) }\nfn shared<H: Host>(agent: &mut Agent<H>) {}")},
