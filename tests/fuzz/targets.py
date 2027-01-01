@@ -45,6 +45,8 @@ def files_of(root, folders, ends, most=1 << 15):
 
 class Target:
     program = None
+    # The paths that the program is started with, by their names in `paths`.
+    arguments = ()
     cpu_seconds = 10.0
     # The address space of a program, of which 256 MiB is the tables' of Rattle's run time.
     memory = 2 << 30
@@ -173,6 +175,7 @@ class Js(Target):
     """Parts: script or module, the source."""
 
     program = "test262"
+    arguments = ("intl",)
     cpu_seconds = 20.0
     memory = 3 << 30
     timely = re.compile(rb"\bDate\b|\bnow\b|random")
@@ -192,7 +195,7 @@ function testWithTypedArrayConstructors(f) { [Uint8Array, Float32Array, BigInt64
 function isConstructor(f) { try { Reflect.construct(function () {}, [], f); } catch (e) { return false; } return true; }
 """
     WORDS = [b"function", b"class", b"=>", b"async", b"await", b"yield", b"super", b"new.target", b"...", b"?.", b"??=", b"**", b"let", b"static", b"get", b"set", b"#p", b"using", b"import(", b"import.meta", b"export", b"with", b"arguments", b"eval", b"`", b"${", b"\\u{", b"/", b"<!--", b"\n",
-             b"Symbol.species", b"__proto__", b"Proxy", b"Reflect", b".length", b"valueOf", b"toString", b"undefined", b"null", b"NaN", b"-0", b"1n", b"'use strict'", b"$262.gc()", b"$262.detachArrayBuffer(", b".resize("]
+             b"Symbol.species", b"__proto__", b"Proxy", b"Reflect", b".length", b"valueOf", b"toString", b"undefined", b"null", b"NaN", b"-0", b"1n", b"'use strict'", b"$262.gc()", b"Intl.", b".format(", b".formatToParts(", b".resolvedOptions()", b"toLocaleString(", b"'de-AT-u-nu-arab'", b"{style: 'long'}", b"timeZone: 'Asia/Tehran'", b"$262.detachArrayBuffer(", b".resize("]
     FRONT = re.compile(rb"/\*---\n(.*?)\n---\*/", re.DOTALL)
 
     def __init__(self, paths):
@@ -202,7 +205,7 @@ function isConstructor(f) { try { Reflect.construct(function () {}, [], f); } ca
 
     def corpus(self):
         out = list(self.callbacks)
-        for data in files_of(self.paths["test262"], ["test/language", "test/built-ins", "test/annexB"], ".js", 1 << 13):
+        for data in files_of(self.paths["test262"], ["test/language", "test/built-ins", "test/annexB", "test/intl402"], ".js", 1 << 13):
             front = self.FRONT.search(data)
             module = front is not None and b"module" in front.group(1).partition(b"flags:")[2].partition(b"\n")[0]
             data = re.sub(rb"/\*---.*?---\*/|^//.*$", b"", data, flags=re.DOTALL | re.MULTILINE).strip()
@@ -1050,6 +1053,7 @@ class Codec(Target):
     """Parts: what (image, font, text, frame), its MIME type or nothing, the file or the frame, and a number that the jobs after it come from."""
 
     program = "codec"
+    arguments = ("fonts",)
     cpu_seconds = 60.0
     memory = None
     statuses = (2,)
