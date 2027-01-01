@@ -1058,7 +1058,7 @@ class Codec(Target):
     # programs have to run the same jobs.
     plain_every = 1
     fixed = (0, 1, 3)
-    FRAMES = [{"selfTest": {}}, {"part": {"bytes": "AAAA"}}, {"encodePng": {"width": 2, "height": 1, "bytes": "AAAAAAAAAAA="}}, {"unloadFont": {"fontId": "10"}}, {"fontFeatures": {"fontId": "0"}}, {"fontAxes": {"fontId": "3"}},
+    FRAMES = [{"selfTest": {}}, {"part": {"bytes": "AAAA"}}, {"encodePng": {"width": 2, "height": 1, "bytes": "AAAAAAAAAAA="}}, {"unloadFont": {"fontId": "18"}}, {"fontFeatures": {"fontId": "0"}}, {"fontAxes": {"fontId": "3"}},
               {"fontMetrics": {"fontId": "0", "size": 1024, "variations": []}}, {"covers": {"fontId": "0", "codePoints": [97, 65039, 1114111]}}, {"bidiLevels": {"codePoints": [1488, 40, 97, 41], "direction": "auto"}},
               {"rasterGlyph": {"fontId": "0", "glyphId": "40", "size": 1024, "x": 3, "variations": []}}]
 
@@ -1211,7 +1211,7 @@ class Codec(Target):
             rng.shuffle(points)
         else:
             points = [point for (point,) in struct.iter_unpack("<I", data[:len(data) // 4 * 4]) if point < 0xD800 or 0xE000 <= point < 0x110000][:4000]
-            face = str(rng.randrange(10))
+            face = str(rng.randrange(18))
             name, value, _ = yield from self._job(program, {"bidiLevels": {"codePoints": points, "direction": rng.choice(("ltr", "rtl", "auto"))}})
             if name != "bidi" or len(base64.b64decode(value["levels"])) != len(points):
                 broken("a paragraph has not a level for each code point")

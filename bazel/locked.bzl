@@ -329,7 +329,7 @@ def _locked_impl(mctx):
     )
 
     # The bundled fonts (§5), each family's release archive: what resources/fonts has copies of.
-    for name in ["noto-sans", "noto-serif", "noto-sans-mono"]:
+    for name in ["noto-sans", "noto-serif", "noto-sans-mono", "noto-sans-arabic", "noto-naskh-arabic", "noto-sans-hebrew", "noto-serif-hebrew"]:
         entry = _entry(lock, name)
         http_archive(name = name, urls = [entry["url"]], sha256 = entry["sha256"], build_file_content = _FONT_BUILD)
 

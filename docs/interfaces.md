@@ -378,8 +378,9 @@ The codec helper's generation is 18446744073709551614 for the launcher; its chan
 The supervisor sends it `renderJob` frames, and it answers each, in order, with one `renderReply`, whose payload is a
 reply's: `{"ok":true,"streamed","result":{NAME:{...}}}` or `{"ok":false,"error":{code,message}}`. A streamed
 result's bytes follow as chunks. Sizes and positions are integers in 1/64 px (26.6), at 1 px per CSS px; fontId 0 to
-9 are the bundled fonts (Noto Sans regular, bold, italic, bold italic; Noto Serif the same; Noto Sans Mono regular
-and bold), and loaded fonts take the next ids.
+17 are the bundled fonts (Noto Sans regular, bold, italic, bold italic; Noto Serif the same; then regular and bold of
+Noto Sans Mono, Noto Sans Arabic, Noto Naskh Arabic, Noto Sans Hebrew and Noto Serif Hebrew), and loaded fonts take the
+next ids.
 
 | Job | Result |
 |---|---|
@@ -906,7 +907,7 @@ and writes may block. A caller of those is `#[unconfined]` and not `#[total]`.
 
 | Module | Public interface |
 |---|---|
-| `helper` | `Helper {new(jobs, replies), install_face, add_face, alias_face, end_page, failure}`, which implements `flint_layout::text::Fonts` over the codec helper's descriptors: CSS Fonts 4's face matching over the bundled faces (fontIds 0 to 9: sans-serif, serif and monospace, regular and bold, italic but for monospace), installed faces and a page's @font-face faces, with fallback through the bundled families for a character the chosen face lacks; metrics, shaping, glyph masks and bidi levels from the helper's jobs, each checked by `flint_wire::ipc`'s codec channel. Layout's `Fonts` has no failure of its own: a helper that breaks the protocol or fails a job leaves every later answer empty and `failure` saying why, which the host checks before it uses a page |
+| `helper` | `Helper {new(jobs, replies), install_face, add_face, alias_face, end_page, failure}`, which implements `flint_layout::text::Fonts` over the codec helper's descriptors: CSS Fonts 4's face matching over the bundled faces (fontIds 0 to 17: sans-serif, serif and monospace, regular and bold, italic but for monospace, each with faces for the letters of Arabic and Hebrew, which are asked only for those), installed faces and a page's @font-face faces, with fallback through the bundled families for a character the chosen face lacks; metrics, shaping, glyph masks and bidi levels from the helper's jobs, each checked by `flint_wire::ipc`'s codec channel. Layout's `Fonts` has no failure of its own: a helper that breaks the protocol or fails a job leaves every later answer empty and `failure` saying why, which the host checks before it uses a page |
 | `linebreak` | `opportunities(text, word_break)`: a `flint_layout::text::Break` before each code point, one for each and `Break::None` before the first, as its contract says: UAX #14's, by the can kink ([cans.md](cans.md)), with CSS Text 3's rules: `word_break` gives each code point's `word-break`; a small kana may start a line (`line-break: normal`); a line may break between the letter units of Thai and its like, and before and after U+FFFC, which stands for an atomic inline, beside any character but a line's end and those of class GL, WJ and ZWJ other than U+00A0; none breaks inside an extended grapheme cluster, but between a space and a mark or a joiner after it |
 
 The host gives the helper's descriptors: the WPT runner (`tests/wpt_render`) starts the codec helper itself and
