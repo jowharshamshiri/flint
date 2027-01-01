@@ -762,6 +762,7 @@ written against them hold:
 ## WPT: the event loop, Web APIs, scripts and security
 
 Scope: the whole WPT families of F06, F07, F08 and F14: `console/`, `content-security-policy/`, `cookies/`, `cors/`,
+`ecmascript/` for what ECMA-262 and ECMA-402 leave to browsers (F05, F20),
 `encoding/`, `fetch/`, `FileAPI/`, `hr-time/`, `html/browsers/history/`, `origin/` and `sandboxing/`, `html/semantics/scripting-1/`,
 `document-metadata/` and `embedded-content/the-img-element/` beside it, which test the elements that F03 names (script, style, link, image, meta, base), the cases of `embedded-content/the-iframe-element/` whose name begins with `sandbox` or
 `iframe_sandbox`, the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windoworworkerglobalscope-mixin/` and
@@ -773,7 +774,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,654 cases: 2,105 included (1,588 at `webapi`, 517 at `page`), 4,549 excluded; 169 included cases are partial.
+6,656 cases: 2,107 included (1,589 at `webapi`, 518 at `page`), 4,549 excluded; 169 included cases are partial.
 
 ### Properties that only a script names
 
