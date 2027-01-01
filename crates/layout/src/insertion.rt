@@ -3,33 +3,127 @@
 
 use crate::frag::{Layout, LineItem, TextRun};
 use crate::geom::{self, Rect};
-use crate::tree::{BoxId, Tree};
+use crate::transform;
+use crate::tree::{BoxId, Content, Tree};
 use std::vec::Vec;
 
 /// How wide the insertion point is drawn: a CSS pixel.
 const WIDTH: i32 = 64;
 
-/// Whether a run's glyphs go to the right, in the order that it has them.
-fn goes_right(run: &TextRun) -> bool {
-    match (run.glyphs.first(), run.glyphs.last()) {
-        (Some(first), Some(last)) => first.x <= last.x,
-        _ => true,
+/// The characters of a text that are drawn as one, such as a letter with its marks or a ligature: from `place` to before `end`, and where
+/// they are across the line.
+#[derive(Clone, Copy)]
+struct Cluster {
+    place: usize,
+    end: usize,
+    left: i32,
+    right: i32,
+}
+
+/// A run's clusters from left to right, whatever the order that it was shaped in.
+#[derive(Drop)]
+struct Clusters {
+    found: Vec<Cluster>,
+    /// The run is read from the right.
+    leftward: bool,
+}
+
+/// What box `text` holds.
+fn held(tree: &Tree, text: BoxId) -> &[u32] {
+    match tree.get(text).map(|b| &b.content) {
+        Some(Content::Text(held)) => held,
+        _ => &[],
     }
 }
 
-/// Whether a run is read from the right: its later characters are to the left.
-fn is_leftward(run: &TextRun) -> bool {
-    match (run.glyphs.first(), run.glyphs.last()) {
-        (Some(first), Some(last)) => first.place != last.place && (first.place < last.place) != goes_right(run),
+/// The first place in each of a text's runs, in order.
+fn beginnings(layout: &Layout, text: BoxId) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for run in &layout.runs {
+        if run.owner == text {
+            out.extend(run.glyphs.iter().map(|glyph| glyph.place as usize).min());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The line of the block container of box `text` that holds the layout's run `number`.
+fn line_of(tree: &Tree, layout: &Layout, text: BoxId, number: usize) -> Option<usize> {
+    layout.lines.get(tree.parent_of(text)?)?.iter().position(|line| line.items.iter().any(|item| matches!(item, LineItem::Text(at) if *at == number)))
+}
+
+/// The clusters of the layout's run `number`, which is `run`, of box `text`, whose characters are `held`.
+fn clusters(tree: &Tree, layout: &Layout, text: BoxId, held: &[u32], beginnings: &[usize], number: usize, run: &TextRun) -> Clusters {
+    // Each place with the leftmost of its glyphs.
+    let mut places: Vec<(usize, i32)> = run.glyphs.iter().map(|glyph| (glyph.place as usize, glyph.x)).collect();
+    places.sort();
+    places.dedup_by_key(|entry| entry.0);
+    let mut found: Vec<Cluster> = Vec::new();
+    for (index, &(place, left)) in places.iter().enumerate() {
+        // As far as the next one, in this run or another; a line end has no glyph, and is in none.
+        let next = match places.get(index.saturating_add(1)) {
+            Some(next) => next.0,
+            None => beginnings.get(beginnings.partition_point(|&begins| begins <= place)).copied().unwrap_or(held.len()),
+        };
+        let after = place.saturating_add(1);
+        let rest = held.get(after..next).unwrap_or(&[]);
+        let end = after.saturating_add(rest.iter().position(|&c| c == 0x0A).unwrap_or(rest.len()));
+        found.push(Cluster { place, end, left, right: left });
+    }
+    let leftward = match (found.first(), found.last()) {
+        (Some(first), Some(last)) if first.left != last.left => first.left > last.left,
+        // Of one cluster its characters say it, and else its line.
+        (Some(first), Some(last)) => {
+            let own = held.get(first.place..last.end).unwrap_or(&[]).iter().find_map(|&c| flint_css::matching::strongly_rtl(c));
+            own.unwrap_or_else(|| {
+                let lines = tree.parent_of(text).and_then(|around| layout.lines.get(around));
+                let line = line_of(tree, layout, text, number).and_then(|at| lines?.get(at));
+                line.map_or(false, |line| line.rtl)
+            })
+        }
         _ => false,
+    };
+    // What has no width of its own is before what it is read before.
+    if leftward {
+        found.reverse();
     }
+    found.sort_by_key(|cluster| cluster.left);
+    let mut right = run.rect.x1;
+    for cluster in found.iter_mut().rev() {
+        cluster.right = right.max(cluster.left);
+        right = cluster.left;
+    }
+    Clusters { found, leftward }
 }
 
-/// The left and the right edge of a run's glyph at `index`, by where the one to its right begins.
-fn edges(run: &TextRun, index: usize) -> (i32, i32) {
-    let start = run.glyphs.get(index).map_or(run.rect.x0, |glyph| glyph.x);
-    let next = if goes_right(run) { index.checked_add(1) } else { index.checked_sub(1) };
-    (start, next.and_then(|next| run.glyphs.get(next)).map_or(run.rect.x1, |next| next.x))
+impl Cluster {
+    /// The places in it where an insertion point may be, each but the last where a grapheme begins (UAX #29): its characters share its width evenly.
+    fn stops(&self, held: &[u32]) -> Vec<usize> {
+        let mut out: Vec<usize> = vec![self.place];
+        let starts = transform::cluster_starts(held.get(self.place..self.end).unwrap_or(&[]));
+        for (index, &starts) in starts.iter().enumerate().skip(1) {
+            if starts {
+                out.push(self.place.saturating_add(index));
+            }
+        }
+        out.push(self.end);
+        out
+    }
+
+    /// Where its stop number `index` of `stops` is across the line.
+    fn at(&self, index: usize, stops: usize, leftward: bool) -> i32 {
+        let shares = geom::count(stops.saturating_sub(1)).max(1);
+        let along = geom::clamp(geom::muldiv(geom::sub(self.right, self.left) as i64, geom::count(index), shares));
+        if leftward { geom::sub(self.right, along) } else { geom::add(self.left, along) }
+    }
+
+    /// Where a place in it or at its end is: one within a grapheme is at its beginning.
+    fn place_at(&self, place: usize, held: &[u32], leftward: bool) -> i32 {
+        let stops = self.stops(held);
+        let index = stops.iter().rposition(|&stop| stop <= place).unwrap_or(0);
+        self.at(index, stops.len(), leftward)
+    }
 }
 
 fn upright(x: i32, along: &Rect) -> Rect {
@@ -38,60 +132,59 @@ fn upright(x: i32, along: &Rect) -> Rect {
 
 /// What box `text` shows an insertion point at `place` as; None if it has no line.
 pub fn point(tree: &Tree, layout: &Layout, text: BoxId, place: usize) -> Option<Rect> {
-    // The last run that begins before the place, and its last character before it.
-    let mut before: Option<(usize, usize)> = None;
+    let held = held(tree, text);
+    let beginnings = beginnings(layout, text);
+    // The last cluster that ends at the place or before it: its end, its run, and where its end is.
+    let mut before: Option<(usize, usize, i32)> = None;
     for (number, run) in layout.runs.iter().enumerate() {
         if run.owner != text {
             continue;
         }
-        let back = is_leftward(run);
-        for (index, glyph) in run.glyphs.iter().enumerate() {
-            let cluster = glyph.place as usize;
-            if cluster == place {
-                let (left, right) = edges(run, index);
-                return Some(upright(if back { right } else { left }, &run.rect));
+        let Clusters { found, leftward } = clusters(tree, layout, text, held, &beginnings, number, run);
+        for cluster in &found {
+            if cluster.place <= place && place < cluster.end {
+                return Some(upright(cluster.place_at(place, held, leftward), &run.rect));
             }
-            if cluster < place && before.map_or(true, |(_, most)| cluster >= most) {
-                before = Some((number, cluster));
+            if cluster.end <= place && before.map_or(true, |(most, _, _)| cluster.end > most) {
+                before = Some((cluster.end, number, if leftward { cluster.left } else { cluster.right }));
             }
         }
     }
-    let lines = layout.lines.get(tree.parent_of(text)?)?;
     let (mut line, mut ends) = (0usize, 0usize);
-    if let Some((number, last)) = before {
-        let run = layout.runs.get(number)?;
-        ends = last.saturating_add(1);
-        // At its end, or within characters that are drawn as one.
-        if ends == place || run.glyphs.iter().any(|glyph| glyph.place as usize > place) {
-            return Some(upright(if is_leftward(run) { run.rect.x0 } else { run.rect.x1 }, &run.rect));
+    if let Some((end, number, x)) = before {
+        if end == place {
+            return Some(upright(x, &layout.runs.get(number)?.rect));
         }
-        line = lines.iter().position(|line| line.items.iter().any(|item| matches!(item, LineItem::Text(at) if *at == number)))?;
+        line = line_of(tree, layout, text, number)?;
+        ends = end;
     }
     // Lines that hold nothing have no run: each is one character, its line end, farther.
-    let line = lines.get(line.saturating_add(place.saturating_sub(ends)))?;
+    let line = layout.lines.get(tree.parent_of(text)?)?.get(line.saturating_add(place.saturating_sub(ends)))?;
     Some(upright(if line.rtl { line.rect.x1 } else { line.rect.x0 }, &line.rect))
 }
 
 /// What the characters of box `text` from `from` to before `to` cover, in each run of them.
-pub fn covered(layout: &Layout, text: BoxId, from: usize, to: usize) -> Vec<Rect> {
+pub fn covered(tree: &Tree, layout: &Layout, text: BoxId, from: usize, to: usize) -> Vec<Rect> {
+    let held = held(tree, text);
+    let beginnings = beginnings(layout, text);
     let mut out: Vec<Rect> = Vec::new();
-    for run in &layout.runs {
+    for (number, run) in layout.runs.iter().enumerate() {
         if run.owner != text {
             continue;
         }
+        let Clusters { found, leftward } = clusters(tree, layout, text, held, &beginnings, number, run);
+        // The clusters of a run are read in one direction, so what is covered of them is in one piece.
         let mut open: Option<(i32, i32)> = None;
-        for (index, glyph) in run.glyphs.iter().enumerate() {
-            let cluster = glyph.place as usize;
-            if cluster < from || cluster >= to {
+        for cluster in &found {
+            let (first, last) = (from.max(cluster.place), to.min(cluster.end));
+            if first >= last {
                 continue;
             }
-            let (left, right) = edges(run, index);
-            open = Some(match open {
-                Some((start, _)) => (start, right),
-                None => (left, right),
-            });
+            let (a, b) = (cluster.place_at(first, held, leftward), cluster.place_at(last, held, leftward));
+            let (left, right) = (a.min(b), a.max(b));
+            open = Some(open.map_or((left, right), |(start, end)| (start.min(left), end.max(right))));
         }
-        if let Some((x0, x1)) = open {
+        if let Some((x0, x1)) = open.filter(|(x0, x1)| x0 < x1) {
             out.push(Rect { x0, y0: run.rect.y0, x1, y1: run.rect.y1 });
         }
     }
@@ -99,37 +192,32 @@ pub fn covered(layout: &Layout, text: BoxId, from: usize, to: usize) -> Vec<Rect
 }
 
 /// The place in box `text` that is nearest to a point of the page: in the line that is nearest, at the edge of a character that is.
-pub fn nearest(layout: &Layout, text: BoxId, x: i32, y: i32) -> usize {
+pub fn nearest(tree: &Tree, layout: &Layout, text: BoxId, x: i32, y: i32) -> usize {
     let beyond = |at: i32, start: i32, end: i32| -> i32 { if at < start { geom::sub(start, at) } else if at > end { geom::sub(at, end) } else { 0 } };
-    let mut found: Option<((i32, i32), &TextRun)> = None;
-    for run in &layout.runs {
+    let mut found: Option<((i32, i32), usize, &TextRun)> = None;
+    for (number, run) in layout.runs.iter().enumerate() {
         if run.owner != text {
             continue;
         }
         let far = (beyond(y, run.rect.y0, geom::sub(run.rect.y1, 1)), beyond(x, run.rect.x0, run.rect.x1));
-        if found.map_or(true, |(least, _)| far.0 < least.0 || (far.0 == least.0 && far.1 < least.1)) {
-            found = Some((far, run));
+        if found.map_or(true, |(least, _, _)| far < least) {
+            found = Some((far, number, run));
         }
     }
-    let Some((_, run)) = found else { return 0 };
-    let back = is_leftward(run);
-    // The last glyph whose middle is to the left of the point, and the first of all.
-    let mut passed: Option<(i32, usize)> = None;
-    let mut first: Option<(i32, usize)> = None;
-    for (index, glyph) in run.glyphs.iter().enumerate() {
-        let (left, right) = edges(run, index);
-        let cluster = glyph.place as usize;
-        let middle = ((left as i64 + right as i64) / 2) as i32;
-        if x >= middle && passed.map_or(true, |(most, _)| left >= most) {
-            passed = Some((left, cluster));
-        }
-        if first.map_or(true, |(least, _)| left < least) {
-            first = Some((left, cluster));
+    let Some((_, number, run)) = found else { return 0 };
+    let held = held(tree, text);
+    let Clusters { found, leftward } = clusters(tree, layout, text, held, &beginnings(layout, text), number, run);
+    // Of two that are as near, the one farther to the right: a point on the middle of a character is past it.
+    let mut best: Option<(i32, usize, i32)> = None;
+    for cluster in &found {
+        let stops = cluster.stops(held);
+        for (index, &stop) in stops.iter().enumerate() {
+            let at = cluster.at(index, stops.len(), leftward);
+            let far = beyond(x, at, at);
+            if best.map_or(true, |(least, _, place)| far < least || (far == least && at > place)) {
+                best = Some((far, stop, at));
+            }
         }
     }
-    match (passed, first) {
-        (Some((_, cluster)), _) => if back { cluster } else { cluster.saturating_add(1) },
-        (None, Some((_, cluster))) => if back { cluster.saturating_add(1) } else { cluster },
-        (None, None) => 0,
-    }
+    best.map_or(0, |(_, stop, _)| stop)
 }
