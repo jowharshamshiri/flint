@@ -1,0 +1,233 @@
+//! The view (docs/specification.md §8.4, schemas/view-v1.json): how a host shows a page in a place of its own, and hands on what its user does.
+//! Each direction is a stream of frames: a length of 4 bytes, big-endian, as `frame` has it, then a byte that says the kind, then the frame.
+//! The page worker sends its pictures and words to the supervisor in the same frames, with no page's number in them that counts.
+
+use crate::frame;
+use crate::input::{self, Event};
+use crate::text::{self, Text};
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use jaws::{Kind, Value};
+use std::vec::Vec;
+
+/// A frame that is a JSON object, and one that is a part of a picture.
+pub const WORDS: u8 = 1;
+pub const PICTURE: u8 = 2;
+
+/// The most pixels that a picture has along each side.
+pub const MOST: (u32, u32) = (3840, 2160);
+
+/// A scale of 1, in the parts that a scale is counted in.
+pub const ONE: u32 = 16_777_216;
+
+/// The length of a picture's head.
+pub const HEAD: usize = 54;
+
+/// The most bytes of pixels in one frame: a larger part is sent in several.
+pub const MOST_PIXELS: usize = 4 * 1024 * 1024;
+
+/// Which of a page's pictures: its own, and that of what floats over it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    Page,
+    Float,
+}
+
+/// Where a page is shown.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    /// In CSS pixels.
+    pub width: u32,
+    pub height: u32,
+    /// How many device pixels a CSS pixel is, in parts of `ONE`.
+    pub scale: u32,
+}
+
+impl Place {
+    /// The pixels that a picture of it has; None for one that no picture is made for.
+    pub fn pixels(&self) -> Option<(u32, u32)> {
+        let along = |length: u32, most: u32| -> Option<u32> {
+            let pixels = (length as u64).saturating_mul(self.scale as u64).saturating_add(ONE as u64 / 2) / ONE as u64;
+            if pixels == 0 || pixels > most as u64 { None } else { Some(pixels as u32) }
+        };
+        Some((along(self.width, MOST.0)?, along(self.height, MOST.1)?))
+    }
+}
+
+/// What a host says.
+#[derive(Drop)]
+pub enum Said {
+    Show { page: u32, place: Place },
+    Hide { page: u32 },
+    /// What the user did, who saw the document of this generation.
+    Input { page: u32, number: u64, generation: u64, events: Vec<Event> },
+}
+
+/// What comes before the pixels of a part of a picture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Head {
+    pub page: u32,
+    /// Of the document that is in the picture.
+    pub generation: u64,
+    pub layer: Layer,
+    /// The picture is whole with this part.
+    pub is_last: bool,
+    /// The last input that the page had done with before.
+    pub input: u64,
+    /// The size of the whole picture, and the rectangle of it that this is.
+    pub whole: (u32, u32),
+    pub at: (u32, u32),
+    pub size: (u32, u32),
+}
+
+/// A scale as the host writes it: a number from 1 to 4.
+fn scale_of(value: Value<'_>) -> Option<u32> {
+    let parts: i64 = (MaybeNan::new(value.as_f64()?) * MaybeNan::new(16_777_216.0)).round().cast();
+    if parts < ONE as i64 || parts > 4 * ONE as i64 { None } else { u32::try_from(parts).ok() }
+}
+
+/// A place from its members `width`, `height` and `scale`; None for one that is not in the range of one.
+pub fn place_of(object: Value<'_>) -> Option<Place> {
+    let place = Place {
+        width: text::integer(object.get("width")?, 1, MOST.0 as u64)? as u32,
+        height: text::integer(object.get("height")?, 1, MOST.1 as u64)? as u32,
+        scale: scale_of(object.get("scale")?)?,
+    };
+    place.pixels()?;
+    Some(place)
+}
+
+/// The one member of an object that has no other, and its object, which has no members but `allowed`.
+fn only<'a>(root: Value<'a>, name: &str, allowed: &[&str]) -> Option<Value<'a>> {
+    let inner = root.get(name)?;
+    if root.len() != 1 || inner.kind() != Kind::Object || text::unknown_member(inner, allowed).is_some() { None } else { Some(inner) }
+}
+
+fn page_of(object: Value<'_>) -> Option<u32> {
+    Some(text::integer(object.get("page")?, 0, 1_000_000)? as u32)
+}
+
+/// Reads a frame of the host's, without its length; None if it is none of schemas/view-v1.json.
+pub fn said(body: &[u8]) -> Option<Said> {
+    let (&kind, words) = body.split_first()?;
+    if kind != WORDS {
+        return None;
+    }
+    let document = text::read(words).ok()?;
+    let root = document.root();
+    if root.kind() != Kind::Object {
+        return None;
+    }
+    if let Some(show) = only(root, "show", &["page", "width", "height", "scale"]) {
+        return Some(Said::Show { page: page_of(show)?, place: place_of(show)? });
+    }
+    if let Some(hide) = only(root, "hide", &["page"]) {
+        return Some(Said::Hide { page: page_of(hide)? });
+    }
+    let given = only(root, "input", &["page", "number", "generation", "events"])?;
+    Some(Said::Input {
+        page: page_of(given)?,
+        number: text::counter_of(given.get("number")?)?,
+        generation: text::counter_of(given.get("generation")?)?,
+        events: input::events_of(given.get("events")?)?,
+    })
+}
+
+/// A whole frame of words, an object's JSON text; None for one that is too long.
+pub fn words(json: &[u8]) -> Option<Vec<u8>> {
+    let mut body: Vec<u8> = Vec::with_capacity(json.len().saturating_add(1));
+    body.push(WORDS);
+    body.extend_from_slice(json);
+    frame::frame(&body)
+}
+
+impl Head {
+    /// A whole frame of a part of a picture; None if the pixels are not those of the rectangle, or too many.
+    pub fn frame(&self, pixels: &[u8]) -> Option<Vec<u8>> {
+        if !self.fits() || pixels.len() as u64 != self.bytes() || pixels.len() > MOST_PIXELS {
+            return None;
+        }
+        let mut out: Vec<u8> = Vec::with_capacity(pixels.len().saturating_add(HEAD).saturating_add(5));
+        out.extend_from_slice(&frame::header((pixels.len() as u32).saturating_add(HEAD as u32).saturating_add(1)));
+        out.push(PICTURE);
+        out.extend_from_slice(&self.page.to_be_bytes());
+        out.extend_from_slice(&self.generation.to_be_bytes());
+        out.push(if self.layer == Layer::Page { 0 } else { 1 });
+        out.push(if self.is_last { 1 } else { 0 });
+        out.extend_from_slice(&self.input.to_be_bytes());
+        for (across, down) in [self.whole, self.at, self.size] {
+            out.extend_from_slice(&across.to_be_bytes());
+            out.extend_from_slice(&down.to_be_bytes());
+        }
+        out.extend_from_slice(&[0; 8]);
+        out.extend_from_slice(pixels);
+        Some(out)
+    }
+
+    /// Whether the rectangle has pixels and is in the picture, and the picture is no larger than one may be.
+    fn fits(&self) -> bool {
+        let along = |at: u32, size: u32, whole: u32, most: u32| -> bool { size > 0 && whole <= most && (at as u64).saturating_add(size as u64) <= whole as u64 };
+        along(self.at.0, self.size.0, self.whole.0, MOST.0) && along(self.at.1, self.size.1, self.whole.1, MOST.1)
+    }
+
+    fn bytes(&self) -> u64 {
+        (self.size.0 as u64).saturating_mul(self.size.1 as u64).saturating_mul(4)
+    }
+}
+
+/// Reads a picture's frame, without its length: its head, and its pixels, as many as the head says; None for any other.
+pub fn picture(body: &[u8]) -> Option<(Head, &[u8])> {
+    let (&kind, rest) = body.split_first()?;
+    if kind != PICTURE || rest.len() < HEAD {
+        return None;
+    }
+    let (head, pixels) = rest.split_at(HEAD);
+    let word = |at: usize| -> Option<u32> { Some(u32::from_be_bytes(head.get(at..at.saturating_add(4))?.try_into().ok()?)) };
+    let long = |at: usize| -> Option<u64> { Some(u64::from_be_bytes(head.get(at..at.saturating_add(8))?.try_into().ok()?)) };
+    let pair = |at: usize| -> Option<(u32, u32)> { Some((word(at)?, word(at.saturating_add(4))?)) };
+    let found = Head {
+        page: word(0)?,
+        generation: long(4)?,
+        layer: match head.get(12)? {
+            0 => Layer::Page,
+            1 => Layer::Float,
+            _ => return None,
+        },
+        is_last: match head.get(13)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        },
+        input: long(14)?,
+        whole: pair(22)?,
+        at: pair(30)?,
+        size: pair(38)?,
+    };
+    // What is left for later is 0.
+    if long(46)? != 0 || !found.fits() || found.bytes() != pixels.len() as u64 { None } else { Some((found, pixels)) }
+}
+
+/// The parts that a rectangle of a picture is sent in: each so many of its rows, by its first and how many.
+pub fn parts(size: (u32, u32)) -> Vec<(u32, u32)> {
+    let row = (size.0 as usize).saturating_mul(4).max(1);
+    let rows = ((MOST_PIXELS / row).max(1) as u32).min(size.1.max(1));
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for number in 0..size.1.div_ceil(rows) {
+        let first = number.saturating_mul(rows);
+        out.push((first, size.1.saturating_sub(first).min(rows)));
+    }
+    out
+}
+
+/// The words of `show` to the worker, which has one page.
+pub fn show(place: &Place) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"show\":{\"width\":");
+    out.number(place.width as u64);
+    out.raw(b",\"height\":");
+    out.number(place.height as u64);
+    out.raw(b",\"parts\":");
+    out.number(place.scale as u64);
+    out.raw(b"}}");
+    out.bytes
+}
