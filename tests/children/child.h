@@ -19,8 +19,9 @@ static long sys(long n, long a, long b, long c, long d, long e, long f) {
   return result;
 }
 
-enum { SYS_READ = 0, SYS_WRITE = 1, SYS_MMAP = 9, SYS_PAUSE = 34, SYS_SOCKET = 41, SYS_FORK = 57,
-       SYS_EXECVE = 59, SYS_PRCTL = 157, SYS_EXIT_GROUP = 231, SYS_OPENAT = 257 };
+enum { SYS_READ = 0, SYS_WRITE = 1, SYS_FSTAT = 5, SYS_MMAP = 9, SYS_PAUSE = 34, SYS_SOCKET = 41, SYS_CONNECT = 42, SYS_SENDMSG = 46,
+       SYS_SOCKETPAIR = 53, SYS_FORK = 57, SYS_EXECVE = 59, SYS_KILL = 62, SYS_PTRACE = 101, SYS_GETPPID = 110, SYS_PRCTL = 157, SYS_EXIT_GROUP = 231,
+       SYS_OPENAT = 257, SYS_PROCESS_VM_READV = 310, SYS_PIDFD_OPEN = 434, SYS_PIDFD_GETFD = 438 };
 
 static void quit(int status) {
   sys(SYS_EXIT_GROUP, status, 0, 0, 0, 0, 0);
