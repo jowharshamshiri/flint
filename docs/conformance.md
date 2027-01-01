@@ -223,7 +223,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. A session has one page |
 | `range` | F04, F07: APIs outside profile absent | Range, StaticRange, Selection |
 | `shadow-dom` | the same | ShadowRoot, slots, declarative shadow roots |
-| `custom-elements` | the same | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, `:defined` and `:state()`, the prefix of an element that `createElementNS` makes, and an `is` value in markup that is no attribute |
+| `custom-elements` | the same | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, and `:state()` |
 | `parser-constructors` | F04: one that the document's parser makes is upgraded as soon as it is in the tree | Cases and subtests that ask for the constructor of an element of the document's markup to run before it has attributes, children and a parent, and after a microtask checkpoint |
 | `members-outside-profile` | F04, F07: APIs outside profile absent | The reactions to members that the profile leaves out: attributes that reflect a number, the URL of an `embed`, ARIA, `contentEditable`, `draggable`, `popover`, `outerText`, `-webkit-filter` and `document.anchors`; and the groups of `details` that a `name` makes |
 | `xpath-xslt` | the same | XPath and XSLT |
@@ -324,7 +324,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `svg-outside-profile` | §9 F11: SVG basic shapes, path, fill and stroke in HTML | Cases whose pages use SVG beyond F11: text, tspan, textPath, marker, foreignObject, filter or filter primitive (`fe…`) elements inside an svg element |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes |
 | `shadow-dom` | F04, F07, F09: APIs outside profile absent | ShadowRoot, slots, `::slotted`, `::part`, `:host` |
-| `custom-elements` | the same | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, `:defined` and `:state()` |
+| `custom-elements` | the same | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, and `:state()` |
 | `selectors-outside-profile` | F09's list of selectors | Pseudo-classes and pseudo-elements that F09 does not name |
 | `media-features-outside-profile` | F09: @media width/height/orientation/prefers-color-scheme | Other media features, in `@media` and `matchMedia` |
 | `at-rules-outside-profile` | F09's list of features | @container, @scope, @property, @counter-style, @font-feature-values, @custom-media, @starting-style, @view-transition, @position-try, @function |
@@ -950,12 +950,11 @@ page's scripts. It keeps 196 interfaces:
   encoding other than UTF-8, by the label given or the type's `charset`, ends in a NotReadableError, which the console explains.
 - Custom elements (HTML): `customElements` with `define`, `get`, `getName`, `whenDefined` and `upgrade`, and the constructors of HTMLElement and of the
   interfaces that inherit from it. An element may be an autonomous one or, by `is`, a customized built-in one. Its callbacks run as the operation ends that
-  they tell of, those of what a user did in a microtask, and `connectedMoveCallback` tells of `moveBefore`. An element that the document's parser makes is a
-  plain one until it is in the tree, and is upgraded there before what follows it is read: its constructor sees attributes and a parent, where the standard
+  they tell of, those of what a user did in a microtask, and `connectedMoveCallback` tells of `moveBefore`. `:defined` matches, in selectors and styles, each
+  element but one that waits for its definition or whose constructor failed. An element that the document's parser makes is a plain one until it is in the tree, and is upgraded there before what follows it is read: its constructor sees attributes and a parent, where the standard
   has it run before there are any. Not covered, and absent: scoped registries (`new CustomElementRegistry`, `initialize`, `customElementRegistry`),
-  `attachInternals`, and the selectors `:defined` and `:state()`. `define` reads `formAssociated` and the callbacks that go with it, which nothing calls
-  yet, and `disabledFeatures`, which names nothing that an element has. An element that `createElementNS` makes with a prefix has none if it is an
-  autonomous custom one, and `outerHTML` does not write an `is` value that is no attribute.
+  `attachInternals`, and what `:state()` asks for: that selector is read and matches nothing. `define` reads `formAssociated` and the callbacks that go with it,
+  which nothing calls yet, and `disabledFeatures`, which names nothing that an element has.
 - `DOMParser` (HTML): `parseFromString` for `text/html` and for the four types of XML. The document has no window, and its scripts do not run. A string that is no
   well-formed XML gives a document whose root is a `parsererror`. A CDATA section is a part of the text around it, and the markup of an XML document cannot be read
   back (`outerHTML`, XMLSerializer).
