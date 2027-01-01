@@ -110,6 +110,25 @@ rattle_binary(
 )
 """
 
+_COLLATE_BUILD = """
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The program that writes the can collate's files of orders (deps.lock: collate-source), for tables/intl. It stops at anything in CLDR
+# that it does not expect, and is of no build of flint's.
+rattle_binary(
+    name = "make",
+    srcs = glob(["collate-source/conformance/make/src/**"]),
+    root = "collate-source/conformance/make/src/main.rt",
+    o3 = True,
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "@unicoil//:unicoil",
+    ],
+)
+"""
+
 def _locked_impl(mctx):
     lock = json.decode(mctx.read(Label("//:deps.lock")))
 
@@ -375,6 +394,15 @@ def _locked_impl(mctx):
         sha256 = polyglot["sha256"],
         members = ["polyglot-source/conformance/make/src"],
         build_file_content = _POLYGLOT_BUILD,
+    )
+
+    collate = _entry(lock, "collate-source")
+    snapshot_members(
+        name = "collate-source",
+        url = collate["url"],
+        sha256 = collate["sha256"],
+        members = ["collate-source/conformance/make/src"],
+        build_file_content = _COLLATE_BUILD,
     )
 
     # Single data files, each as @NAME//file:downloaded.

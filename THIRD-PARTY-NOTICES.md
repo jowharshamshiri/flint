@@ -23,7 +23,7 @@ hold.
 - Licence: Unicode-3.0, [licenses/unicode.txt](licenses/unicode.txt)
 - Copyright: © 2001-2026 Unicode, Inc.
 - Source: CLDR 49.0.0, <https://github.com/unicode-org/cldr-json/releases/tag/49.0.0>
-- Changes: the regions, first calendars, texts, patterns and rules of the languages that Flint has, in a file of its own form, beside the time zones of
+- Changes: the regions, first calendars, texts, patterns, rules and orders of the languages that Flint has, in a file of its own form, beside the time zones of
   IANA's Time Zone Database, which is in the public domain.
 - Files:
   - `crates/flint/resources/intl.dat`: the locales and the languages
@@ -315,6 +315,7 @@ URLs, forms and origins have the can `slither` built in, which follows the URL S
 | `tzcode` | tool | Public domain, and BSD-3-Clause for date.c, newstrftime.3 and strftime.c, which are not used |
 | `cldr-common` | data | Unicode-3.0 |
 | `cldr-json` | data | Unicode-3.0 |
+| `collate-source` | test-suite | Apache-2.0 |
 | `polyglot-source` | test-suite | Apache-2.0 |
 | `w3c-xml-stylesheet` | data | W3C Document License |
 | `unicode-data` | data | Unicode-3.0 |
