@@ -1,0 +1,337 @@
+//! What the pages of a session have to do with each other (docs/specification.md §8.4): a page opens another, and the two speak by messages.
+//! The words go between a page's worker and the supervisor, which is the only one that knows who opened whom: in frames of the kind `window`,
+//! which have no answer, but for `open`, which is a request of the page's (ipc-v1.json).
+//!
+//! A message's parts are base64 that is passed on as it is: its length alone is looked at here.
+
+use crate::ipc::base64_length;
+use crate::text::{self, Text};
+use jaws::{Kind, Value};
+use std::vec::Vec;
+
+/// The most bytes that the parts of one message may have.
+pub const MAX_PARTS: u64 = 1024 * 1024;
+/// How many messages of a page may be on their way to others, and how many bytes their parts have together.
+pub const MAX_MESSAGES: u32 = 256;
+pub const MAX_WAITING: u64 = 2 * 1024 * 1024;
+/// The longest name of a window, in bytes.
+pub const MAX_NAME: usize = 4096;
+/// The most pages that there are in a session at once.
+pub const MAX_PAGES: usize = 4;
+/// How long what the user did last in a page counts, in milliseconds (HTML §6.4, "transient activation duration").
+pub const ACTIVE_MS: u64 = 5000;
+
+/// A window: the page's number, and that of the document in it, 0 for the page's own and another for one in a frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    pub page: u32,
+    pub window: u64,
+}
+
+/// Where a page is to go.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Goal {
+    pub url: Vec<u8>,
+    /// The referrer policy by its name.
+    pub policy: Vec<u8>,
+}
+
+/// What `window.open` asks for.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Opening {
+    /// None for an empty window.
+    pub goal: Option<Goal>,
+    pub name: Vec<u8>,
+    /// The document that asks, by its window's number.
+    pub window: u64,
+    /// The opened page knows its opener, and the other way round.
+    pub opener: bool,
+    /// A window of its own is wished for, and of this size.
+    pub popup: bool,
+    pub size: (Option<u32>, Option<u32>),
+}
+
+/// What a page says of another, or to it.
+#[derive(Drop)]
+pub enum FromPage {
+    /// A message, for the document of the origin `origin` alone unless that is None. `opaque` is whether the document `from` has an origin that is
+    /// like no other.
+    Post { to: Place, from: u64, origin: Option<Vec<u8>>, opaque: bool, parts: Vec<u8> },
+    Close(u32),
+    Go { page: u32, goal: Goal, replace: bool },
+    Raise(u32),
+    Named(Vec<u8>),
+    /// The page has done with the message that it was given last.
+    Heard,
+}
+
+/// Another page, as the reader may know it.
+#[derive(Clone, PartialEq, Eq, Drop)]
+pub struct Mate {
+    pub page: u32,
+    /// Where it is, if it is of the reader's origin.
+    pub url: Option<Vec<u8>>,
+}
+
+/// What a page is told.
+#[derive(Drop)]
+pub enum ToPage {
+    /// A message from the window `from` to the document `to`, which is for the origin `wanted` alone unless that is None.
+    Message { from: Place, to: u64, origin: Vec<u8>, wanted: Option<Vec<u8>>, parts: Vec<u8> },
+    /// Messages of its own, and the bytes of their parts, wait no more.
+    Taken { messages: u32, bytes: u64 },
+    /// The other pages that it may speak to, all of them: one that it knew and that is not among them is closed.
+    Mates(Vec<Mate>),
+}
+
+// ---- Reading
+
+/// The one member of a payload, if it is an object that has exactly the members `names`.
+fn only<'a>(payload: Value<'a>, name: &str, names: &[&str]) -> Option<Value<'a>> {
+    let inner = payload.get(name)?;
+    let is_whole = payload.len() == 1 && inner.kind() == Kind::Object && inner.len() == names.len() && text::unknown_member(inner, names).is_none();
+    if is_whole { Some(inner) } else { None }
+}
+
+fn bytes_of(value: Value<'_>) -> Option<Vec<u8>> {
+    Some(value.as_str()?.as_bytes().to_vec())
+}
+
+fn maybe(value: Value<'_>) -> Option<Option<Vec<u8>>> {
+    if value.is_null() { Some(None) } else { Some(Some(bytes_of(value)?)) }
+}
+
+fn page_of(value: Value<'_>) -> Option<u32> {
+    u32::try_from(text::integer(value, 0, 1_000_000)?).ok()
+}
+
+fn name_of(value: Value<'_>) -> Option<Vec<u8>> {
+    let name = bytes_of(value)?;
+    if name.len() > MAX_NAME { None } else { Some(name) }
+}
+
+fn place_of(object: Value<'_>, page: &str, window: &str) -> Option<Place> {
+    Some(Place { page: page_of(object.get(page)?)?, window: text::counter_of(object.get(window)?)? })
+}
+
+fn parts_of(value: Value<'_>) -> Option<Vec<u8>> {
+    let parts = bytes_of(value)?;
+    if base64_length(&parts)? > MAX_PARTS { None } else { Some(parts) }
+}
+
+fn goal_of(object: Value<'_>) -> Option<Goal> {
+    Some(Goal { url: bytes_of(object.get("url")?)?, policy: bytes_of(object.get("policy")?)? })
+}
+
+/// Reads what a page asks to open; None if it is none of ipc-v1.json.
+pub fn opening(payload: Value<'_>) -> Option<Opening> {
+    let open = only(payload, "open", &["url", "policy", "name", "window", "opener", "popup", "width", "height"])?;
+    let side = |name: &str| -> Option<Option<u32>> {
+        let given = open.get(name)?;
+        if given.is_null() { Some(None) } else { Some(Some(u32::try_from(text::integer(given, 1, 100_000)?).ok()?)) }
+    };
+    Some(Opening {
+        goal: if open.get("url")?.is_null() { None } else { Some(goal_of(open)?) },
+        name: name_of(open.get("name")?)?,
+        window: text::counter_of(open.get("window")?)?,
+        opener: open.get("opener")?.as_bool()?,
+        popup: open.get("popup")?.as_bool()?,
+        size: (side("width")?, side("height")?),
+    })
+}
+
+/// Reads what a page says; None if it is none of ipc-v1.json.
+pub fn from_page(payload: Value<'_>) -> Option<FromPage> {
+    if let Some(post) = only(payload, "post", &["page", "window", "from", "origin", "opaque", "parts"]) {
+        return Some(FromPage::Post {
+            to: place_of(post, "page", "window")?,
+            from: text::counter_of(post.get("from")?)?,
+            origin: maybe(post.get("origin")?)?,
+            opaque: post.get("opaque")?.as_bool()?,
+            parts: parts_of(post.get("parts")?)?,
+        });
+    }
+    if let Some(close) = only(payload, "close", &["page"]) {
+        return Some(FromPage::Close(page_of(close.get("page")?)?));
+    }
+    if let Some(go) = only(payload, "go", &["page", "url", "policy", "replace"]) {
+        return Some(FromPage::Go { page: page_of(go.get("page")?)?, goal: goal_of(go)?, replace: go.get("replace")?.as_bool()? });
+    }
+    if let Some(raise) = only(payload, "raise", &["page"]) {
+        return Some(FromPage::Raise(page_of(raise.get("page")?)?));
+    }
+    if let Some(named) = only(payload, "named", &["name"]) {
+        return Some(FromPage::Named(name_of(named.get("name")?)?));
+    }
+    only(payload, "heard", &[])?;
+    Some(FromPage::Heard)
+}
+
+/// The list of mates; None if it is none of ipc-v1.json.
+pub fn mates_of(list: Value<'_>) -> Option<Vec<Mate>> {
+    if list.kind() != Kind::Array || list.len() >= MAX_PAGES {
+        return None;
+    }
+    let mut out: Vec<Mate> = Vec::new();
+    for object in list.elements() {
+        if object.kind() != Kind::Object || object.len() != 2 {
+            return None;
+        }
+        out.push(Mate { page: page_of(object.get("page")?)?, url: maybe(object.get("url")?)? });
+    }
+    Some(out)
+}
+
+/// Reads what a page is told; None if it is none of ipc-v1.json.
+pub fn to_page(payload: Value<'_>) -> Option<ToPage> {
+    if let Some(message) = only(payload, "message", &["page", "window", "to", "origin", "wanted", "parts"]) {
+        return Some(ToPage::Message {
+            from: place_of(message, "page", "window")?,
+            to: text::counter_of(message.get("to")?)?,
+            origin: bytes_of(message.get("origin")?)?,
+            wanted: maybe(message.get("wanted")?)?,
+            parts: parts_of(message.get("parts")?)?,
+        });
+    }
+    if let Some(taken) = only(payload, "taken", &["messages", "bytes"]) {
+        let messages = u32::try_from(text::integer(taken.get("messages")?, 0, MAX_MESSAGES as u64)?).ok()?;
+        return Some(ToPage::Taken { messages, bytes: text::integer(taken.get("bytes")?, 0, MAX_WAITING)? });
+    }
+    if payload.len() == 1 { Some(ToPage::Mates(mates_of(payload.get("windows")?)?)) } else { None }
+}
+
+// ---- Writing
+
+fn push_maybe(out: &mut Text, given: Option<&[u8]>) {
+    match given {
+        Some(text) => out.string(text),
+        None => out.raw(b"null"),
+    }
+}
+
+fn push_goal(out: &mut Text, goal: &Goal) {
+    out.raw(b"\"url\":");
+    out.string(&goal.url);
+    out.raw(b",\"policy\":");
+    out.string(&goal.policy);
+}
+
+/// The request of a page that opens another.
+pub fn open(opening: &Opening) -> Vec<u8> {
+    let mut out = Text::new();
+    out.raw(b"{\"open\":{");
+    match &opening.goal {
+        Some(goal) => push_goal(&mut out, goal),
+        None => out.raw(b"\"url\":null,\"policy\":\"\""),
+    }
+    out.raw(b",\"name\":");
+    out.string(&opening.name);
+    out.raw(b",\"window\":");
+    out.counter(opening.window);
+    out.raw(b",\"opener\":");
+    out.boolean(opening.opener);
+    out.raw(b",\"popup\":");
+    out.boolean(opening.popup);
+    for (name, side) in [(b",\"width\":".as_slice(), opening.size.0), (b",\"height\":", opening.size.1)] {
+        out.raw(name);
+        match side {
+            Some(side) => out.number(side as u64),
+            None => out.raw(b"null"),
+        }
+    }
+    out.raw(b"}}");
+    out.bytes
+}
+
+/// What a page says, as a frame's payload.
+pub fn say(said: &FromPage) -> Vec<u8> {
+    let mut out = Text::new();
+    match said {
+        FromPage::Post { to, from, origin, opaque, parts } => {
+            out.raw(b"{\"post\":{\"page\":");
+            out.number(to.page as u64);
+            out.raw(b",\"window\":");
+            out.counter(to.window);
+            out.raw(b",\"from\":");
+            out.counter(*from);
+            out.raw(b",\"origin\":");
+            push_maybe(&mut out, origin.as_deref());
+            out.raw(b",\"opaque\":");
+            out.boolean(*opaque);
+            out.raw(b",\"parts\":\"");
+            out.raw(parts);
+            out.raw(b"\"}}");
+        }
+        FromPage::Close(page) | FromPage::Raise(page) => {
+            out.raw(if let FromPage::Close(_) = said { b"{\"close\":{\"page\":".as_slice() } else { b"{\"raise\":{\"page\":" });
+            out.number(*page as u64);
+            out.raw(b"}}");
+        }
+        FromPage::Go { page, goal, replace } => {
+            out.raw(b"{\"go\":{\"page\":");
+            out.number(*page as u64);
+            out.raw(b",");
+            push_goal(&mut out, goal);
+            out.raw(b",\"replace\":");
+            out.boolean(*replace);
+            out.raw(b"}}");
+        }
+        FromPage::Named(name) => {
+            out.raw(b"{\"named\":{\"name\":");
+            out.string(name);
+            out.raw(b"}}");
+        }
+        FromPage::Heard => out.raw(b"{\"heard\":{}}"),
+    }
+    out.bytes
+}
+
+/// Writes the list of mates.
+pub fn push_mates(out: &mut Text, mates: &[Mate]) {
+    out.raw(b"[");
+    let mut first = true;
+    for mate in mates {
+        out.raw(if first { b"{\"page\":".as_slice() } else { b",{\"page\":" });
+        first = false;
+        out.number(mate.page as u64);
+        out.raw(b",\"url\":");
+        push_maybe(out, mate.url.as_deref());
+        out.raw(b"}");
+    }
+    out.raw(b"]");
+}
+
+/// What a page is told, as a frame's payload.
+pub fn tell(told: &ToPage) -> Vec<u8> {
+    let mut out = Text::new();
+    match told {
+        ToPage::Message { from, to, origin, wanted, parts } => {
+            out.raw(b"{\"message\":{\"page\":");
+            out.number(from.page as u64);
+            out.raw(b",\"window\":");
+            out.counter(from.window);
+            out.raw(b",\"to\":");
+            out.counter(*to);
+            out.raw(b",\"origin\":");
+            out.string(origin);
+            out.raw(b",\"wanted\":");
+            push_maybe(&mut out, wanted.as_deref());
+            out.raw(b",\"parts\":\"");
+            out.raw(parts);
+            out.raw(b"\"}}");
+        }
+        ToPage::Taken { messages, bytes } => {
+            out.raw(b"{\"taken\":{\"messages\":");
+            out.number(*messages as u64);
+            out.raw(b",\"bytes\":");
+            out.number(*bytes);
+            out.raw(b"}}");
+        }
+        ToPage::Mates(mates) => {
+            out.raw(b"{\"windows\":");
+            push_mates(&mut out, mates);
+            out.raw(b"}");
+        }
+    }
+    out.bytes
+}
