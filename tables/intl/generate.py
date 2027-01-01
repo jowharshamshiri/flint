@@ -9,8 +9,9 @@ The file has records, each with a name; crates/wire/src/records.rt reads it. Eve
     FLINTDAT
     the file's size
     the size of its first part, which ends after the record `locales`
+    where the index begins: after a line on where the data is from
     how many records there are
-    for each, in the order of the names' bytes: a byte for the name's length, the name, the record's place and its size
+    the index: for each, in the order of the names' bytes: a byte for the name's length, the name, the record's place and its size
     the records
 
 | Record | What it has |
@@ -26,6 +27,7 @@ import sys
 import zipfile
 
 MAGIC = b"FLINTDAT"
+NOTICE = b"\nDerived from Unicode CLDR (Unicode-3.0): licenses/unicode.txt. The time zones are of IANA's Time Zone Database, in the public domain.\n"
 
 
 def locales(languages, archive):
@@ -68,7 +70,8 @@ def main():
     records = {name.encode("ascii"): content for name, content in zones(zones_folder).items()}
     records[b"locales"] = locales(languages, cldr)
     names = sorted(records)
-    start = len(MAGIC) + 12 + sum(1 + len(name) + 8 for name in names)
+    index_start = len(MAGIC) + 16 + len(NOTICE)
+    start = index_start + sum(1 + len(name) + 8 for name in names)
     # The supervisor reads `locales` with the index. Names that are the same zone have one copy.
     places, body = {}, b""
     for name in [b"locales"] + names:
@@ -78,7 +81,7 @@ def main():
             body += content
     first = start + len(records[b"locales"])
     index = b"".join(bytes([len(name)]) + name + struct.pack("<II", places[records[name]], len(records[name])) for name in names)
-    sys.stdout.buffer.write(MAGIC + struct.pack("<III", start + len(body), first, len(names)) + index + body)
+    sys.stdout.buffer.write(MAGIC + struct.pack("<IIII", start + len(body), first, index_start, len(names)) + NOTICE + index + body)
 
 
 if __name__ == "__main__":

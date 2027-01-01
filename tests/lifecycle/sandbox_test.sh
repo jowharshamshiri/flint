@@ -18,9 +18,9 @@ plain_config "$work/flint.json"
 out=$("$rt/flint" --self-test 2> "$STDERR_FILE") || fail "--self-test exited with $?: $out"
 [[ $out == '{"selfTest":"passed","checks":{'*'}}' ]] || fail "--self-test printed $out"
 [[ $out != *false* ]] || fail "--self-test passed with a failed check: $out"
-for check in supervisor.socketRefused supervisor.writeRefused supervisor.noNewPrivs supervisor.undumpable worker.started worker.answered \
+for check in supervisor.socketRefused supervisor.writeRefused supervisor.noNewPrivs supervisor.undumpable supervisor.intlReadable worker.started worker.answered \
   worker.pidNamespace worker.parentHidden worker.userNamespace worker.noNewPrivs worker.undumpable worker.socketRefused \
-  worker.openRefused worker.ended network.started network.answered network.pidNamespace network.parentHidden \
+  worker.openRefused worker.intlReadable worker.ended network.started network.answered network.pidNamespace network.parentHidden \
   network.userNamespace network.noNewPrivs network.undumpable network.hostFilesHidden network.execRefused network.bindRefused \
   network.readlinkRefused network.readlinkatRefused network.ended codec.started codec.answered codec.pidNamespace \
   codec.parentHidden codec.userNamespace codec.noNewPrivs codec.undumpable codec.hostFilesHidden codec.writeRefused \
