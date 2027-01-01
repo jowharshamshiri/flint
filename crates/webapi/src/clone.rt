@@ -1,20 +1,25 @@
-//! Structured cloning (HTML §2.7) within a page, for the state of its history entries.
+//! Structured serializing and deserializing (HTML §2.7): a value as parts that no realm has, and a value of the entered realm made of those.
+//! Messages go so to another document, and the state of a page's history entries is a copy made so.
 //!
-//! Objects are copied breadth first, each once, so a value that reaches itself is copied as it is. What cannot be cloned
-//! (a function, a symbol, a page's own object but a Blob or an ImageData) is a DataCloneError.
+//! The parts are in the order in which the value is gone through, an object's own right after it, so that its getters run in the standard's
+//! order. An object that was there before is named by its number, so a value that reaches itself is copied as it is. What cannot be serialized (a
+//! function, a symbol, a page's own object but a Blob or an ImageData) is a DataCloneError.
 
+use crate::blob::Blob;
 use crate::canvas;
 use crate::exception;
 use crate::files::blob_of;
-use crate::interfaces::{I_BLOB, I_FILE};
+use crate::interfaces::{I_BLOB, I_FILE, I_MESSAGE_PORT};
 use crate::things::{Thing, make};
 use crate::window::{Window, text};
 use flint_js::agent::{Abrupt, Agent, Completion};
 use flint_js::atom::Key;
+use flint_js::bigint;
+use flint_js::builtins::buffer::{ElementType, ViewSlots};
 use flint_js::builtins::typed_array::TypedArraySlots;
-use flint_js::builtins::buffer::ViewSlots;
 use flint_js::collections::Entries;
 use flint_js::object::{Collection, Kind};
+use flint_js::operators::string_to_bigint;
 use flint_js::property::{Property, Slot};
 use flint_js::realm::Intrinsic;
 use flint_js::value::{Ref, Value};
@@ -23,7 +28,7 @@ use std::collections::HashMap;
 use std::vec::Vec;
 
 /// The most objects that one value may hold.
-const MAX_OBJECTS: u32 = 1_000_000;
+const MAX_OBJECTS: usize = 1_000_000;
 
 /// The names of the errors that keep their kind (§2.7.3), and their prototypes.
 const ERRORS: [(&[u8], Intrinsic); 7] = [
@@ -36,16 +41,46 @@ const ERRORS: [(&[u8], Intrinsic); 7] = [
     (b"URIError", Intrinsic::UriErrorPrototype),
 ];
 
-/// A clone as it is made.
-#[derive(Drop)]
-struct Cloning {
-    /// Each object's copy.
-    memory: HashMap<Ref, Value>,
-    /// The objects whose copies are to be filled, with those.
-    work: Vec<(Ref, Ref)>,
+/// A part of a serialized value. An object's own parts follow it, to its `End`, if it is one that has any.
+#[derive(Clone, Drop)]
+pub enum Part {
+    Undefined,
+    Null,
+    Boolean(bool),
+    /// The bits of a double.
+    Number(u64),
+    Text(Vec<u16>),
+    /// Its decimal digits.
+    BigInt(Vec<u16>),
+    /// The object of this number: they are counted as they come.
+    Known(usize),
+    /// Keys and their values follow.
+    Object,
+    Array(u32),
+    Key(Vec<u16>),
+    /// Keys and values follow in turn, or values.
+    Map,
+    Set,
+    End,
+    /// A Boolean, Number, String or BigInt object: what it holds follows.
+    Wrapped,
+    Date(u64),
+    RegExp(Vec<u16>, Vec<u16>),
+    /// An Error by its place in `ERRORS`, and its own message. Its `cause` follows as a key and its value, if it has one.
+    Error(usize, Option<Vec<u16>>),
+    /// The bytes of a buffer, and how many it may come to have, if it can be resized.
+    Buffer(Vec<u8>, Option<u64>),
+    /// A view: its buffer follows.
+    TypedArray(ElementType, u64, Option<u64>),
+    DataView(u64, Option<u64>),
+    Blob(Blob, Option<(Vec<u16>, i64)>),
+    /// An ImageData's width and height, and its bytes.
+    Pixels(u32, u32, Vec<u8>),
+    /// The port at this place among those that go with the message.
+    Port(usize),
 }
 
-/// What an object is, as far as cloning it asks.
+/// What an object is, as far as serializing it asks.
 #[derive(Clone, Copy)]
 enum Shape {
     Plain,
@@ -62,27 +97,77 @@ enum Shape {
     Other,
 }
 
+/// What is left of an object that is being serialized, the next last.
+#[derive(Drop)]
+enum Left {
+    Properties(Ref, Vec<Key>),
+    Values(Vec<Value>),
+}
+
+#[derive(Drop)]
+struct Writing<'a> {
+    parts: Vec<Part>,
+    /// Each object's number.
+    memory: HashMap<Ref, usize>,
+    work: Vec<Left>,
+    /// The ports that go with the message.
+    ports: &'a [Ref],
+}
+
 /// A copy of `value`; a getter that it reads may throw.
 #[unconfined]
 pub fn clone(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Value> {
-    let base = agent.roots.len();
-    let made = clone_steps(agent, value, budget);
-    agent.roots.truncate(base);
-    made
+    let parts = serialize(agent, value, &[], budget)?;
+    deserialize(agent, &parts, &[], budget)
 }
 
-/// `clone`'s steps, with each copy rooted until it returns.
+/// "StructuredSerialize" (§2.7.3) of a value with which `ports` go, each once.
 #[unconfined]
-fn clone_steps(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<Value> {
-    let mut cloning = Cloning { memory: HashMap::new(), work: Vec::new() };
+pub fn serialize(agent: &mut Agent<Window>, value: Value, ports: &[Ref], budget: u32) -> Completion<Vec<Part>> {
+    let base = agent.roots.len();
+    let mut writing = Writing { parts: Vec::new(), memory: HashMap::new(), work: Vec::new(), ports };
+    let went = write_all(agent, &mut writing, value, budget);
+    agent.roots.truncate(base);
+    went?;
+    Ok(writing.parts)
+}
+
+/// Goes through a value, with what it still needs rooted until its caller is done: a getter may take it away from where it was.
+#[unconfined]
+fn write_all(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value, budget: u32) -> Completion<()> {
     agent.roots.push(value);
-    let copy = copied(agent, &mut cloning, value, budget)?;
-    for _ in 0..MAX_OBJECTS {
-        let Some((from, to)) = cloning.work.pop() else { return Ok(copy) };
+    write(agent, writing, value, budget)?;
+    while let Some(left) = writing.work.last_mut() {
         agent.charge(1)?;
-        fill(agent, &mut cloning, from, to, budget)?;
+        let next = match left {
+            Left::Values(values) => values.pop(),
+            Left::Properties(from, keys) => {
+                let from = *from;
+                match keys.pop() {
+                    // One that a getter before it took away is none any more.
+                    Some(key) => if agent.get_own_property(from, key, budget)?.is_none() {
+                        continue;
+                    } else {
+                        let name = agent.key_text(key)?;
+                        agent.charge_text(name.len() as u64)?;
+                        let value = agent.get(from, key, Value::Object(from), budget)?;
+                        agent.roots.push(value);
+                        writing.parts.push(Part::Key(name));
+                        Some(value)
+                    },
+                    None => None,
+                }
+            }
+        };
+        match next {
+            Some(value) => write(agent, writing, value, budget)?,
+            None => {
+                writing.work.pop();
+                writing.parts.push(Part::End);
+            }
+        }
     }
-    Err(refused(agent))
+    Ok(())
 }
 
 #[unconfined]
@@ -109,195 +194,374 @@ fn shape(agent: &Agent<Window>, o: Ref) -> Completion<Shape> {
     })
 }
 
-/// The copy of a value: itself if it is no object, or the object's copy, which is made empty and filled later.
+/// The text of a string value.
+fn units_of(agent: &mut Agent<Window>, value: Value) -> Completion<Vec<u16>> {
+    let Value::String(r) = value else { return Err(Abrupt::Defect) };
+    let Some(units) = agent.heap.string(r).map(|units| units.to_vec()) else { return Err(Abrupt::Defect) };
+    agent.charge_text(units.len() as u64)?;
+    Ok(units)
+}
+
+/// Writes a value; what an object of it holds is written later, before anything that comes after it.
 #[unconfined]
-fn copied(agent: &mut Agent<Window>, cloning: &mut Cloning, value: Value, budget: u32) -> Completion<Value> {
+fn write(agent: &mut Agent<Window>, writing: &mut Writing<'_>, value: Value, budget: u32) -> Completion<()> {
     let o = match value {
         Value::Object(o) => o,
-        Value::Symbol(_) => return Err(refused(agent)),
-        other => return Ok(other),
+        Value::Undefined => return Ok(writing.parts.push(Part::Undefined)),
+        Value::Null => return Ok(writing.parts.push(Part::Null)),
+        Value::Boolean(given) => return Ok(writing.parts.push(Part::Boolean(given))),
+        Value::Number(bits) => return Ok(writing.parts.push(Part::Number(bits))),
+        Value::String(_) => {
+            let units = units_of(agent, value)?;
+            return Ok(writing.parts.push(Part::Text(units)));
+        }
+        Value::BigInt(r) => {
+            let Some(digits) = bigint::get(&agent.heap, r).map(|given| bigint::digits(given, 10)) else { return Err(Abrupt::Defect) };
+            let digits = digits?;
+            agent.charge_text(digits.len() as u64)?;
+            return Ok(writing.parts.push(Part::BigInt(digits.iter().map(|&digit| digit as u16).collect())));
+        }
+        _ => return Err(refused(agent)),
     };
-    if let Some(&known) = cloning.memory.get(&o) {
-        return Ok(known);
+    if let Some(&number) = writing.memory.get(&o) {
+        return Ok(writing.parts.push(Part::Known(number)));
+    }
+    let number = writing.memory.len();
+    if number >= MAX_OBJECTS {
+        return Err(refused(agent));
     }
     let shape = shape(agent, o)?;
-    // Only these keep their properties.
-    let mut fills = false;
-    let made = match shape {
-        Shape::Plain => {
-            fills = true;
-            let prototype = agent.intrinsic(Intrinsic::ObjectPrototype);
-            Value::Object(agent.object(Kind::Ordinary, prototype)?)
-        }
-        Shape::Array(length) => {
-            fills = true;
-            let prototype = agent.intrinsic(Intrinsic::ArrayPrototype);
-            Value::Object(agent.object(Kind::Array(length, true), prototype)?)
+    writing.memory.insert(o, number);
+    let part = match shape {
+        Shape::Plain | Shape::Array(_) => {
+            let mut keys: Vec<Key> = Vec::new();
+            for &key in &agent.own_property_keys(o, budget)? {
+                let is_name = !matches!(key, Key::Symbol(_));
+                if is_name && agent.get_own_property(o, key, budget)?.map_or(false, |own| own.enumerable) {
+                    agent.charge(1)?;
+                    keys.push(key);
+                }
+            }
+            keys.reverse();
+            writing.work.push(Left::Properties(o, keys));
+            if let Shape::Array(length) = shape { Part::Array(length) } else { Part::Object }
         }
         Shape::Primitive(held) => {
-            let prototype = match held {
-                Value::Boolean(_) => Intrinsic::BooleanPrototype,
-                Value::Number(_) => Intrinsic::NumberPrototype,
-                Value::String(_) => Intrinsic::StringPrototype,
-                Value::BigInt(_) => Intrinsic::BigIntPrototype,
-                _ => return Err(refused(agent)),
-            };
-            let above = agent.intrinsic(prototype);
-            Value::Object(agent.object(Kind::Primitive(held), above)?)
-        }
-        Shape::Date(time) => {
-            let prototype = agent.intrinsic(Intrinsic::DatePrototype);
-            Value::Object(agent.object(Kind::Date(time), prototype)?)
-        }
-        Shape::RegExp(source, flags) => agent.regexp_create(source, flags, budget)?,
-        Shape::Error => error(agent, value, o, budget)?,
-        Shape::Keyed(collection) => {
-            fills = true;
-            let prototype = match collection {
-                Collection::Map => Intrinsic::MapPrototype,
-                Collection::Set => Intrinsic::SetPrototype,
-                _ => return Err(refused(agent)),
-            };
-            let above = agent.intrinsic(prototype);
-            Value::Object(agent.object(Kind::Keyed(collection, Box::new(Entries::new())), above)?)
-        }
-        Shape::Buffer => {
-            if agent.buffer_byte_length(o)?.is_none() {
+            if matches!(held, Value::Symbol(_)) {
                 return Err(refused(agent));
             }
-            match agent.bytes_of(value)? {
-                Some(bytes) => {
-                    agent.charge_text(bytes.len() as u64)?;
-                    agent.new_byte_buffer(&bytes)?
+            writing.parts.push(Part::Wrapped);
+            return write(agent, writing, held, budget);
+        }
+        Shape::Date(time) => Part::Date(time),
+        Shape::RegExp(source, flags) => Part::RegExp(units_of(agent, source)?, units_of(agent, flags)?),
+        Shape::Error => {
+            let part = error(agent, value, o, budget)?;
+            // What the standard has "interesting accompanying data" for, as other browsers do.
+            let cause = agent.key(b"cause")?;
+            let is_data = matches!(agent.get_own_property(o, cause, budget)?, Some(Property { slot: Slot::Data(_, _), .. }));
+            writing.work.push(Left::Properties(o, if is_data { vec![cause] } else { Vec::new() }));
+            part
+        }
+        Shape::Keyed(collection) => {
+            let mut values: Vec<Value> = Vec::new();
+            if let Some(Kind::Keyed(_, held)) = agent.heap.object(o).map(|object| &object.kind) {
+                for slot in &held.list {
+                    if let Some((key, value)) = slot {
+                        values.push(*key);
+                        if collection == Collection::Map {
+                            values.push(*value);
+                        }
+                    }
                 }
-                None => return Err(Abrupt::Defect),
+            }
+            for &value in &values {
+                agent.charge(1)?;
+                agent.roots.push(value);
+            }
+            values.reverse();
+            writing.work.push(Left::Values(values));
+            match collection {
+                Collection::Map => Part::Map,
+                Collection::Set => Part::Set,
+                _ => return Err(refused(agent)),
             }
         }
+        Shape::Buffer => Part::Buffer(bytes_of(agent, o)?, agent.buffer_max(o)?),
         Shape::TypedArray(slots) => {
             if agent.typed_array_length_of(slots)?.is_none() {
                 return Err(refused(agent));
             }
-            let Value::Object(buffer) = buffer_copy(agent, cloning, slots.buffer)? else { return Err(Abrupt::Defect) };
-            let prototype = agent.intrinsic(slots.element.prototype());
-            Value::Object(agent.object(Kind::TypedArray(TypedArraySlots { buffer, ..slots }), prototype)?)
+            writing.parts.push(Part::TypedArray(slots.element, slots.byte_offset, slots.length));
+            return write(agent, writing, Value::Object(slots.buffer), budget);
         }
         Shape::View(view) => {
             if agent.view_byte_length(view)?.is_none() {
                 return Err(refused(agent));
             }
-            let Value::Object(buffer) = buffer_copy(agent, cloning, view.buffer)? else { return Err(Abrupt::Defect) };
-            let prototype = agent.intrinsic(Intrinsic::DataViewPrototype);
-            Value::Object(agent.object(Kind::DataView(ViewSlots { buffer, ..view }), prototype)?)
+            writing.parts.push(Part::DataView(view.byte_offset, view.byte_length));
+            return write(agent, writing, Value::Object(view.buffer), budget);
         }
         Shape::Platform(class) => {
-            if let Some(pixels) = canvas::cloned(agent, value, budget)? {
-                pixels
+            if class == I_MESSAGE_PORT as u32 {
+                match writing.ports.iter().position(|&port| port == o) {
+                    Some(place) => Part::Port(place),
+                    None => return Err(refused(agent)),
+                }
+            } else if let Some((width, height, bytes)) = canvas::written(agent, value)? {
+                // Its array may be detached.
+                if bytes.len() as u64 != (width as u64).saturating_mul(height as u64).saturating_mul(4) {
+                    return Err(refused(agent));
+                }
+                agent.charge_text(bytes.len() as u64)?;
+                Part::Pixels(width, height, bytes)
             } else {
                 let Some((blob, file)) = blob_of(agent, value) else { return Err(refused(agent)) };
-                let place = if class == I_FILE as u32 { I_FILE } else { I_BLOB };
-                make(agent, place, Thing::Blob(blob, file), Value::Undefined, budget)?
+                agent.charge_text(blob.bytes.len() as u64)?;
+                Part::Blob(blob, file)
             }
         }
         Shape::Other => return Err(refused(agent)),
     };
-    agent.roots.push(made);
-    cloning.memory.insert(o, made);
-    if fills {
-        if let Value::Object(to) = made {
-            cloning.work.push((o, to));
-        }
-    }
-    Ok(made)
+    writing.parts.push(part);
+    Ok(())
 }
 
-/// The copy of the ArrayBuffer that a view is of.
-#[unconfined]
-fn buffer_copy(agent: &mut Agent<Window>, cloning: &mut Cloning, buffer: Ref) -> Completion<Value> {
-    if let Some(&known) = cloning.memory.get(&buffer) {
-        return Ok(known);
+/// The bytes of an ArrayBuffer that is not detached.
+fn bytes_of(agent: &mut Agent<Window>, buffer: Ref) -> Completion<Vec<u8>> {
+    if agent.buffer_byte_length(buffer)?.is_none() {
+        return Err(refused(agent));
     }
     let Some(bytes) = agent.bytes_of(Value::Object(buffer))? else { return Err(Abrupt::Defect) };
     agent.charge_text(bytes.len() as u64)?;
-    let made = agent.new_byte_buffer(&bytes)?;
-    agent.roots.push(made);
-    cloning.memory.insert(buffer, made);
-    Ok(made)
+    Ok(bytes)
 }
 
-/// The copy of an Error: its kind, by its name, and its own message.
+/// An Error: its kind, by its name, and its own message.
 #[unconfined]
-fn error(agent: &mut Agent<Window>, value: Value, o: Ref, budget: u32) -> Completion<Value> {
+fn error(agent: &mut Agent<Window>, value: Value, o: Ref, budget: u32) -> Completion<Part> {
     let name_key = agent.key(b"name")?;
     let given = agent.get(o, name_key, value, budget)?;
-    let mut prototype = Intrinsic::ErrorPrototype;
+    let mut kind: usize = 0;
     if given != Value::Undefined {
         let name = text(agent, given, budget)?;
-        for &(known, kind) in &ERRORS {
-            if nest::name::is(&name, known) {
-                prototype = kind;
-            }
-        }
+        kind = ERRORS.iter().position(|(known, _)| nest::name::is(&name, known)).unwrap_or(0);
     }
     let message_key = agent.key(b"message")?;
     let message = match agent.get_own_property(o, message_key, budget)? {
-        Some(Property { slot: Slot::Data(message, _), .. }) => Some(agent.to_string(message, budget)?),
+        Some(Property { slot: Slot::Data(message, _), .. }) => Some(text(agent, message, budget)?),
         _ => None,
     };
-    if let Some(units) = message {
-        agent.roots.push(units);
-    }
-    let above = agent.intrinsic(prototype);
-    let made = agent.object(Kind::Error, above)?;
-    if let Some(units) = message {
-        agent.put_own(made, message_key, Property { slot: Slot::Data(units, true), enumerable: false, configurable: true })?;
-    }
-    Ok(Value::Object(made))
+    Ok(Part::Error(kind, message))
 }
 
-/// Fills the copy `to` of the object `from`: a Map's or a Set's entries, or an object's own enumerable properties.
+// ---- Deserializing
+
+/// An object that is being filled: the values of a Map or a Set come in turn, a Map's after its key.
+#[derive(Drop)]
+enum Filling {
+    Properties(Ref),
+    /// What an Error has beside its message, which is not enumerable.
+    Error(Ref),
+    Map(Ref, Entries, Option<Value>),
+    Set(Ref, Entries),
+}
+
+#[derive(Drop)]
+struct Reading<'a> {
+    parts: &'a [Part],
+    at: usize,
+    /// Each object by its number.
+    memory: Vec<Value>,
+    work: Vec<Filling>,
+    ports: &'a [Value],
+}
+
+/// "StructuredDeserialize" (§2.7.6): the value in the entered realm, with `ports` as those that came with the message.
 #[unconfined]
-fn fill(agent: &mut Agent<Window>, cloning: &mut Cloning, from: Ref, to: Ref, budget: u32) -> Completion<()> {
-    let mut entries: Vec<(Value, Value)> = Vec::new();
-    let mut keyed = false;
-    if let Some(object) = agent.heap.object(from) {
-        if let Kind::Keyed(_, held) = &object.kind {
-            keyed = true;
-            for slot in &held.list {
-                if let Some(entry) = slot {
-                    entries.push(*entry);
+pub fn deserialize(agent: &mut Agent<Window>, parts: &[Part], ports: &[Value], budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let mut reading = Reading { parts, at: 0, memory: Vec::new(), work: Vec::new(), ports };
+    let made = read_all(agent, &mut reading, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+/// Makes the value, with each object rooted until its caller is done.
+#[unconfined]
+fn read_all(agent: &mut Agent<Window>, reading: &mut Reading<'_>, budget: u32) -> Completion<Value> {
+    let Some(first) = next(reading) else { return Err(Abrupt::Defect) };
+    let made = read(agent, reading, &first, budget)?;
+    while let Some(mut filling) = reading.work.pop() {
+        agent.charge(1)?;
+        let Some(part) = next(reading) else { return Err(Abrupt::Defect) };
+        if let Part::End = part {
+            finish(agent, filling)?;
+            continue;
+        }
+        // An object that is read here is put where it belongs at once, and filled before anything else is read: it is above this one then.
+        let depth = reading.work.len();
+        match &mut filling {
+            Filling::Properties(to) | Filling::Error(to) => {
+                let (Part::Key(name), Some(part)) = (&part, next(reading)) else { return Err(Abrupt::Defect) };
+                let written = agent.string(name)?;
+                let key = agent.to_property_key(written, budget)?;
+                let value = read(agent, reading, &part, budget)?;
+                let to = *to;
+                let mut property = Property::plain(value);
+                property.enumerable = !matches!(filling, Filling::Error(_));
+                agent.put_own(to, key, property)?;
+            }
+            Filling::Map(_, entries, key) => {
+                let value = read(agent, reading, &part, budget)?;
+                match key.take() {
+                    Some(key) => {
+                        entries.set(&agent.heap, key, value);
+                    }
+                    None => *key = Some(value),
                 }
             }
-        }
-    }
-    if keyed {
-        let mut filled = Entries::new();
-        for &(key, value) in &entries {
-            agent.charge(1)?;
-            let key = copied(agent, cloning, key, budget)?;
-            let value = copied(agent, cloning, value, budget)?;
-            filled.set(&agent.heap, key, value);
-        }
-        let bytes = filled.bytes();
-        if let Some(object) = agent.heap.object_mut(to) {
-            if let Kind::Keyed(_, held) = &mut object.kind {
-                **held = filled;
+            Filling::Set(_, entries) => {
+                let value = read(agent, reading, &part, budget)?;
+                entries.set(&agent.heap, value, value);
             }
         }
-        return agent.grew(bytes);
+        reading.work.insert(depth, filling);
     }
-    for &key in &agent.own_property_keys(from, budget)? {
-        if let Key::Symbol(_) = key {
-            continue;
-        }
-        let Some(own) = agent.get_own_property(from, key, budget)? else { continue };
-        if !own.enumerable {
-            continue;
-        }
-        agent.charge(1)?;
-        let value = agent.get(from, key, Value::Object(from), budget)?;
-        agent.roots.push(value);
-        let copy = copied(agent, cloning, value, budget)?;
-        agent.put_own(to, key, Property::plain(copy))?;
+    Ok(made)
+}
+
+fn next(reading: &mut Reading<'_>) -> Option<Part> {
+    let part = reading.parts.get(reading.at)?.clone();
+    reading.at = reading.at.saturating_add(1);
+    Some(part)
+}
+
+/// Gives a Map or a Set its entries.
+fn finish(agent: &mut Agent<Window>, filling: Filling) -> Completion<()> {
+    let (to, entries) = match filling {
+        Filling::Properties(_) | Filling::Error(_) => return Ok(()),
+        Filling::Map(to, entries, _) | Filling::Set(to, entries) => (to, entries),
+    };
+    let bytes = entries.bytes();
+    if let Some(Kind::Keyed(_, held)) = agent.heap.object_mut(to).map(|object| &mut object.kind) {
+        **held = entries;
     }
-    Ok(())
+    agent.grew(bytes)
+}
+
+/// The value of a part; an object is made empty, and filled later.
+#[unconfined]
+fn read(agent: &mut Agent<Window>, reading: &mut Reading<'_>, part: &Part, budget: u32) -> Completion<Value> {
+    let value = match part {
+        Part::Undefined => return Ok(Value::Undefined),
+        Part::Null => return Ok(Value::Null),
+        Part::Boolean(given) => return Ok(Value::Boolean(*given)),
+        Part::Number(bits) => return Ok(Value::Number(*bits)),
+        Part::Text(units) => {
+            let made = agent.string(units)?;
+            agent.roots.push(made);
+            return Ok(made);
+        }
+        Part::BigInt(digits) => {
+            let Some(given) = string_to_bigint(digits) else { return Err(Abrupt::Defect) };
+            let made = agent.bigint_value(given)?;
+            agent.roots.push(made);
+            return Ok(made);
+        }
+        Part::Known(number) => return reading.memory.get(*number).copied().ok_or(Abrupt::Defect),
+        Part::Port(place) => reading.ports.get(*place).copied().ok_or(Abrupt::Defect)?,
+        Part::Object => {
+            let prototype = agent.intrinsic(Intrinsic::ObjectPrototype);
+            let made = agent.object(Kind::Ordinary, prototype)?;
+            reading.work.push(Filling::Properties(made));
+            Value::Object(made)
+        }
+        Part::Array(length) => {
+            let prototype = agent.intrinsic(Intrinsic::ArrayPrototype);
+            let made = agent.object(Kind::Array(*length, true), prototype)?;
+            reading.work.push(Filling::Properties(made));
+            Value::Object(made)
+        }
+        Part::Map | Part::Set => {
+            let (collection, prototype) = if let Part::Map = part { (Collection::Map, Intrinsic::MapPrototype) } else { (Collection::Set, Intrinsic::SetPrototype) };
+            let above = agent.intrinsic(prototype);
+            let made = agent.object(Kind::Keyed(collection, Box::new(Entries::new())), above)?;
+            reading.work.push(if collection == Collection::Map { Filling::Map(made, Entries::new(), None) } else { Filling::Set(made, Entries::new()) });
+            Value::Object(made)
+        }
+        Part::Wrapped => {
+            let Some(inner) = next(reading) else { return Err(Abrupt::Defect) };
+            let held = read(agent, reading, &inner, budget)?;
+            let prototype = match held {
+                Value::Boolean(_) => Intrinsic::BooleanPrototype,
+                Value::Number(_) => Intrinsic::NumberPrototype,
+                Value::String(_) => Intrinsic::StringPrototype,
+                Value::BigInt(_) => Intrinsic::BigIntPrototype,
+                _ => return Err(Abrupt::Defect),
+            };
+            let above = agent.intrinsic(prototype);
+            Value::Object(agent.object(Kind::Primitive(held), above)?)
+        }
+        Part::Date(time) => {
+            let prototype = agent.intrinsic(Intrinsic::DatePrototype);
+            Value::Object(agent.object(Kind::Date(*time), prototype)?)
+        }
+        Part::RegExp(source, flags) => {
+            let source = agent.string(source)?;
+            agent.roots.push(source);
+            let flags = agent.string(flags)?;
+            agent.roots.push(flags);
+            agent.regexp_create(source, flags, budget)?
+        }
+        Part::Error(kind, message) => {
+            let prototype = ERRORS.get(*kind).map_or(Intrinsic::ErrorPrototype, |(_, prototype)| *prototype);
+            let above = agent.intrinsic(prototype);
+            let made = agent.object(Kind::Error, above)?;
+            reading.work.push(Filling::Error(made));
+            agent.roots.push(Value::Object(made));
+            if let Some(units) = message {
+                let written = agent.string(units)?;
+                agent.roots.push(written);
+                let key = agent.key(b"message")?;
+                agent.put_own(made, key, Property { slot: Slot::Data(written, true), enumerable: false, configurable: true })?;
+            }
+            Value::Object(made)
+        }
+        Part::Buffer(bytes, most) => {
+            agent.charge_text(bytes.len() as u64)?;
+            let made = agent.new_byte_buffer(bytes)?;
+            if let Value::Object(buffer) = made {
+                if let Some(Kind::ArrayBuffer(buffer)) = agent.heap.object_mut(buffer).map(|object| &mut object.kind) {
+                    buffer.max = *most;
+                }
+            }
+            made
+        }
+        Part::TypedArray(..) | Part::DataView(..) => {
+            // It is counted before its buffer, which it needs to be made.
+            let number = reading.memory.len();
+            reading.memory.push(Value::Undefined);
+            let Some(inner) = next(reading) else { return Err(Abrupt::Defect) };
+            let Value::Object(buffer) = read(agent, reading, &inner, budget)? else { return Err(Abrupt::Defect) };
+            let (kind, prototype) = match part {
+                Part::TypedArray(element, byte_offset, length) => (Kind::TypedArray(TypedArraySlots { element: *element, buffer, byte_offset: *byte_offset, length: *length }), element.prototype()),
+                Part::DataView(byte_offset, byte_length) => (Kind::DataView(ViewSlots { buffer, byte_length: *byte_length, byte_offset: *byte_offset }), Intrinsic::DataViewPrototype),
+                _ => return Err(Abrupt::Defect),
+            };
+            let above = agent.intrinsic(prototype);
+            let made = Value::Object(agent.object(kind, above)?);
+            agent.roots.push(made);
+            if let Some(slot) = reading.memory.get_mut(number) {
+                *slot = made;
+            }
+            return Ok(made);
+        }
+        Part::Blob(blob, file) => make(agent, if file.is_some() { I_FILE } else { I_BLOB }, Thing::Blob(blob.clone(), file.clone()), Value::Undefined, budget)?,
+        Part::Pixels(width, height, bytes) => canvas::of_bytes(agent, *width, *height, bytes, budget)?,
+        Part::Key(_) | Part::End => return Err(Abrupt::Defect),
+    };
+    agent.roots.push(value);
+    reading.memory.push(value);
+    Ok(value)
 }

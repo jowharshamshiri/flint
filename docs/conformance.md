@@ -237,11 +237,10 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases, each named by a `contradicts_frozen` rule, and subtests whose expectation a frozen standard's normative text contradicts: below |
 | `either-outcome` | §14: correcting objectively erroneous inclusion | `Node-appendChild-script-and-default-style-meta-from-fragment.html`: an alternate style sheet blocks no script, so the standard does not say whether it has loaded when the case looks |
 | `over-budget` | §11: 10 million steps a task; DOM depth 256; 100,000 live DOM nodes | The six `NodeList-static-length-getter-tampered` cases: 50 calls of 50,000 rounds in one task, over up to 51 entries. `many-slots-crash.html` and `build-deep-detached-shadow-then-append-text.html`, which nest hosts without end or 999 deep: the page ends with RESOURCE_LIMIT, as `ElementInternals-target-element-is-held-strongly.html` does, whose 100,000 hosts with their roots are twice the live nodes that a page may have. `declarative/gethtml.html`: its 6,908 subtests hold, in some four seconds, but testharness.js has not written them down when the time of the page is up |
-| `structured-clone` | F07: APIs outside profile absent | postMessage, MessageChannel, MessageEvent, and pages that hear of their frames by messages |
 | `web-animations` | the same | `Element.animate` and `getAnimations`, also as WPT's helper for scrolling uses them |
 | `waits-for-postmessage` | F07: APIs outside profile absent | `declarative-shadow-dom-opt-in.html`: two of its 119 subtests wait for a message of a frame until the time of the page is up, which takes the page with them. Of the others 113 hold, and four write into a document with no active parser |
 | `image-maps` | §9: the profile is finite, and names no image map | `moveBefore-image-map.html` |
-| `pointer-events-extended` | the same as `structured-clone` | By subtest: coalesced and predicted events, and `pointerrawupdate` |
+| `pointer-events-extended` | F07: APIs outside profile absent | By subtest: coalesced and predicted events, and `pointerrawupdate` |
 | `printing` | §2 Excluded: printing | Print reftests |
 | `recorded-choice` | §3 D09 | `wheel-event-related-target.html`, which expects a wheel event to name the element under the pointer as its related target, as Pointer Events say. DOM's "dispatch" ends an event at the host where its related target is its target too: no `wheel` in a shadow tree would leave that, and a page could not hear or cancel it. Flint has null there, as browsers do |
 | `navigation-api` | F07: APIs outside profile absent | `window.navigation` |
@@ -351,7 +350,6 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases, each named by a `contradicts_frozen` rule, and subtests whose expectation a frozen standard's normative text contradicts: below |
 | `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | `css-variables/vars-font-shorthand-001`, which passes only with a default serif whose 16px space is a whole pixel (Times New Roman's 0.25 em): Noto Serif's 0.2598 em space puts its inline-blocks at fractional x, where each snapped background shows a column of red beside the antialiased edge of the glyph covering it; and one subtest of `variable-presentation-attribute`, which expects the default font to be called Times New Roman |
 | `document-open` | F03: document.write for active synchronous parser scripts only | Writes into a document that no parser reads |
-| `structured-clone` | the same | postMessage |
 | `font-loading` | the same | `document.fonts` |
 | `layout-outside-profile` | F10 | A `meta` element of the name `viewport` |
 | `over-budget` | §11: 100,000 CSS rules; DOM depth 256 | `css-cascade/tons-of-declarations-crash`, which makes 131,072 rules, and two cases of `css-shadow/` that nest 200 hosts, each two levels deep; the page ends with RESOURCE_LIMIT |
@@ -758,18 +756,18 @@ written against them hold:
 ## WPT: the event loop, Web APIs, scripts and security
 
 Scope: the whole WPT families of F06, F07, F08 and F14: `console/`, `content-security-policy/`, `cookies/`, `cors/`,
-`encoding/`, `fetch/`, `FileAPI/`, `hr-time/`, `html/browsers/history/`, `origin/` and `sandboxing/`, `html/semantics/scripting-1/`,
+`encoding/`, `fetch/`, `FileAPI/`, `hr-time/`, `html/browsers/history/`, `origin/` and `sandboxing/`, `html/user-activation/`, `safe-passing-of-structured-data/` of `html/infrastructure/`, `html/semantics/scripting-1/`,
 `document-metadata/` and `embedded-content/the-img-element/` beside it, which test the elements that F03 names (script, style, link, image, meta, base), the cases of `embedded-content/the-iframe-element/` whose name begins with `sandbox` or
-`iframe_sandbox`, the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windoworworkerglobalscope-mixin/` and
+`iframe_sandbox`, the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `structured-clone/`, `the-windoworworkerglobalscope-mixin/` and
 `timers/` folders of `html/webappapis/`, `import-maps/`, `intersection-observer/`, `mimesniff/`, `mixed-content/`, `navigation-timing/`, `performance-timeline/`,
-`resize-observer/`, `subresource-integrity/`, `url/`, `user-timing/`, WebCryptoAPI's `getRandomValues` and `randomUUID` cases, `webstorage/` and `xhr/`. The folder
+`resize-observer/`, `subresource-integrity/`, `url/`, `user-timing/`, WebCryptoAPI's `getRandomValues` and `randomUUID` cases, `webmessaging/`, `webstorage/` and `xhr/`. The folder
 `referrer-policy/` is not in scope. The Referrer Policy standard is in all the same, as part of Fetch (F07, F14): its eight policies,
 the `Referrer-Policy` header of a document, of a module script or a style sheet for what it loads, and of a redirect, the
 `referrer` meta element, the `referrerpolicy` attribute of `script`, `link` and `img`, and `referrerPolicy` of `fetch` and
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,654 cases: 2,119 included (1,595 at `webapi`, 524 at `page`), 4,535 excluded; 169 included cases are partial.
+6,945 cases: 2,447 included (1,718 at `webapi`, 729 at `page`), 4,498 excluded; 181 included cases are partial.
 
 ### Properties that only a script names
 
@@ -948,10 +946,14 @@ page's scripts. It keeps 206 interfaces:
   attribute and `getComputedStyle`.
 - `Window` keeps its document, location, history, navigator and screen, the viewport sizes, the members that reach
   other windows (`top`, `parent`, `frames`, `length`, `frameElement`, and `opener`, which is null), timers, animation frames, `queueMicrotask`,
-  `fetch`, `atob`, `btoa`, `reportError`, `performance`, `crypto`, both storages and its event handlers.
+  `alert`, `confirm`, `prompt`, `fetch`, `atob`, `btoa`, `reportError`, `performance`, `crypto`, both storages and its event handlers.
 - `AbortController` and `AbortSignal` (DOM, Fetch): `abort`, `timeout`, `any`, `aborted`, `reason`, `throwIfAborted` and `onabort`; the `signal` of `fetch`, of a
   `Request` and of `addEventListener`. A signal that is aborted ends the fetch and its connection, and rejects its promise or the reading of its body, one
   that came whole and was not read among them. The timers of `AbortSignal.timeout` count among the page's 256.
+- Messages (HTML): `postMessage` of a window, to a page's own documents, `MessageChannel`, `MessagePort` and `MessageEvent`, and `structuredClone`. An
+  `ArrayBuffer` and a port may be transferred. A page and its frames share one heap, and a message is copied all the same.
+- `navigator.userActivation` (HTML): a key but Escape and a mouse button count, for 5 seconds, in the document that they went to, in those around
+  it, and in those in it that are of its origin.
 - `FileReader` (File API) for a `Blob` or `File`: `readAsArrayBuffer`, `readAsText`, `readAsDataURL`, `readAsBinaryString`, `abort` and its events. A text in an
   encoding other than UTF-8, by the label given or the type's `charset`, ends in a NotReadableError, which the console explains.
 - Custom elements (HTML): `customElements` with `define`, `get`, `getName`, `whenDefined` and `upgrade`, and the constructors of HTMLElement and of the
@@ -1036,8 +1038,8 @@ them.
 
 Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
 `setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer`
-option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, ranges, XPath and XSLT, `print`, `postMessage`, `open` on the window,
-`structuredClone`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
+option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, ranges, XPath and XSLT, `print`, `open` on the window,
+XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
 `document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
 scripts make none).
 
@@ -1066,7 +1068,6 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `domparser-xmlserializer` | F04, F07: APIs outside profile absent | XMLSerializer |
 | `trusted-types` | F04, F07, F08: APIs outside profile absent | Trusted Types, and the CSP directives and keyword that turn them on |
 | `shared-memory` | F05: out of profile, SharedArrayBuffer/Atomics | SharedArrayBuffer and Atomics |
-| `structured-clone` | F07: APIs outside profile absent | structuredClone, postMessage, MessageChannel, MessageEvent, and pages whose every subtest is reported by a message |
 | `document-open` | F03: document.write for active synchronous parser scripts only | Writing into a document that no parser reads |
 | `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. A session has one page |
 | `not-automated` | §14: suite-native harnesses | Manual and visual tests, which WPT's runner does not run |
@@ -1078,10 +1079,12 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `contradicts-the-standard` | §14: correcting objectively erroneous inclusion | Cases and subtests that expect what the frozen standard, or their own page, rules out: below |
 | `content-codings` | F02: chunked/gzip responses | Bodies in br or zstd: one in a coding that is not supported is given as it came |
 | `over-budget` | §11: JS heap 128 MiB, decoded resource 16 MiB each, 10 million steps a task | An array of ten million elements, a body of 27 MB once decoded, and a test of 1.7 million assertions in one task |
-| `origin-interface` | F07: APIs outside profile absent | The Origin interface |
+| `origin-interface` | F07: APIs outside profile absent | The Origin interface, and `originAgentCluster` of a window |
+| `broadcast-channel` | F07: APIs outside profile absent | BroadcastChannel |
+| `top-layer` | F07, F12 | Cases of `/html/user-activation/` that ask for the activation by `requestFullscreen()` |
 | `web-animations` | F07: APIs outside profile absent | `Element.animate` and `DocumentTimeline` |
 | `cross-origin-isolation` | F07: APIs outside profile absent | A page that asserts `self.crossOriginIsolated` |
-| `image-bitmap` | F07: APIs outside profile absent | Three subtests that call `createImageBitmap` |
+| `image-bitmap` | F07: APIs outside profile absent | `createImageBitmap` and OffscreenCanvas: one case, and subtests of five more |
 | `image-formats` | §5: libpng, libjpeg-turbo | Cases that wait for GIF images to load, and eight subtests of `update-the-source-set.html`, whose `source` names the type `image/gif`, or in one `image/x-icon`; two of `image-loading-lazy.html`, whose data: and blob: URLs hold GIF images |
 | `vertical-writing` | §2: vertical writing excluded | Two subtests of `sizes/sizes-auto.html` with `writing-mode: vertical-rl` |
 | `contradicts-frozen-standard` | §3 D09 | Three cases, and subtests of nine more, of `/html/semantics/`, whose expectation a frozen standard contradicts: below |
@@ -1098,11 +1101,11 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `url-credentials` | §12 S02: no URL userinfo | A fetch from a URL with a user name and a password |
 | `selectors-outside-profile` | F09's list of selectors | Cases that ask `:lang()` alone what a `meta` element's Content-Language is |
 | `printing` | §2 Excluded | Print reftests |
-| `properties-outside-profile` | F10, F11: no feature uses it | `zoom`: five cases, and three subtests of a sixth; multiple columns: one case |
+| `properties-outside-profile` | F10, F11: no feature uses it | `zoom`: five cases, and three subtests of a sixth; multiple columns: one case; 3D transforms: a subtest each of two cases of `/intersection-observer/` |
 | `layout-observers` | F07: APIs outside profile absent; IntersectionObserver with its root, root margin and thresholds | Of IntersectionObserver, `scrollMargin`, `trackVisibility`, `delay` and `isVisible`: the cases of `v2/`, those of scroll margins, and seven subtests of `idlharness.window.html` |
-| `recorded-choice` | §3 D09 | Five cases of `/intersection-observer/` that expect what the standards leave to the user agent, where Flint chose another: below. `scrollbars.html` of `/resize-observer/`, which expects scrollbars to take room: Flint draws none (CSS Overflow 3 leaves it to the user agent) |
+| `recorded-choice` | §3 D09 | Five cases of `/intersection-observer/` that expect what the standards leave to the user agent, where Flint chose another: below. `scrollbars.html` of `/resize-observer/`, which expects scrollbars to take room: Flint draws none (CSS Overflow 3 leaves it to the user agent). `structured-cloning-error-stack.window.html`, which expects errors to have a `stack`: no frozen standard gives script one |
 | `page-cache` | §4: Worker owns transient DOM/realm | `/performance-timeline/not-restored-reasons/`: documents kept whole to be shown again |
-| `svg-outside-profile` | F11: SVG basic shapes | Three cases of `/intersection-observer/`: an `image` element within an `svg` element, and a shape's place in `vh` |
+| `svg-outside-profile` | F11: SVG basic shapes | Three cases of `/intersection-observer/`: an `image` element within an `svg` element, and a shape's place in `vh`. Nine of `/mixed-content/gen/`, which follow a link within an `svg` element |
 | `image-decode` | F04, F07: APIs outside profile absent | `HTMLImageElement.decode()` |
 | `canvas-outside-profile` | F11's Canvas 2D | `toBlob` and `toDataURL` of a canvas |
 | `open-fault` | §14: a fault, and no limit of the profile | `template-for-namespace-customized-builtin.html`. A `template` with `for` whose `is` names a defined customized built-in element is not to patch: HTML, "prepare content patching", returns false for one. Flint makes the element where the document's parser comes to it, and patches with it all the same. The case comes in when that is mended; its two other subtests write into a document with no active parser |
@@ -1213,6 +1216,9 @@ It sets aside, where the pinned text says otherwise:
   none in it: each CR has its LF.
 - `/cookies/origin-bound-cookies/port-bound-cookies.html`, left out: it expects cookies to be kept apart by port. RFC 6265 §8.5 says
   they are not. Chrome, Firefox and Safari fail it.
+- `/content-security-policy/generic/only-valid-whitespaces-are-allowed.html`, two, and `/content-security-policy/parsing/invalid-bytes.html`, eight, that expect a
+  directive with a control character in its value to be dropped. Content Security Policy's parsing drops what is not ASCII alone; the value is then a
+  source that matches nothing.
 - The two `consume-empty` cases of `/fetch/api/`, the subtest that expects an empty FormData's body to be empty text. The
   `multipart/form-data` encoding ends with its closing boundary.
 
@@ -1232,6 +1238,8 @@ It leaves out, each by a `contradicts_frozen` rule:
   not end. HTML's form submission algorithm has no such step.
 - `template-for-invokes-pagehide-with-end.html` and `-without-end.html` of `template-for/`: they expect `pagehide` as an iframe is removed. HTML:
   "This happens without any unload events firing (the element's content document is destroyed, not unloaded)".
+- `/content-security-policy/img-src/revalidated_image_reports_once.html`: it expects one violation of a report-only policy for an image. Content Security
+  Policy asks the policy of the request and again of its response, and has each answer reported.
 - `/xhr/open-url-multi-window-4.htm`: it expects an `error` event of a request whose window went with its iframe. HTML, aborting a document,
   has the fetch canceled, "discarding any tasks queued for them".
 - `/html/semantics/embedded-content/the-img-element/source-media-outside-doc.html`: it expects `currentSrc` to be the address that a changed media
@@ -1263,7 +1271,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 563 included, all at `page`, and 917 excluded; 60 included cases are partial.
+1,480 cases: 567 included, all at `page`, and 913 excluded; 59 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 
@@ -1282,9 +1290,8 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `pointer-capture` | F07: the same | `setPointerCapture`, `releasePointerCapture`, `hasPointerCapture` | 42 |
 | `pointer-events-extended` | F07: the same | Coalesced and predicted events, `pointerrawupdate`, `altitudeAngle` and `azimuthAngle` | 18 |
 | `pointer-lock` | F07: the same | `requestPointerLock` | 8 |
-| `cross-origin-documents` | §2 Excluded; F14 | Frames and windows of another origin | 19 |
+| `cross-origin-documents` | §2 Excluded; F14 | Frames and windows of another origin | 21 |
 | `window-open` | F07: the same | Cases that lie in a window that they open. A session has one page | 30 |
-| `structured-clone` | F07: the same | Cases that are told by `postMessage` | 6 |
 | `top-layer` | F07, F12 | Modal dialogs | 2 |
 | `range` | F04, F07: the same | `getSelection`, ranges, `execCommand`, and what is pasted (§8.2: no clipboard) | 23 |
 | `editing` | F12's list of controls | By subtest: elements that are `contenteditable` | 0 |
