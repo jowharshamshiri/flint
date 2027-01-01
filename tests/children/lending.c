@@ -43,9 +43,11 @@ static int asks(char generation, const char *op) {
   return holds(answer, "\"ok\":true");
 }
 
-// Starts a worker: the number of its lines once it is there, -1 if the launcher refuses or says none.
-static int starts(char generation) {
-  if (!asks(generation, "spawn\",\"role\":\"worker\"")) return -1;
+// Starts a worker for a page: the number of its lines once it is there, -1 if the launcher refuses or says none.
+static int starts_for(char page, char generation) {
+  char op[] = "spawn\",\"role\":\"worker\",\"page\":0";
+  op[sizeof op - 2] = page;
+  if (!asks(generation, op)) return -1;
   char set[8], name[] = "w1.out", output[8] = {0};
   if (!digits_after(answer, "\"lines\":", set, sizeof set) || set[1] != 0) return -1;
   name[1] = generation;
@@ -55,7 +57,12 @@ static int starts(char generation) {
   return set[0] - '0';
 }
 
+static int starts(char generation) { return starts_for('0', generation); }
+
 static int ends(char generation) { return asks(generation, "terminate\""); }
+
+// Has the launcher end a generation, and hears that it had ended it before for the session's memory.
+static int was_over(char generation) { return ends(generation) && holds(answer, "\"ended\":\"memory\""); }
 
 static int line_of(int set, int line) { return FIRST_LINE + LINES * set + line; }
 
@@ -114,5 +121,25 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
   tells(sets[0], 'p');
   check(hears(sets[0], 2000) == 'p' && hears(sets[1], 50) == 0, "and the others go on as they were");
   check(ends('1') && ends('3') && starts('8') == (sets[0] < sets[2] ? sets[0] : sets[2]), "of two that are free it is the first");
+
+  // The session's memory, 480 MiB: page 0 is its own, and the pages 3 and 9 were opened.
+  check(ends('4') && ends('7') && ends('8'), "all are ended");
+  int own_page = starts_for('0', '1'), third = starts_for('3', '2'), ninth = starts_for('9', '3');
+  check(own_page >= 0 && third >= 0 && ninth >= 0 && asks('5', "spawn\",\"role\":\"codec\",\"page\":9"), "three pages, one of them with a codec helper");
+  tells(own_page, 'I');
+  tells(third, 'G');
+  tells(ninth, 'E');
+  check(hears(own_page, 20000) == 'I' && hears(third, 20000) == 'G' && hears(ninth, 20000) == 'E', "have 180, 140 and 100 MiB, which is within it");
+  tells(own_page, 'D');
+  check(hears(own_page, 20000) == 'D', "page 0 takes 80 more, and goes on");
+  check(was_over('2'), "since the larger of the two others was ended for it");
+  tells(ninth, 'B');
+  check(hears(ninth, 20000) == 'B', "and the smaller goes on, and has 140");
+  tells(own_page, 'E');
+  check(hears(own_page, 20000) == 'E', "page 0 takes 100 more, and goes on");
+  check(was_over('3') && was_over('5'), "since that one was ended for it, with its codec helper");
+  tells(own_page, 'G');
+  check(hears(own_page, 5000) == 0 && was_over('1'), "and page 0 ends where there is no other");
+  check(starts_for('0', '6') >= 0, "the session goes on");
   quit(failures > 0);
 }
