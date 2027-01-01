@@ -59,6 +59,29 @@ struct Shaped {
     glyph: Glyph,
 }
 
+/// How the glyphs of a run follow each other by the paragraph indices of their clusters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    /// None is before the one before it: text that is read from the left.
+    Rising,
+    /// None is after the one before it: text that is read from the right.
+    Falling,
+    /// Neither: such a run is looked through whole.
+    Mixed,
+}
+
+/// A run that was shaped as one: the paragraph indices that it is of, where its glyphs are among the paragraph's, and their order. A shaper gives a
+/// run's glyphs in the order of its text or against it, marks, ligatures and letters of several glyphs among them (HarfBuzz's clusters are
+/// monotone). That is not taken for granted: the order is what the glyphs had when they came.
+#[derive(Clone, Copy)]
+struct ShapedRun {
+    start: usize,
+    end: usize,
+    first: usize,
+    last: usize,
+    order: Order,
+}
+
 /// The inline formatting context of one block container.
 #[derive(Drop)]
 struct Ifc {
@@ -78,6 +101,8 @@ struct Ifc {
     /// By paragraph index: the break opportunity before it.
     breaks: Vec<Break>,
     glyphs: Vec<Shaped>,
+    /// The runs that the glyphs came in, in the order of the text.
+    shaped: Vec<ShapedRun>,
     /// By paragraph index: the face its first glyph comes from, NO_FACE for none.
     glyph_face: Vec<u32>,
     /// By paragraph index: whether it is a synthesized small capital, drawn at SMALL_CAP_SCALE of its font size.
@@ -225,6 +250,28 @@ impl Ifc {
         geom::clamp(geom::muldiv(advance, 1, TAB_UNITS))
     }
 
+    /// Where the glyphs of code points `a..b` are among the paragraph's, in each run that has some: from and to before which glyph. Of a run in no
+    /// order that is all of it, others' among them.
+    fn glyphs_of(&self, a: usize, b: usize) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        let met = self.shaped.partition_point(|run| run.end <= a);
+        for run in self.shaped.get(met..).unwrap_or(&[]) {
+            if run.start >= b {
+                break;
+            }
+            let held = self.glyphs.get(run.first..run.last).unwrap_or(&[]);
+            let (from, to) = match run.order {
+                Order::Rising => (held.partition_point(|glyph| glyph.index < a), held.partition_point(|glyph| glyph.index < b)),
+                Order::Falling => (held.partition_point(|glyph| glyph.index >= b), held.partition_point(|glyph| glyph.index >= a)),
+                Order::Mixed => (0, held.len()),
+            };
+            if from < to {
+                out.push((run.first.saturating_add(from), run.first.saturating_add(to)));
+            }
+        }
+        out
+    }
+
     /// The direction of the lines of the bidi paragraph that holds code point `i`, right to left or not; None for
     /// a plaintext paragraph with no strong character, and in an empty paragraph text.
     fn direction_at(&self, i: usize) -> Option<bool> {
@@ -351,6 +398,7 @@ pub fn lines<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, cb: &Cb, y: i32, stru
         collapsible: Vec::new(),
         breaks: Vec::new(),
         glyphs: Vec::new(),
+        shaped: Vec::new(),
         glyph_face: Vec::new(),
         scaled: Vec::new(),
         levels: Vec::new(),
@@ -1407,6 +1455,9 @@ fn shape_group<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, s: &BoxStyle, s
             let size = if ifc.is_scaled(run_start) { geom::clamp(geom::muldiv(s.font_size as i64, SMALL_CAP_SCALE as i64, 1000)) } else { s.font_size };
             let features = features_in(ctx.fonts, s, run_face, script);
             let glyphs = ctx.fonts.shape(run_face, size, ifc.span(run_start, i), ifc.span(from, run_start), ifc.span(i, to), rtl_run, script, &features, &s.lang);
+            let first = ifc.glyphs.len();
+            let (mut rising, mut falling) = (true, true);
+            let mut before: Option<usize> = None;
             for g in glyphs.iter() {
                 let index = run_start.saturating_add(g.cluster);
                 // A preserved segment break is a forced line break (CSS Text 3 §4.1.1): it ends its line and is
@@ -1414,11 +1465,18 @@ fn shape_group<F: Fonts + Drop>(ctx: &mut Ctx<F>, ifc: &mut Ifc, s: &BoxStyle, s
                 if index < end && ifc.ch(index) != 0x0A && ifc.ch(index) != 0x09 {
                     geom::grow(&mut ifc.advance, index, g.advance as i64);
                     ifc.glyphs.push(Shaped { index, face: run_face, size, glyph: *g });
+                    if let Some(before) = before {
+                        rising = rising && before <= index;
+                        falling = falling && before >= index;
+                    }
+                    before = Some(index);
                     if index < ifc.glyph_face.len() {
                         ifc.glyph_face[index] = run_face.0;
                     }
                 }
             }
+            let order = if rising { Order::Rising } else if falling { Order::Falling } else { Order::Mixed };
+            ifc.shaped.push(ShapedRun { start: run_start, end: i, first, last: ifc.glyphs.len(), order });
             run_start = i;
             run_face = face;
         }
@@ -3345,35 +3403,38 @@ fn finish_line<F: Fonts + Drop>(
                 // Within a cluster, glyphs follow one another from the cluster's pen.
                 let mut last_index = usize::MAX;
                 let mut within: i64 = 0;
-                for gl in ifc.glyphs.iter() {
-                    if gl.index >= a && gl.index < b {
-                        if gl.index != last_index {
-                            within = 0;
-                            last_index = gl.index;
+                for (from, to) in ifc.glyphs_of(a, b) {
+                    ctx.out.look(to.saturating_sub(from));
+                    for gl in ifc.glyphs.get(from..to).unwrap_or(&[]) {
+                        if gl.index >= a && gl.index < b {
+                            if gl.index != last_index {
+                                within = 0;
+                                last_index = gl.index;
+                            }
+                            // The glyphs start after the letter-spacing on the unit's left: its half before it, or right
+                            // to left after it, unless the line's start took it.
+                            let left_half = if odd { geom::at(&ifc.after, gl.index) } else { geom::at(&ifc.before, gl.index) };
+                            let taken = match trimmed_start {
+                                Some((t, g)) => if t == gl.index { g } else { 0 },
+                                None => 0,
+                            };
+                            let spacing_left = if odd { geom::at(&spacing_after, gl.index - a) } else { 0 };
+                            let p = (geom::at(&pen, gl.index - a) as i64)
+                                .saturating_add(geom::sub(left_half, taken) as i64)
+                                .saturating_add(spacing_left as i64)
+                                .saturating_add(within);
+                            glyphs.push(PlacedGlyph {
+                                face: gl.face,
+                                size: gl.size,
+                                id: gl.glyph.id,
+                                x: geom::clamp(p.saturating_add(gl.glyph.x_offset as i64)),
+                                from_pen: gl.glyph.x_offset,
+                                y: geom::add(base_y, gl.glyph.y_offset),
+                                cluster: cluster_id(gl.index),
+                                place: cluster_id(index_at(&ifc.places, gl.index)),
+                            });
+                            within = within.saturating_add(gl.glyph.advance as i64);
                         }
-                        // The glyphs start after the letter-spacing on the unit's left: its half before it, or right
-                        // to left after it, unless the line's start took it.
-                        let left_half = if odd { geom::at(&ifc.after, gl.index) } else { geom::at(&ifc.before, gl.index) };
-                        let taken = match trimmed_start {
-                            Some((t, g)) => if t == gl.index { g } else { 0 },
-                            None => 0,
-                        };
-                        let spacing_left = if odd { geom::at(&spacing_after, gl.index - a) } else { 0 };
-                        let p = (geom::at(&pen, gl.index - a) as i64)
-                            .saturating_add(geom::sub(left_half, taken) as i64)
-                            .saturating_add(spacing_left as i64)
-                            .saturating_add(within);
-                        glyphs.push(PlacedGlyph {
-                            face: gl.face,
-                            size: gl.size,
-                            id: gl.glyph.id,
-                            x: geom::clamp(p.saturating_add(gl.glyph.x_offset as i64)),
-                            from_pen: gl.glyph.x_offset,
-                            y: geom::add(base_y, gl.glyph.y_offset),
-                            cluster: cluster_id(gl.index),
-                            place: cluster_id(index_at(&ifc.places, gl.index)),
-                        });
-                        within = within.saturating_add(gl.glyph.advance as i64);
                     }
                 }
                 if hyphen > 0 {
@@ -4142,6 +4203,7 @@ pub fn intrinsic<F: Fonts + Drop>(ctx: &mut Ctx<F>, id: BoxId, depth: usize) -> 
         collapsible: Vec::new(),
         breaks: Vec::new(),
         glyphs: Vec::new(),
+        shaped: Vec::new(),
         glyph_face: Vec::new(),
         scaled: Vec::new(),
         levels: Vec::new(),

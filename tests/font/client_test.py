@@ -96,6 +96,11 @@ def main():
                         "monospace": [*sans, 8], "unknown": [*serif, 4], "none": [*bold, 5], "after-ahem": [*sans, 18]}.items():
         check(got.get("letters-" + name) == faces, f"{name}: Arabic's letters and digits, Hebrew's and Latin's, each in its face ({got.get('letters-' + name)})")
     check(got.get("letters-named") == [12], "a generic family that there is not is serif, whatever its name")
+    orders = {name: values for name, values in got.items() if name.startswith("order-")}
+    check(len(orders) == 16 and all(len(values) > 8 for values in orders.values()), f"each face shapes its text ({ {name: len(values) for name, values in orders.items()} })")
+    for name, (rtl, *clusters) in orders.items():
+        check(clusters == sorted(clusters, reverse=bool(rtl)), f"{name}: the glyphs are in the order of the text, or against it from the right ({clusters})")
+    check(any(len(clusters) > len(set(clusters)) for clusters in orders.values()) and len(set(orders["order-arabic-serif-rtl"][1:])) < 29, "among them letters of several glyphs and several letters of one")
     own = got.get("marked", [-1])[0]
     for name, expected in {"sans-beh-non-joiner": [10, 2], "sans-beh-mark": [10, 2], "sans-shin-marks": [14, 3], "sans-a-joiner": [0, 2], "page-a-mark": [own, 2],
                            "page-a-non-joiner": [own, 2], "page-a-joiner": [own, 2], "page-beh-joiner": [own, 2], "ahem-a-mark": [18, 1]}.items():
