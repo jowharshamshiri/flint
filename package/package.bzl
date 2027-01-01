@@ -127,6 +127,7 @@ def flint_package(name, runtime, **kwargs):
             "//package:README.md": "",
             "//schemas:ipc-v1.json": "schemas",
             "//schemas:snapshot-v1.json": "schemas",
+            "//schemas:view-v1.json": "schemas",
             "//schemas:wire-v1.json": "schemas",
         },
         programs = {

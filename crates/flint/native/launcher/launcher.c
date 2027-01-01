@@ -1039,7 +1039,8 @@ int main(int argc, char **argv) {
   for (int i = 3; views && i < 5; i++) {
     int flags = fcntl(i, F_GETFL);
     if (flags < 0 || fcntl(i, F_SETFL, flags | O_NONBLOCK) != 0 || fcntl(i, F_SETFD, FD_CLOEXEC) != 0) {
-      startup_failed("taking the view's descriptors 3 and 4");
+      diagnose("INVALID_ARGUMENTS", "--view needs descriptors 3, to read from, and 4, to write to", errno);
+      _exit(2);
     }
   }
   if (syscall(SYS_close_range, views ? 5 : 3, ~0U, 0) != 0) startup_failed("closing inherited descriptors");
