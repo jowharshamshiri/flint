@@ -1,5 +1,6 @@
 """What the scripts of large pages do as they start, through `flint run`: marks and measures, and how the page says that it was come to;
-requests and listeners that a signal ends; and the sizes that observers are told of.
+requests and listeners that a signal ends; the sizes that observers are told of; and
+what is read from a Blob and parsed from a string.
 
     scripts_test.py FLINT [PART...]
 
@@ -141,12 +142,23 @@ def sizes(page):
     check(order == ["frame", "resize", "seen"], "sizes are told after the frame's callbacks and before what is seen", order)
 
 
+def reading(page):
+    page.go("/")
+    got = page.run("""async () => { const r = new FileReader(), log = []; for (const t of ['loadstart', 'load', 'loadend']) r.addEventListener(t, () => log.push(t));
+        await new Promise(done => { r.onloadend = done; r.readAsDataURL(new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="3" height="2"/>'], { type: 'image/svg+xml' })); });
+        const i = new Image(); i.src = r.result; await new Promise(done => { i.onload = i.onerror = done; }); return [log, i.naturalWidth, i.naturalHeight]; }""")
+    check(got == [["loadstart", "load", "loadend"], 3, 2], "a reader gives an address that an image shows", got)
+    got = page.run("""() => { const d = new DOMParser().parseFromString('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8" width="8" height="8"><rect width="8" height="4"/></svg>', 'image/svg+xml');
+        document.body.append(document.adoptNode(d.documentElement)); const b = document.querySelector('rect').getBoundingClientRect(); return [b.width, b.height]; }""")
+    check(got == [8, 4], "an icon that is parsed from a string is shown in the page", got)
+
+
 def main():
     launcher = launcher_of(sys.argv[1])
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [performance, signals, sizes]:
+    for part in [performance, signals, sizes, reading]:
         if len(sys.argv) > 2 and part.__name__ not in sys.argv[2:]:
             continue
         with tempfile.TemporaryDirectory() as folder:

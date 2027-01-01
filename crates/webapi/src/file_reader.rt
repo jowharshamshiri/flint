@@ -1,0 +1,314 @@
+//! FileReader as scripts see it (File API §6): a Blob is read in tasks, which tell of it by events.
+//!
+//! A Blob's bytes are the page's already, so a read has no part: one task says that it starts, one how far it has come, and one that it
+//! has ended. A reader is an event target, and its number among those is its own here.
+
+use crate::base64;
+use crate::body::utf8_decode;
+use crate::encoding;
+use crate::events::{self, member_value};
+use crate::exception;
+use crate::files::blob_of;
+use crate::interfaces::*;
+use mimic::MimeType;
+use crate::nodes::forget_freed;
+use crate::realm::Interfaces;
+use crate::text as units;
+use crate::window::{Window, text};
+use flint_js::agent::{Abrupt, Agent, Completion};
+use flint_js::builtins::argument;
+use flint_js::heap::Roots;
+use flint_js::value::{Ref, Value, from_u32, from_u64};
+use nest::events::Target;
+use std::collections::{HashMap, VecDeque};
+use std::vec::Vec;
+
+/// The task that goes on with a read.
+pub const READER_TASK: u64 = (1 << 63) + 11;
+
+const EMPTY: u32 = 0;
+const LOADING: u32 = 1;
+const DONE: u32 = 2;
+
+/// What a Blob is read as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    ArrayBuffer,
+    BinaryString,
+    DataUrl,
+    Text,
+}
+
+/// The steps of a read, a task each.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Start,
+    Progress,
+    End,
+}
+
+#[derive(Drop)]
+struct Read {
+    bytes: Vec<u8>,
+    /// The Blob's type.
+    kind: Vec<u8>,
+    reading: Reading,
+    /// The label of the encoding that `readAsText` was given.
+    label: Option<Vec<u8>>,
+    step: Step,
+}
+
+#[derive(Drop)]
+struct Reader {
+    object: Ref,
+    state: u32,
+    result: Value,
+    error: Value,
+    /// What it reads, and how many reads it began: the tasks of an earlier one do nothing.
+    read: Option<Read>,
+    turn: u64,
+}
+
+/// The FileReaders of a page and its frames, and their reads that wait for a task: by the realm of their document, each with its turn.
+#[derive(Drop)]
+pub struct Readers {
+    entries: HashMap<u64, Reader>,
+    due: VecDeque<(u32, u64, u64)>,
+}
+
+impl Readers {
+    pub fn new() -> Readers {
+        Readers { entries: HashMap::new(), due: VecDeque::new() }
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Forgets the reader whose object a collection freed.
+    pub fn forget(&mut self, number: u64) {
+        self.entries.remove(&number);
+    }
+
+    /// The collector's roots: a reader that reads lives until it has ended, and holds what it gave.
+    pub fn trace(&self, out: &mut Roots) {
+        for (_, reader) in &self.entries {
+            if reader.state == LOADING {
+                out.values.push(Value::Object(reader.object));
+            }
+            out.links.push((reader.object, reader.result));
+            out.links.push((reader.object, reader.error));
+        }
+    }
+}
+
+/// The reader of this number, which its object keeps.
+macro_rules! reader {
+    ($agent:expr, $number:expr) => {
+        match $agent.host.readers.entries.get_mut(&$number) {
+            Some(reader) => reader,
+            None => return Err(Abrupt::Defect),
+        }
+    };
+}
+
+/// `new FileReader()`.
+#[unconfined]
+fn construct(agent: &mut Agent<Window>, new_target: Value, budget: u32) -> Completion<Value> {
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.page.interfaces.prototype(I_FILE_READER) };
+    forget_freed(agent)?;
+    let number = agent.host.targets.new_target();
+    let made = Interfaces::create(agent, I_FILE_READER, number, prototype, &[])?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    agent.host.targets.set_target(number, object);
+    agent.host.readers.entries.insert(number, Reader { object, state: EMPTY, result: Value::Null, error: Value::Null, read: None, turn: 0 });
+    Ok(made)
+}
+
+/// "Read operation" (§6.2): begins to read a Blob.
+#[unconfined]
+fn read(agent: &mut Agent<Window>, number: u64, given: Value, reading: Reading, label: Value, budget: u32) -> Completion<()> {
+    let Some((blob, _)) = blob_of(agent, given) else { return Err(agent.type_error(b"The argument is not a Blob")) };
+    let label = if label == Value::Undefined { None } else { Some(units::utf8(&text(agent, label, budget)?)) };
+    if reader!(agent, number).state == LOADING {
+        return Err(exception::throw(agent, b"InvalidStateError", b"The reader reads already"));
+    }
+    agent.charge_text(blob.bytes.len() as u64)?;
+    let reader = reader!(agent, number);
+    reader.state = LOADING;
+    reader.result = Value::Null;
+    reader.error = Value::Null;
+    reader.turn = reader.turn.saturating_add(1);
+    reader.read = Some(Read { bytes: blob.bytes, kind: blob.kind, reading, label, step: Step::Start });
+    let turn = reader.turn;
+    go_on(agent, number, turn)
+}
+
+/// Queues the task of the next step of a read.
+#[unconfined]
+fn go_on(agent: &mut Agent<Window>, number: u64, turn: u64) -> Completion<()> {
+    let now = agent.host.elapsed()?;
+    let realm = agent.host.page.realm;
+    if agent.host.page.active {
+        agent.host.readers.due.push_back((realm, number, turn));
+        agent.host.queue(READER_TASK, now);
+    }
+    Ok(())
+}
+
+/// Runs the step that is due first in the entered document.
+#[unconfined]
+pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let realm = agent.host.page.realm;
+    let Some(at) = agent.host.readers.due.iter().position(|&(of, _, _)| of == realm) else { return Err(Abrupt::Defect) };
+    let Some((_, number, turn)) = agent.host.readers.due.remove(at) else { return Err(Abrupt::Defect) };
+    let (object, step, size) = match agent.host.readers.entries.get(&number) {
+        Some(Reader { object, read: Some(read), turn: own, .. }) if *own == turn => (*object, read.step, read.bytes.len() as u64),
+        // It was aborted, and may read another by now.
+        _ => return Ok(()),
+    };
+    let base = agent.roots.len();
+    agent.roots.push(Value::Object(object));
+    let done = run_step(agent, number, turn, step, size, budget);
+    agent.roots.truncate(base);
+    done
+}
+
+#[unconfined]
+fn run_step(agent: &mut Agent<Window>, number: u64, turn: u64, step: Step, size: u64, budget: u32) -> Completion<()> {
+    if step == Step::End {
+        return end(agent, number, size, budget);
+    }
+    let next = if step == Step::Start && size > 0 { Step::Progress } else { Step::End };
+    if let Some(read) = &mut reader!(agent, number).read {
+        read.step = next;
+    }
+    go_on(agent, number, turn)?;
+    if step == Step::Start { tell(agent, number, b"loadstart", 0, size, budget) } else { tell(agent, number, b"progress", size, size, budget) }
+}
+
+/// A read has ended: the reader has its result, or the error that it gave.
+#[unconfined]
+fn end(agent: &mut Agent<Window>, number: u64, size: u64, budget: u32) -> Completion<()> {
+    let Some(read) = reader!(agent, number).read.take() else { return Err(Abrupt::Defect) };
+    let made = packaged(agent, &read);
+    let (result, error) = match made {
+        Ok(result) => (result, Value::Null),
+        Err(Abrupt::Throw(error)) => (Value::Null, error),
+        Err(limit) => return Err(limit),
+    };
+    let reader = reader!(agent, number);
+    reader.state = DONE;
+    reader.result = result;
+    reader.error = error;
+    tell(agent, number, if error == Value::Null { b"load" } else { b"error" }, size, size, budget)?;
+    // A handler may have begun another read.
+    if reader!(agent, number).state == LOADING { Ok(()) } else { tell(agent, number, b"loadend", size, size, budget) }
+}
+
+/// "Package data" (§6.3): what the bytes are read as.
+#[unconfined]
+fn packaged(agent: &mut Agent<Window>, read: &Read) -> Completion<Value> {
+    agent.charge_text(read.bytes.len() as u64)?;
+    match read.reading {
+        Reading::ArrayBuffer => agent.new_byte_buffer(&read.bytes),
+        Reading::BinaryString => {
+            let characters: Vec<u16> = read.bytes.iter().map(|&byte| byte as u16).collect();
+            agent.string(&characters)
+        }
+        Reading::DataUrl => {
+            let characters: Vec<u16> = read.bytes.iter().map(|&byte| byte as u16).collect();
+            let Some(encoded) = base64::btoa(&characters) else { return Err(Abrupt::Defect) };
+            let mut url = units::units(b"data:");
+            url.extend_from_slice(&units::units(if read.kind.len() == 0 { b"application/octet-stream" } else { &read.kind }));
+            url.extend_from_slice(&units::units(b";base64,"));
+            url.extend_from_slice(&encoded);
+            agent.string(&url)
+        }
+        Reading::Text => {
+            if let Some(name) = refused_encoding(read) {
+                let mut said = b"A FileReader was asked for text in an encoding that Flint does not decode: ".to_vec();
+                said.extend_from_slice(name);
+                agent.host.log_error(&said);
+                return Err(exception::throw(agent, b"NotReadableError", b"The encoding is not one that Flint decodes"));
+            }
+            agent.string(&utf8_decode(&read.bytes))
+        }
+    }
+}
+
+/// The encoding that a text is to be read in, if Flint does not decode it: that of the label, or else of the Blob's type, or else UTF-8.
+fn refused_encoding(read: &Read) -> Option<&'static [u8]> {
+    if let Some(label) = &read.label {
+        if let Some(name) = encoding::of_label(label) {
+            return if name == b"UTF-8" { None } else { Some(name) };
+        }
+    }
+    let Ok(mime) = MimeType::parse(&read.kind) else { return None };
+    let name = encoding::of_label(mime.parameter("charset")?)?;
+    if name == b"UTF-8" { None } else { Some(name) }
+}
+
+/// Fires a progress event at a reader.
+#[unconfined]
+fn tell(agent: &mut Agent<Window>, number: u64, name: &[u8], loaded: u64, total: u64, budget: u32) -> Completion<()> {
+    let values = [
+        (PROGRESS_EVENT_LENGTH_COMPUTABLE, Value::Boolean(true)),
+        (PROGRESS_EVENT_LOADED, Value::Number(from_u64(loaded))),
+        (PROGRESS_EVENT_TOTAL, Value::Number(from_u64(total))),
+    ];
+    events::fire(agent, Target::Host(number), None, name, I_PROGRESS_EVENT, (false, false), &values, budget)?;
+    Ok(())
+}
+
+/// `abort()` (§6.2).
+#[unconfined]
+fn abort(agent: &mut Agent<Window>, number: u64, budget: u32) -> Completion<()> {
+    let reader = reader!(agent, number);
+    reader.result = Value::Null;
+    if reader.state != LOADING {
+        return Ok(());
+    }
+    reader.state = DONE;
+    reader.turn = reader.turn.saturating_add(1);
+    let size = reader.read.take().map_or(0, |read| read.bytes.len() as u64);
+    let why = match exception::throw(agent, b"AbortError", b"The read was aborted") {
+        Abrupt::Throw(error) => error,
+        abrupt => return Err(abrupt),
+    };
+    reader!(agent, number).error = why;
+    tell(agent, number, b"abort", 0, size, budget)?;
+    if reader!(agent, number).state == LOADING { Ok(()) } else { tell(agent, number, b"loadend", 0, size, budget) }
+}
+
+/// The constructor and members of FileReader; None if `id` is another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    if id == NEW_FILE_READER {
+        return Ok(Some(construct(agent, new_target, budget)?));
+    }
+    let Some((class, number)) = crate::collections::platform(agent, this) else { return Ok(None) };
+    if class != I_FILE_READER as u32 {
+        return Ok(None);
+    }
+    let blob = argument(arguments, 0);
+    let (reading, label) = match id {
+        FILE_READER_READ_AS_ARRAY_BUFFER => (Reading::ArrayBuffer, Value::Undefined),
+        FILE_READER_READ_AS_BINARY_STRING => (Reading::BinaryString, Value::Undefined),
+        FILE_READER_READ_AS_DATA_URL => (Reading::DataUrl, Value::Undefined),
+        FILE_READER_READ_AS_TEXT => (Reading::Text, argument(arguments, 1)),
+        FILE_READER_ABORT => {
+            abort(agent, number, budget)?;
+            return Ok(Some(Value::Undefined));
+        }
+        FILE_READER_READY_STATE => return Ok(Some(Value::Number(from_u32(reader!(agent, number).state)))),
+        FILE_READER_RESULT => return Ok(Some(reader!(agent, number).result)),
+        FILE_READER_ERROR => return Ok(Some(reader!(agent, number).error)),
+        // EventTarget's own.
+        _ => return Ok(None),
+    };
+    read(agent, number, blob, reading, label, budget)?;
+    Ok(Some(Value::Undefined))
+}

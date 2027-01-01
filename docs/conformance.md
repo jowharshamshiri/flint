@@ -225,7 +225,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `shadow-dom` | the same | ShadowRoot, slots, declarative shadow roots |
 | `custom-elements` | the same | CustomElementRegistry and reactions |
 | `xpath-xslt` | the same | XPath and XSLT |
-| `domparser-xmlserializer` | the same | DOMParser, XMLSerializer |
+| `domparser-xmlserializer` | the same | XMLSerializer |
 | `sanitizer` | the same | The Sanitizer API and the safe HTML methods that sanitize |
 | `streams` | the same | `streamHTML` and its kin, which return a WritableStream |
 | `trusted-types` | F04, F07, F08 | Trusted Types |
@@ -238,7 +238,6 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `web-animations` | the same | `Element.animate` and `getAnimations`, also as WPT's helper for scrolling uses them |
 | `navigation-api` | the same | `window.navigation` |
 | `resource-timing` | F06: performance.now with its marks, measures, navigation entry and observers | The entries of resources |
-| `file-reading` | F07: Blob | FileReader |
 | `pseudo-elements-in-script` | F07: APIs outside profile absent | `Event.pseudoTarget`, a CSSPseudoElement |
 | `page-events` | F12's list of events | BeforeUnloadEvent |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
@@ -342,7 +341,6 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases, each named by a `contradicts_frozen` rule, and subtests whose expectation a frozen standard's normative text contradicts: below |
 | `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | `css-variables/vars-font-shorthand-001`, which passes only with a default serif whose 16px space is a whole pixel (Times New Roman's 0.25 em): Noto Serif's 0.2598 em space puts its inline-blocks at fractional x, where each snapped background shows a column of red beside the antialiased edge of the glyph covering it; and one subtest of `variable-presentation-attribute`, which expects the default font to be called Times New Roman |
 | `document-open` | F03: document.write for active synchronous parser scripts only | Writes into a document that no parser reads |
-| `domparser-xmlserializer` | F07: APIs outside profile absent | DOMParser |
 | `structured-clone` | the same | postMessage |
 | `font-loading` | the same | `document.fonts` |
 | `layout-outside-profile` | F10 | A `meta` element of the name `viewport` |
@@ -946,6 +944,10 @@ page's scripts. It keeps 174 interfaces:
 - `AbortController` and `AbortSignal` (DOM, Fetch): `abort`, `timeout`, `any`, `aborted`, `reason`, `throwIfAborted` and `onabort`; the `signal` of `fetch`, of a
   `Request` and of `addEventListener`. A signal that is aborted ends the fetch and its connection, and rejects its promise or the reading of its body, one
   that came whole and was not read among them. The timers of `AbortSignal.timeout` count among the page's 256.
+- `FileReader` (File API) for a `Blob` or `File`: `readAsArrayBuffer`, `readAsText`, `readAsDataURL`, `readAsBinaryString`, `abort` and its events. A text in an
+  encoding other than UTF-8, by the label given or the type's `charset`, ends in a NotReadableError, which the console explains.
+- `DOMParser` (HTML): `parseFromString` for `text/html` and for the four types of XML. The document has no window, and its scripts do not run. A string that is no
+  well-formed XML gives a document whose root is a `parsererror`.
 - `ResizeObserver` (Resize Observer), with `ResizeObserverEntry` and `ResizeObserverSize`: `observe` of the content box, the border box or the content box in
   pixels of the device, which are those of CSS; `unobserve` and `disconnect`. Every line is horizontal, so the inline size is the width. An element of an `svg`
   element is as large as the rectangle around what it shows.
@@ -1002,7 +1004,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `encodings` | F03: encoding UTF-8 only | Decoding, encoding or sniffing an encoding other than UTF-8 |
 | `cross-origin-documents` | §2 Excluded; F14 | Embedding or opening a document of another origin (cross-origin fetches stay in, under F14) |
 | `streams` | F07: Headers/Request/Response, Fetch | ReadableStream, WritableStream, TransformStream, and bodies read or sent as streams |
-| `file-reading` | F07: Blob | File's constructor, FileReader, FileReaderSync, FileList |
+| `file-reading` | F07: Blob and FileReader | File's constructor, FileReaderSync, FileList |
 | `web-crypto-subtle` | F07: crypto.getRandomValues and randomUUID | SubtleCrypto and CryptoKey |
 | `csp-outside-profile` | F08's list of directives | Directives F08 does not name, and CSP reports over the network |
 | `fetch-outside-profile` | F07, F14 | Fetch metadata, ORB/CORB/CORP, fetchLater, keepalive, priority, compression dictionaries, connection pooling, local network access, stale-while-revalidate, media Range requests, redirect-navigate |
@@ -1011,7 +1013,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `web-assembly` | §2 Excluded | WebAssembly |
 | `shadow-dom` | F04, F07: APIs outside profile absent | ShadowRoot, attachShadow, declarative shadow roots, slots |
 | `custom-elements` | F04, F07: APIs outside profile absent | CustomElementRegistry and custom element reactions |
-| `domparser-xmlserializer` | F04, F07: APIs outside profile absent | DOMParser and XMLSerializer |
+| `domparser-xmlserializer` | F04, F07: APIs outside profile absent | XMLSerializer |
 | `trusted-types` | F04, F07, F08: APIs outside profile absent | Trusted Types, and the CSP directives and keyword that turn them on |
 | `shared-memory` | F05: out of profile, SharedArrayBuffer/Atomics | SharedArrayBuffer and Atomics |
 | `structured-clone` | F07: APIs outside profile absent | structuredClone, postMessage, MessageChannel, MessageEvent, and pages whose every subtest is reported by a message |
