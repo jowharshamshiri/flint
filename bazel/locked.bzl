@@ -206,6 +206,7 @@ def _locked_impl(mctx):
             "wpt/content-security-policy",
             "wpt/cookies",
             "wpt/cors",
+            "wpt/ecmascript",
             "wpt/encoding",
             "wpt/fetch",
             "wpt/FileAPI",
