@@ -149,11 +149,13 @@ def draws_nothing(c):
 
 
 # The bundled faces of each generic family, by their files' names, as the font helper gives a generic its faces:
-# system-ui and ui-sans-serif are sans-serif, ui-monospace monospace.
+# system-ui and ui-sans-serif are sans-serif, ui-monospace monospace, and each has those for Arabic and Hebrew beside its own.
+SANS_LETTERS = ("NotoSansArabic-", "NotoSansHebrew-")
+SERIF_LETTERS = ("NotoNaskhArabic-", "NotoSerifHebrew-")
 GENERIC_FACES = {
-    "sans-serif": "NotoSans-", "system-ui": "NotoSans-", "ui-sans-serif": "NotoSans-",
-    "serif": "NotoSerif-", "ui-serif": "NotoSerif-",
-    "monospace": "NotoSansMono-", "ui-monospace": "NotoSansMono-",
+    "sans-serif": ("NotoSans-", *SANS_LETTERS), "system-ui": ("NotoSans-", *SANS_LETTERS), "ui-sans-serif": ("NotoSans-", *SANS_LETTERS),
+    "serif": ("NotoSerif-", *SERIF_LETTERS), "ui-serif": ("NotoSerif-", *SERIF_LETTERS),
+    "monospace": ("NotoSansMono-", *SANS_LETTERS), "ui-monospace": ("NotoSansMono-", *SANS_LETTERS),
 }
 
 
