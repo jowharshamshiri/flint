@@ -172,7 +172,12 @@ def keys(page):
                     "a letter is a key with its text")
     page.same("() => last", [65, 65, 0, False, False, False, False, False, False, True], "with the number that older scripts know it by")
     page.do(*page.tap("É", "KeyE", "É", modifiers=["Shift", "AltGraph"], repeat=True))
-    page.same("() => [last, $('t').value]", [[0, 0, 0, True, True, False, False, False, True, True], "aÉ"], "modifiers and repetition are told")
+    page.same("() => [last, $('t').value]", [[69, 69, 0, True, True, False, False, False, True, True], "aÉ"], "modifiers and repetition are told")
+    numbers = [("1", "Digit1", 49), ("!", "Digit1", 49), ("é", "Digit2", 50), ("ф", "KeyA", 65), ("a", "KeyQ", 65), ("1", "Numpad1", 97), ("End", "Numpad1", 35), (" ", "", 32), ("F5", "F5", 116),
+               ("F", "KeyF", 70), ("Ö", "Semicolon", 186), ("Dead", "", 0)]
+    for key, code, number in numbers:
+        page.do(*page.tap(key, code))
+        page.same("() => last.slice(0, 2)", [number, number], f"the number of {key!r} at {code or 'no place'} is {number}")
     page.do(*page.tap(";", "Semicolon", ";"), *page.tap("Shift", "ShiftRight"))
     page.same("() => last.slice(0, 3)", [16, 16, 2], "and on which side a key is")
     page.same_after(page.tap("c", "KeyC", modifiers=["Control"]), "() => [seen, $('t').value]", [[["keydown", "c", "KeyC"], ["keyup", "c", "KeyC"]], "aÉ;"], "a key without text types nothing")
@@ -269,7 +274,12 @@ def editing(page):
     check(page.do(edit("copy")) == {"copied": None}, "a password is not copied")
     page.do(edit("deleteWordBackward"), {"type": "text", "text": "new"})
     page.same("() => $('p').value", "new", "but may be replaced")
-    page.run("() => { $('p').blur(); }")
+    page.run("() => { $('m').focus(); window.much = 1 << 19; $('m').addEventListener('copy', e => { e.clipboardData.setData('text', 'é'.repeat(much)); e.preventDefault(); }); }")
+    check(len(page.do(edit("copy"))["copied"]) == 1 << 19, "1 MiB is copied")
+    page.run("() => { much += 1; }")
+    check(page.do({"type": "text", "text": "before"}, edit("copy"), {"type": "text", "text": "after"}) == "RESOURCE_LIMIT", "more than that is RESOURCE_LIMIT")
+    page.same("() => $('m').value.includes('before') && !$('m').value.includes('after')", True, "which leaves the page, and ends the list")
+    page.run("() => { $('m').blur(); }")
     check(page.do(edit("paste", text="nowhere"), {"type": "text", "text": "nowhere"}) == {"copied": None}, "text without a field goes nowhere, as a person's does")
     page.same("() => { const t = new DataTransfer(); t.setData('Text', 'a'); t.setData('text/html', '<b>'); t.setData('URL', '#c\\r\\nhttps://a.test/\\r\\nhttps://b.test/'); "
               "const before = [t.getData('text/plain'), t.getData('url'), [...t.types]]; t.clearData('text'); return [...before, [...t.types], t.getData('text')]; }",
