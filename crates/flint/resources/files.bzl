@@ -6,6 +6,10 @@ _FAMILIES = [
     ("noto-sans", "NotoSans", ["Regular", "Bold", "Italic", "BoldItalic"]),
     ("noto-serif", "NotoSerif", ["Regular", "Bold", "Italic", "BoldItalic"]),
     ("noto-sans-mono", "NotoSansMono", ["Regular", "Bold"]),
+    ("noto-sans-arabic", "NotoSansArabic", ["Regular", "Bold"]),
+    ("noto-naskh-arabic", "NotoNaskhArabic", ["Regular", "Bold"]),
+    ("noto-sans-hebrew", "NotoSansHebrew", ["Regular", "Bold"]),
+    ("noto-serif-hebrew", "NotoSerifHebrew", ["Regular", "Bold"]),
 ]
 
 # Each bundled font and each family's license, by its path in resources/, and the release's file that it is a copy of.

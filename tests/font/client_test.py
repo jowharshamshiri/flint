@@ -4,13 +4,16 @@ glyph coverage, bidi levels and line breaks as layout gets them, in layout units
     client_test.py CLIENT CODEC FONT AHEM VARIABLE STYLED PLAIN_MATH VARIED_MATH
 
 CLIENT is tests/font's font_client; CODEC the codec helper, started with the folder of FONT (one of the bundled
-fonts); AHEM is WPT's Ahem.ttf. The expectations are Ahem's design (every glyph a square of 1 em, 0.8 em above the
+fonts), and with one that has not those for Arabic and Hebrew; AHEM is WPT's Ahem.ttf. The expectations are Ahem's design (every glyph a square of 1 em, 0.8 em above the
 baseline, the space blank), CSS Fonts 4's matching, UAX #9 and UAX #14, not what the libraries happen to give.
 """
 
 import os
+import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 
 FAILURES = []
 
@@ -21,12 +24,27 @@ def check(condition, what):
         FAILURES.append(what)
 
 
-def main():
-    client, codec, font, ahem, variable, styled, plain_math, varied_math = sys.argv[1:9]
+def marked_font(ahem):
+    """Ahem with another character map: A, beh, a fatha and the zero width non-joiner, and no joiner, each drawn as its A."""
+    count, = struct.unpack(">H", ahem[4:6])
+    tables = {}
+    for at in range(12, 12 + 16 * count, 16):
+        tag, _, offset, length = struct.unpack(">4sIII", ahem[at:at + 16])
+        tables[tag] = ahem[offset:offset + length]
+    groups = b"".join(struct.pack(">III", point, point, 1) for point in (0x41, 0x628, 0x64e, 0x200c))
+    tables[b"cmap"] = struct.pack(">HHHHI", 0, 1, 3, 10, 12) + struct.pack(">HHIII", 12, 0, 16 + len(groups), 0, len(groups) // 12) + groups
+    directory, body, at = b"", b"", 12 + 16 * len(tables)
+    for tag, data in sorted(tables.items()):
+        directory += struct.pack(">4sIII", tag, 0, at + len(body), len(data))
+        body += data + bytes(-len(data) % 4)
+    return ahem[:4] + struct.pack(">HHHH", len(tables), 0, 0, 0) + directory + body
+
+
+def run_client(client, codec, fonts, arguments):
+    """What the client printed, each line's values by its name, how it ended, and how the helper did, started with the folder `fonts`."""
     jobs_read, jobs_write = os.pipe()
     replies_read, replies_write = os.pipe()
-    helper = subprocess.Popen([codec, os.path.dirname(os.path.abspath(font))], stdin=jobs_read,
-                              stdout=replies_write, env={})
+    helper = subprocess.Popen([codec, fonts], stdin=jobs_read, stdout=replies_write, env={})
     os.close(jobs_read)
     os.close(replies_write)
 
@@ -38,29 +56,63 @@ def main():
         os.close(100)
         os.close(101)
 
-    run = subprocess.run([client, ahem, variable, styled, plain_math, varied_math], stdout=subprocess.PIPE, pass_fds=(3, 4), preexec_fn=descriptors)
+    run = subprocess.run([client, *arguments], stdout=subprocess.PIPE, pass_fds=(3, 4), preexec_fn=descriptors)
     os.close(jobs_write)
     os.close(replies_read)
-    check(run.returncode == 0, "the client ends with 0")
-    check(helper.wait(timeout=10) == 0, "the helper ends with 0 when the client is done")
     got = {}
     for line in run.stdout.decode().splitlines():
         name, *values = line.split()
         got[name] = [int(v) if v.lstrip("-").isdigit() else v for v in values]
     print(run.stdout.decode())
+    return got, run.returncode, helper.wait(timeout=10)
 
-    check(got.get("added") == [10], "Ahem is the first face after the 10 bundled ones")
-    check(got.get("select-ahem") == [10], "a family that has the character is selected")
-    check(got.get("select-hebrew") == [10], "with no face that has U+05D0, the first family's face")
-    check(got.get("select-equivalent") == [10, 2],
+
+def main():
+    client, codec, font, ahem, variable, styled, plain_math, varied_math = sys.argv[1:9]
+    fonts = os.path.dirname(os.path.abspath(font))
+    with tempfile.TemporaryDirectory() as scratch:
+        marked = os.path.join(scratch, "marked.ttf")
+        with open(ahem, "rb") as source, open(marked, "wb") as made:
+            made.write(marked_font(source.read()))
+        got, ended, helped = run_client(client, codec, fonts, [ahem, variable, styled, plain_math, varied_math, marked])
+        # A helper that is asked for a bundled font and cannot read it ends: with the faces for Arabic and Hebrew gone, it goes on only as long
+        # as nobody asks for one of them.
+        without = os.path.join(scratch, "fonts")
+        os.mkdir(without)
+        for name in os.listdir(fonts):
+            if name.endswith(".ttf") and "Arabic" not in name and "Hebrew" not in name:
+                shutil.copy(os.path.join(fonts, name), without)
+        others, _, others_helped = run_client(client, codec, without, ["others"])
+        letter, _, letter_helped = run_client(client, codec, without, ["letter"])
+    check(others.get("faces") == [0] * 5 and "no-failure" in others and others_helped == 0,
+          f"Latin, a Chinese character, an emoji, a joiner and a sign read none of the fonts for Arabic and Hebrew ({others}, {others_helped})")
+    check("failure" in letter and letter_helped == 4, f"an Arabic letter does ({letter}, {letter_helped})")
+    check(ended == 0, "the client ends with 0")
+    check(helped == 0, "the helper ends with 0 when the client is done")
+
+    sans, serif = [10, 10, 10, 10, 14], [12, 12, 12, 12, 16]
+    bold = [face + 1 for face in serif]
+    for name, faces in {"sans": [*sans, 0], "sans-bold": [face + 1 for face in [*sans, 0]], "sans-italic": [*sans, 2], "serif": [*serif, 4], "serif-bold-italic": [*bold, 7],
+                        "monospace": [*sans, 8], "unknown": [*serif, 4], "none": [*bold, 5], "after-ahem": [*sans, 18]}.items():
+        check(got.get("letters-" + name) == faces, f"{name}: Arabic's letters and digits, Hebrew's and Latin's, each in its face ({got.get('letters-' + name)})")
+    check(got.get("letters-named") == [12], "a generic family that there is not is serif, whatever its name")
+    own = got.get("marked", [-1])[0]
+    for name, expected in {"sans-beh-non-joiner": [10, 2], "sans-beh-mark": [10, 2], "sans-shin-marks": [14, 3], "sans-a-joiner": [0, 2], "page-a-mark": [own, 2],
+                           "page-a-non-joiner": [own, 2], "page-a-joiner": [own, 2], "page-beh-joiner": [own, 2], "ahem-a-mark": [18, 1]}.items():
+        check(got.get("cluster-" + name) == expected, f"the cluster {name} ({got.get('cluster-' + name)})")
+
+    check(got.get("added") == [18], "Ahem is the first face after the 18 bundled ones")
+    check(got.get("select-ahem") == [18], "a family that has the character is selected")
+    check(got.get("select-hebrew") == [14], "after a family without U+05D0, monospace has it in the sans-serif face for Hebrew")
+    check(got.get("select-equivalent") == [18, 2],
           "a and U+0300 come whole from Ahem, which has their canonical equivalent U+00E0, not from monospace")
     check(got.get("select-sans-bold-italic") == [3], "sans-serif at 700 italic is Noto Sans Bold Italic")
-    check(got.get("ranged-faces") == [11, 12], "two faces of one family, each with its unicode-range")
-    check(got.get("select-ranged") == [11, 12, 4],
+    check(got.get("ranged-faces") == [19, 20], "two faces of one family, each with its unicode-range")
+    check(got.get("select-ranged") == [19, 20, 4],
           "a composite family gives A and B from the face whose range holds each, C from the next family (serif)")
-    check(got.get("first-available") == [10, 4],
+    check(got.get("first-available") == [18, 4],
           "the first available font is the first face whose unicode-range holds U+0020: Ahem; serif after the ranged faces")
-    check(got.get("select-cluster") == [4, 2, 11, 1],
+    check(got.get("select-cluster") == [4, 2, 19, 1],
           "a cluster comes whole from the first face that has all of it (serif for B and U+0300); with none, its "
           "longest start from the first face that has that (A from the ranged face)")
     check(got.get("adjusted") == [768, 384, 153, 1536],

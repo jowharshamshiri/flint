@@ -136,6 +136,32 @@ The source form of what a program built from this file has of the list is this f
   - `crates/flint/resources/fonts/OFL-NotoSerif.txt`: the licence
   - `crates/flint/resources/fonts/OFL-NotoSansMono.txt`: the licence
 
+## Noto for Arabic
+
+- Licence: OFL-1.1, [crates/flint/resources/fonts/OFL-NotoSansArabic.txt](crates/flint/resources/fonts/OFL-NotoSansArabic.txt), and the same text beside it for each family
+- Copyright: © 2022 The Noto Project Authors
+- Source: Noto Sans Arabic 2.013 and Noto Naskh Arabic 2.021, <https://github.com/notofonts/arabic>
+- Unchanged copies:
+  - `crates/flint/resources/fonts/NotoSansArabic-Regular.ttf`
+  - `crates/flint/resources/fonts/NotoSansArabic-Bold.ttf`
+  - `crates/flint/resources/fonts/NotoNaskhArabic-Regular.ttf`
+  - `crates/flint/resources/fonts/NotoNaskhArabic-Bold.ttf`
+  - `crates/flint/resources/fonts/OFL-NotoSansArabic.txt`: the licence
+  - `crates/flint/resources/fonts/OFL-NotoNaskhArabic.txt`: the licence
+
+## Noto for Hebrew
+
+- Licence: OFL-1.1, [crates/flint/resources/fonts/OFL-NotoSansHebrew.txt](crates/flint/resources/fonts/OFL-NotoSansHebrew.txt), and the same text beside it for each family
+- Copyright: © 2022 and 2024 The Noto Project Authors
+- Source: Noto Sans Hebrew 3.001 and Noto Serif Hebrew 2.004, <https://github.com/notofonts/hebrew>
+- Unchanged copies:
+  - `crates/flint/resources/fonts/NotoSansHebrew-Regular.ttf`
+  - `crates/flint/resources/fonts/NotoSansHebrew-Bold.ttf`
+  - `crates/flint/resources/fonts/NotoSerifHebrew-Regular.ttf`
+  - `crates/flint/resources/fonts/NotoSerifHebrew-Bold.ttf`
+  - `crates/flint/resources/fonts/OFL-NotoSansHebrew.txt`: the licence
+  - `crates/flint/resources/fonts/OFL-NotoSerifHebrew.txt`: the licence
+
 ## Mozilla's CA certificates
 
 - Licence: MPL-2.0, [licenses/public-suffix-list.txt](licenses/public-suffix-list.txt)
@@ -269,6 +295,10 @@ URLs, forms and origins have the can `slither` built in, which follows the URL S
 | `noto-sans` | data | OFL-1.1 |
 | `noto-serif` | data | OFL-1.1 |
 | `noto-sans-mono` | data | OFL-1.1 |
+| `noto-sans-arabic` | data | OFL-1.1 |
+| `noto-naskh-arabic` | data | OFL-1.1 |
+| `noto-sans-hebrew` | data | OFL-1.1 |
+| `noto-serif-hebrew` | data | OFL-1.1 |
 | `ca-bundle` | data | MPL-2.0 |
 | `public-suffix-list` | data | MPL-2.0 |
 | `w3c-xml-stylesheet` | data | W3C Document License |

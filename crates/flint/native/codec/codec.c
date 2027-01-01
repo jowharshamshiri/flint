@@ -827,6 +827,10 @@ static const char *const bundled_files[] = {
     "NotoSans-Regular.ttf",  "NotoSans-Bold.ttf",       "NotoSans-Italic.ttf",    "NotoSans-BoldItalic.ttf",
     "NotoSerif-Regular.ttf", "NotoSerif-Bold.ttf",      "NotoSerif-Italic.ttf",   "NotoSerif-BoldItalic.ttf",
     "NotoSansMono-Regular.ttf", "NotoSansMono-Bold.ttf",
+    "NotoSansArabic-Regular.ttf", "NotoSansArabic-Bold.ttf",
+    "NotoNaskhArabic-Regular.ttf", "NotoNaskhArabic-Bold.ttf",
+    "NotoSansHebrew-Regular.ttf", "NotoSansHebrew-Bold.ttf",
+    "NotoSerifHebrew-Regular.ttf", "NotoSerifHebrew-Bold.ttf",
 };
 #define BUNDLED (sizeof bundled_files / sizeof bundled_files[0])
 

@@ -494,7 +494,7 @@ def main():
     # Fonts. Ahem, loaded from TrueType: every glyph is a square of 1 em, ascent 0.8 em, descent 0.2 em.
     result, _ = helper.job({"loadFont": {"bytes": b64(wpt("fonts/Ahem.ttf"))}})
     ahem = result.get("font", {}).get("fontId")
-    check(ahem == "10", "loadFont Ahem.ttf: the first fontId after the 10 bundled fonts")
+    check(ahem == "18", "loadFont Ahem.ttf: the first fontId after the 18 bundled fonts")
     size = 16 * 64
     result, _ = helper.job({"fontMetrics": {"variations": [], "fontId": ahem, "size": size}})
     m = result.get("metrics", {})
@@ -533,7 +533,7 @@ def main():
     # WOFF2: a real font decodes; bytes that are not a font do not.
     result, _ = helper.job({"loadFont": {"bytes": b64(wpt("tools/wave/www/webfonts/fa-solid-900.woff2"))}})
     awesome = result.get("font", {}).get("fontId")
-    check(awesome == "11", "loadFont of a WOFF2 font")
+    check(awesome == "19", "loadFont of a WOFF2 font")
     result, _ = helper.job({"covers": {"fontId": awesome, "codePoints": [0xf00c, ord("A")]}})
     check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x00",
           "covers: the WOFF2 font has U+F00C and no A")
@@ -541,7 +541,7 @@ def main():
     # and coverage see the decoded font's tables.
     result, _ = helper.job({"loadFont": {"bytes": b64(wpt("fonts/mplus-1p-regular.woff"))}})
     mplus = result.get("font", {}).get("fontId")
-    check(mplus == "12", "loadFont of a WOFF font")
+    check(mplus == "20", "loadFont of a WOFF font")
     result, _ = helper.job({"covers": {"fontId": mplus, "codePoints": [0x4e2d, 0x0e01]}})
     check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x00",
           "covers: the WOFF font has U+4E2D and no Thai")
@@ -608,6 +608,24 @@ def main():
         result, _ = helper.job({"covers": {"fontId": font_id, "codePoints": [ord("A"), 0x5d0]}})
         check(base64.b64decode(result.get("covers", {}).get("covered", "")) == b"\x01\x00",
               f"bundled font {font_id}: has A, not U+05D0")
+    # Those for Arabic, each with Persian's letters and both kinds of digits, and those for Hebrew, whose letters the others lack.
+    for font_id, arabic, hebrew in [(n, n < 14, n >= 14) for n in range(10, 18)]:
+        result, _ = helper.job({"covers": {"fontId": str(font_id), "codePoints": [0x627, 0x67e, 0x686, 0x698, 0x6af, 0x6a9, 0x6cc, 0x660, 0x6f0, 0x5d0]}})
+        check(base64.b64decode(result.get("covers", {}).get("covered", "")) == bytes([arabic] * 9 + [hebrew]),
+              f"bundled font {font_id}: the letters of {'Arabic' if arabic else 'Hebrew'} alone")
+    # Persian's own letters join: each alone, before, between and after beh is drawn by other glyphs, but for jeh, which joins to none after it.
+    def drawn(font_id, text, at):
+        result, _ = helper.job({"shapeText": {"variations": [], "before": [], "after": [], "script": "Arab", "fontId": font_id, "size": size, "codePoints": [ord(c) for c in text],
+                                              "direction": "rtl", "language": "fa", "features": []}})
+        return [g["glyphId"] for g in result.get("glyphs", []) if g["cluster"] == str(at)]
+    for font_id in ["10", "11", "12", "13"]:
+        for letter in "\u067e\u0686\u0698\u06af\u06a9\u06cc":
+            forms = [drawn(font_id, letter, 0), drawn(font_id, letter + "\u0628", 0), drawn(font_id, "\u0628" + letter + "\u0628", 1), drawn(font_id, "\u0628" + letter, 1)]
+            glyphs = [glyph for form in forms for glyph in form]
+            joins = [forms[0] != forms[3], forms[1] != forms[2], forms[0] != forms[1], forms[2] != forms[3]]
+            check("0" not in glyphs and all(forms) and joins == [True, True] + [letter != "\u0698"] * 2, f"bundled font {font_id}: U+{ord(letter):04X} in its joined forms ({forms})")
+        apart, joined = drawn(font_id, "\u0645\u06cc\u200c\u062e", 1), drawn(font_id, "\u0645\u06cc\u062e", 1)
+        check(apart == drawn(font_id, "\u0645\u06cc", 1) != joined, f"bundled font {font_id}: the zero width non-joiner ends a yeh's joining ({apart}, {joined})")
     result, _ = helper.job({"shapeText": {"variations": [], "before": [], "after": [], "script": "Latn", "fontId": "8", "size": size, "codePoints": [ord(c) for c in "iWm."],
                                           "direction": "ltr", "language": "en", "features": []}})
     advances = {g["advance"] for g in result.get("glyphs", [])}
