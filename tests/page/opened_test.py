@@ -46,6 +46,10 @@ PAGES = {
         two.eval("var tries = () => { got = open('SERVICE/other'); return got; }");
         onload = () => { one.document.body.innerHTML = '<button style="width:200px;height:40px">x</button>'; one.document.body.style.margin = 0;
             one.document.querySelector('button').onclick = () => { got = [two.tries(), open('', 'nowhere')]; }; };</script>""",
+    ("app", "/frame"): STYLE + """<title>Frame</title><style>iframe{display:block;border:0;width:200px;height:120px}</style><script>
+        const f = document.createElement('iframe'); f.sandbox = 'allow-same-origin allow-scripts ' + decodeURIComponent(location.search.slice(1));
+        f.srcdoc = '<style>body{margin:0}button,a{display:block;width:200px;height:40px}</style><button>x</button><a target=_blank rel=opener href="SERVICE/other">y</a>'; document.documentElement.append(f);
+        var got; f.onload = () => { f.contentDocument.querySelector('button').onclick = () => { got = f.contentWindow.eval("open('SERVICE/other')"); }; };</script>""",
     ("app", "/same"): STYLE + "<title>Same</title><script>onmessage = e => e.source.postMessage(['same', e.data, opener === e.source], e.origin)</script>",
     ("service", "/login"): STYLE + "<title>Log in</title><form action=/consent method=post><button id=go>Go on</button><input name=user value=ada></form>",
     ("service", "/consent"): STYLE + "<title>Consent</title><script>setTimeout(() => location = '/done?code=' + 42, 50)</script>",
@@ -408,6 +412,22 @@ def deeds(host, app, service):
     check(host.until(lambda: len(host.told("opens")) == 1), "which the host is told of", host.told("opens"))
 
 
+def sandboxes(host, app, service):
+    """A frame in a sandbox opens what that allows."""
+    for words, opens in (("", False), ("allow-popups", False), ("allow-popups allow-popups-to-escape-sandbox", True)):
+        for what, y in (("script", 20), ("a link", 60)):
+            host.ask("navigate", url=app + "/frame?" + urllib.parse.quote(words))
+            host.at(0, "Frame")
+            count = len(host.told("opens"))
+            host.click(0, 20, y)
+            host.until(lambda: len(host.told("opens")) > count, 5 if opens else 0.5)
+            check((len(host.told("opens")) > count) == opens, f"a frame of '{words}' opens {'a' if opens else 'no'} window by {what}", host.told("opens")[count:])
+            check(host.run("() => [location.pathname, f.contentWindow.location.href]") == ["/frame", "about:srcdoc"], "  and nothing else goes there", host.ask("info"))
+            if len(host.told("opens")) > count:
+                host.say({"end": {"page": host.newest()}})
+                host.until(lambda: host.newest() not in host.pages)
+
+
 def busy(host, app, service):
     """A page that does not read keeps nobody from the others, nor from its end."""
     host.ask("navigate", url=app + "/")
@@ -442,7 +462,7 @@ def unseen(host, app, service):
     check(workers() == 1 and host.run("() => opened.closed") is True, "the opened page ends, and its memory with it", host.memory())
 
 
-PARTS = [signs_in, reaches, blocks, links, policies, outlives, deeds, busy, unseen]
+PARTS = [signs_in, reaches, blocks, links, policies, outlives, deeds, sandboxes, busy, unseen]
 
 
 def main():
