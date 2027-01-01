@@ -166,6 +166,37 @@ def long(name):
     check(seen[5][0]["said"] == "n30" and seen[5][0]["float"] is None, "a page up is 19 rows, and Enter takes the one there", seen[5][0])
 
 
+def fixed(name):
+    """A row that cannot be chosen leaves the list open, by the pointer and by Enter."""
+    html = STYLE % "" + LIST % "10px"
+    row = lambda y: [{"type": "move", "x": 50, "y": y}]
+    # The rows are 31 px high from 41 on: alpha, the group's label, beta, gamma, which is disabled, delta.
+    seen = shown(name, html, [press(50, 25), press(50, 85), press(50, 150), row(150) + key("Enter"), press(50, 180)])
+    check(all(step[0]["float"] for step in seen[1:5]), "a press on a label or a disabled row, and Enter there, leave the list open", [step[0]["float"] is not None for step in seen])
+    check(seen[5][0]["float"] is None and seen[5][0]["said"][-1] == "change delta", "and another row is chosen then", seen[5][0])
+
+
+def huge(name):
+    """What floats is no larger than can be sent, at any scale: what is too long is cut."""
+    long = "a long label " * 40
+    options = "".join(f"<option>{long}{number}" for number in range(40))
+    for scale in (100, 400):
+        seen = shown(f"{name}{scale}", STYLE % "" + f"<select style='top: 10px; width: 100px'>{options}</select><script>var said = null;</script>", [press(50, 25), key("End"), key("Enter")], scale)
+        place = seen[1][0]["float"]
+        check(place and place[2] == W * scale // 100 and place[3] <= 2160, "a list is no wider than the view, nor higher than a picture", place)
+        lit = seen[2][3].box(AT) if seen[2][3] else None
+        check(lit and lit[3] <= seen[2][3].height and lit[3] > seen[2][3].height * 3 // 4, "and its last row comes into view", lit)
+    seen = shown(f"{name}wide", STYLE % "" + f"<select style='top: 10px; left: 0; width: 1500px'>{options}</select>", [press(50, 25)], 400)
+    check(seen[1][0]["float"] and seen[1][0]["float"][2] == 3840, "one of a wider box is as wide as a picture may be", seen[1][0]["float"])
+    seen = shown(f"{name}row", STYLE % "" + "<select style='top: 10px; height: 30px; font-size: 900px'><option>a<option>b</select>", [press(50, 25)], 400)
+    check(seen[1][0]["float"] and seen[1][0]["float"][3] == 2160, "a row that is higher than a picture is cut", seen[1][0]["float"])
+    html = STYLE % "" + "<form><input id=i style='top: 10px; width: 200px; height: 30px'><button style='position: absolute; top: 100px'>go</button></form><script>i.setCustomValidity('%s')</script>"
+    for text in ("words of it " * 500, "x" * 5000):
+        seen = shown(f"{name}told", html % text, [press(20, 110)], 400)
+        place = seen[1][0]["float"]
+        check(place and place[2] <= 320 * 4 and place[3] <= H * 4, "a message is no higher than the view", place)
+
+
 def message(name):
     seen = shown(name, STYLE % "" + "<form><input required style='top: 10px; width: 200px; height: 30px'><button style='position: absolute; top: 100px'>go</button></form>",
                  [press(20, 110), key("a", "a")])
@@ -224,7 +255,7 @@ def large(name):
         check(changed[2] * changed[3] < 40000, "a letter in a large page changes little", changed)
 
 
-CASES = {"changes": changes, "scales": scales, "large": large, "field": field, "lines": lines, "choices": choices, "closing": closing, "framed": framed, "long": long, "message": message, "cursors": cursors}
+CASES = {"changes": changes, "scales": scales, "large": large, "field": field, "lines": lines, "choices": choices, "closing": closing, "framed": framed, "long": long, "message": message, "fixed": fixed, "huge": huge, "cursors": cursors}
 
 
 def main():
