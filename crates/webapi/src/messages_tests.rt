@@ -4,12 +4,16 @@ use crate::activation;
 use crate::clone;
 use crate::csp;
 use crate::events;
+use crate::frames;
 use crate::packed;
+use crate::pages;
 use crate::interfaces::{I_KEYBOARD_EVENT, I_MOUSE_EVENT, KEYBOARD_EVENT_KEY};
 use crate::window::{Step, Window, step};
 use flint_js::agent::{Abrupt, Agent};
 use flint_js::value::Value;
+use flint_policy::origin::Origin;
 use flint_policy::url;
+use flint_wire::window::{FromPage, Mate, Place, ToPage};
 use nest::events::Target;
 
 #[unconfined]
@@ -465,4 +469,95 @@ fn a_long_integer_is_copied_without_its_digits_and_goes_to_no_other_page() {
     let mut long = vec![6u8, 1, 64, 0, 0];
     long.resize(5 + 16_385, 0x39);
     assert!(packed::unpack(&long).is_none());
+}
+
+/// A page that the first page opened, with a frame, which both know of that other window.
+#[unconfined]
+#[partial]
+fn of_two() -> (Agent<Window>, u32) {
+    let mut a = page();
+    a.host.pages.begin(0, None, vec![Mate { page: 1, url: Some(b"https://page.test/other".to_vec()) }]);
+    assert!(holds(&mut a, b"var src = [], f = document.body.appendChild(document.createElement('iframe')); onmessage = e => src.push(e.source); \
+        f.contentWindow.eval('var src = []; onmessage = e => src.push(e.source); function name(f) { try { f(); } catch (e) { return [e.name, e instanceof DOMException].join(); } }'); true"));
+    settle(&mut a);
+    let Some(realm) = a.host.shown_realms().iter().copied().find(|&realm| realm != 0) else { panic!("the frame") };
+    (a, realm)
+}
+
+/// Another page's window says something to the document of `realm`, which hears it.
+#[unconfined]
+#[partial]
+fn says(a: &mut Agent<Window>, from: Place, realm: u32) {
+    let Ok(bytes) = packed_of(a, b"1") else { panic!("the value has bytes") };
+    let mut parts: Vec<u8> = Vec::new();
+    flint_transport::base64::push(&mut parts, &bytes);
+    let Some(to) = a.host.window_number(realm) else { panic!("the window") };
+    assert!(pages::told(a, ToPage::Message { from, to, origin: b"https://page.test".to_vec(), wanted: None, parts }).is_ok());
+    settle(a);
+}
+
+#[unconfined]
+#[partial]
+fn holds_in(a: &mut Agent<Window>, realm: u32, source: &[u8]) -> bool {
+    let Ok(before) = frames::enter(a, realm) else { panic!("the document") };
+    let held = holds(a, source);
+    assert!(frames::leave(a, before).is_ok());
+    held
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn what_stands_for_another_pages_window_is_of_the_document_that_has_it() {
+    let (mut a, frame) = of_two();
+    let other = Place { page: 1, window: 0 };
+    // The page meets it first, then the frame.
+    says(&mut a, other, 0);
+    says(&mut a, other, frame);
+    says(&mut a, other, frame);
+    assert!(holds(&mut a, b"var w = src[0]; w.postMessage.constructor === Function && w.close.constructor('return globalThis')() === globalThis && w.location.replace.constructor === Function"));
+    let own = b"var w = src[0]; src.length === 2 && src[1] === w && w.self === w && [w.postMessage, w.location.replace, Object.getOwnPropertyDescriptor(w, 'closed').get] \
+        .every(f => f.constructor === Function && f.constructor('return globalThis')() === globalThis)";
+    assert!(holds_in(&mut a, frame, own));
+    // Both may read where that page is, as they are of its origin.
+    assert!(holds(&mut a, b"w.location.href === 'https://page.test/other'") && holds_in(&mut a, frame, b"w.location.href === 'https://page.test/other'"));
+    // A document of an origin of its own may not, and the error is its own too.
+    let Some(local) = a.host.local_mut(frame) else { panic!("the document") };
+    local.origin = Origin::opaque();
+    assert!(holds_in(&mut a, frame, b"name(() => w.location.href) === 'SecurityError,true' && name(() => w.document) === 'SecurityError,true' && name(() => w.postMessage()) === 'TypeError,false'"));
+    assert!(holds(&mut a, b"w.location.href === 'https://page.test/other'"));
+    // What is told is of the other page's own document, and not of a frame in it.
+    says(&mut a, Place { page: 1, window: 7 }, 0);
+    assert!(holds(&mut a, b"src[1] !== w && name(() => src[1].location.href) === 'SecurityError'"));
+    // With the document goes what stood there.
+    let kept = a.host.pages.kept();
+    assert!(holds(&mut a, b"f.remove(); true") && a.host.pages.kept() + 1 == kept);
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn what_script_says_to_other_pages_without_end_is_said_once() {
+    let Ok(at) = url::parse(b"https://page.test/dir/index.html", None) else { panic!("a URL") };
+    let Ok(mut a) = Window::page(at, csp::List::none(None), true, b"flint/2.1") else { panic!("a page") };
+    a.host.pages.begin(0, None, vec![Mate { page: 1, url: None }]);
+    assert!(holds(&mut a, b"var src = []; onmessage = e => src.push(e.source); true"));
+    says(&mut a, Place { page: 1, window: 0 }, 0);
+    assert!(holds(&mut a, b"for (let i = 0; i < 100; i++) { src[0].location = '/first'; src[0].postMessage(i, '*'); } \
+        for (let i = 0; i < 1000; i++) { src[0].focus(); src[0].location = '/' + i; window.name = 'n' + i; } src[0].close(); src[0].close(); true"));
+    let words = a.host.pages.take_words();
+    let posts = words.iter().filter(|word| matches!(word, FromPage::Post { .. })).count();
+    let goes: Vec<&[u8]> = words.iter().filter_map(|word| if let FromPage::Go { page: 1, goal, .. } = word { Some(goal.url.as_slice()) } else { None }).collect();
+    let names: Vec<&[u8]> = words.iter().filter_map(|word| if let FromPage::Named(name) = word { Some(name.as_slice()) } else { None }).collect();
+    assert!(posts == 100 && goes == [b"https://page.test/999".as_slice()] && names == [b"n999".as_slice()]);
+    assert!(words.iter().filter(|word| matches!(word, FromPage::Raise(1))).count() == 1 && words.iter().filter(|word| matches!(word, FromPage::Close(1))).count() == 1);
+}
+
+#[test]
+#[unconfined]
+#[partial]
+fn the_words_for_the_window_itself_open_none_without_an_opener() {
+    let mut a = page();
+    assert!(holds(&mut a, b"open('#a', '_self', 'noopener') === null && location.hash === '#a' && open('#b', '_TOP', 'noreferrer') === null && location.hash === '#b' \
+        && open('#c', '_parent', 'noopener') === null && location.hash === '#c' && open('#d', '', 'noopener') === null && location.hash === '#c' && open('#e', '_self') === window && location.hash === '#e'"));
 }

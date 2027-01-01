@@ -2,6 +2,7 @@
 //! process, and what passes between the two. Script gets of such a window what any origin may use of a window (HTML §7.2.1.3.1), and no document.
 //! What it asks for goes to the supervisor, which knows who opened whom; what it is told comes from there.
 
+use crate::activation;
 use crate::crossing;
 use crate::exception;
 use crate::frames;
@@ -45,8 +46,8 @@ pub struct Pages {
     fresh: Vec<u32>,
     /// Those that it closed, which are on their way to their end.
     closing: Vec<u32>,
-    /// What stands for each window here: the window's, and its location's.
-    stands: HashMap<(u32, u64), (Value, Value)>,
+    /// What stands for each window in the documents here, by the realm of the one that has it: the window's, and its location's.
+    stands: HashMap<(u32, u32, u64), (Value, Value)>,
     /// What is to be said, and how many messages, of so many bytes, have not been handed on yet.
     words: Vec<FromPage>,
     sent: u32,
@@ -72,8 +73,27 @@ impl Pages {
         self.mates = mates;
     }
 
+    /// Says something to the supervisor. Of what comes to nothing by a later word of its kind the last alone is said: script may say it without end
+    /// before any of it is taken.
     pub fn say(&mut self, said: FromPage) {
+        self.words.retain(|earlier| match (earlier, &said) {
+            (FromPage::Go { page, .. }, FromPage::Go { page: other, .. }) => page != other,
+            (FromPage::Raise(page), FromPage::Raise(other)) | (FromPage::Close(page), FromPage::Close(other)) => page != other,
+            (FromPage::Named(_), FromPage::Named(_)) => false,
+            _ => true,
+        });
         self.words.push(said);
+    }
+
+    /// How many windows are kept by what stands for them.
+    #[cfg(test)]
+    pub fn kept(&self) -> usize {
+        self.stands.len()
+    }
+
+    /// The document of `realm` is gone, and what stood for windows there.
+    pub fn discard(&mut self, realm: u32) {
+        self.stands.retain(|known, _| known.0 != realm);
     }
 
     /// What is to be said since this was asked last.
@@ -125,29 +145,38 @@ const OF_WINDOW: [(&[u8], u32, Option<u32>, bool); 13] = [
 ];
 const OF_LOCATION: [(&[u8], u32, Option<u32>, bool); 2] = [(b"href", HREF, Some(SET_HREF), false), (b"replace", REPLACE, None, true)];
 
-/// What stands for a window of another page; the same each time, as long as it is kept.
+/// What stands for a window of another page in the document of `realm`; the same each time, as long as it is kept. Its functions are of that realm:
+/// by those of another one a document of another origin would reach that one's.
 #[unconfined]
-pub fn window(agent: &mut Agent<Window>, place: Place) -> Completion<Value> {
-    Ok(stand(agent, place)?.0)
+pub fn window(agent: &mut Agent<Window>, realm: u32, place: Place) -> Completion<Value> {
+    Ok(stand(agent, realm, place)?.0)
 }
 
 #[unconfined]
-fn stand(agent: &mut Agent<Window>, place: Place) -> Completion<(Value, Value)> {
-    if let Some(&known) = agent.host.pages.stands.get(&(place.page, place.window)) {
+fn stand(agent: &mut Agent<Window>, realm: u32, place: Place) -> Completion<(Value, Value)> {
+    let key = (realm, place.page, place.window);
+    if let Some(&known) = agent.host.pages.stands.get(&key) {
         return Ok(known);
     }
     if agent.host.pages.stands.len() >= MAX_KEPT {
-        // Those of frames go: each is another object when it is met again.
-        agent.host.pages.stands.retain(|known, _| known.1 == 0);
+        // Those of frames go, and those of pages that are closed: each is another object when it is met again.
+        let pages = &agent.host.pages;
+        let open: Vec<u32> = pages.mates.iter().map(|mate| mate.page).chain(pages.fresh.iter().copied()).collect();
+        agent.host.pages.stands.retain(|known, _| known.2 == 0 && open.contains(&known.1));
     }
     let base = agent.roots.len();
+    let before = agent.enter_realm(realm)?;
     let made = match make(agent, place, false) {
         Ok(window) => make(agent, place, true).map(|location| (window, location)),
         Err(abrupt) => Err(abrupt),
     };
+    agent.enter_realm(before)?;
     agent.roots.truncate(base);
     let made = made?;
-    agent.host.pages.stands.insert((place.page, place.window), made);
+    // A document that is gone keeps none.
+    if agent.host.local(realm).map_or(false, |local| local.active) {
+        agent.host.pages.stands.insert(key, made);
+    }
     Ok(made)
 }
 
@@ -185,20 +214,38 @@ fn whole(value: Value) -> Option<u64> {
     u64::try_from(to_i64_exact(bits)?).ok()
 }
 
-/// What a function of a window of another page does, whatever it is called on.
+/// Calls a function of a window of another page, whatever it is called on, as the document whose script calls it.
 #[unconfined]
 pub fn call(agent: &mut Agent<Window>, function: Value, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let realm = messages::caller(agent);
+    let before = frames::enter(agent, realm)?;
+    let called = call_entered(agent, function, arguments, budget);
+    frames::leave(agent, before)?;
+    called
+}
+
+/// Whether the entered document may read where a page is: it is of the origin of this page's own document, which the supervisor tells that by.
+fn is_of_page(host: &Window) -> bool {
+    host.page.origin.tuple().is_some() && host.local(0).map_or(false, |own| own.origin.same(&host.page.origin))
+}
+
+#[unconfined]
+fn call_entered(agent: &mut Agent<Window>, function: Value, arguments: &[Value], budget: u32) -> Completion<Value> {
     let captured = agent.captured(function)?;
     let (Some(does), Some(page), Some(window)) = (whole(argument(&captured, 0)), whole(argument(&captured, 1)), whole(argument(&captured, 2))) else { return Err(Abrupt::Defect) };
     let (Ok(does), Ok(page)) = (u32::try_from(does), u32::try_from(page)) else { return Err(Abrupt::Defect) };
     let place = Place { page, window };
+    let realm = agent.host.page.realm;
+    if (does == POST_MESSAGE || does == REPLACE) && arguments.len() == 0 {
+        return Err(agent.type_error(b"The function takes an argument at the least"));
+    }
     Ok(match does {
         CLOSED => Value::Boolean(agent.host.pages.is_closed(page)),
-        SELF => self::window(agent, place)?,
+        SELF => self::window(agent, realm, place)?,
         // How many frames it has, and who opened it, is not told.
         LENGTH => Value::Number(from_u32(0)),
         OPENER => Value::Null,
-        LOCATION => stand(agent, place)?.1,
+        LOCATION => stand(agent, realm, place)?.1,
         SET_LOCATION | SET_HREF => {
             go(agent, page, argument(arguments, 0), false, budget)?;
             Value::Undefined
@@ -208,7 +255,9 @@ pub fn call(agent: &mut Agent<Window>, function: Value, arguments: &[Value], bud
             Value::Undefined
         }
         HREF => {
-            let Some(url) = agent.host.pages.url(page).map(|url| url.to_vec()) else { return Err(crossing::insecure(agent)) };
+            // What is told is where the page's own document is, and not one in a frame of it.
+            let url = if window == 0 && is_of_page(&agent.host) { agent.host.pages.url(page).map(|url| url.to_vec()) } else { None };
+            let Some(url) = url else { return Err(crossing::insecure(agent)) };
             agent.string(&units::units(&url))?
         }
         CLOSE => {
@@ -397,7 +446,12 @@ pub fn opened(agent: &mut Agent<Window>, to: Option<Goal>, name: &[u16], opener:
     let window = agent.host.window_number(realm).unwrap_or(0);
     let name = units::utf8(name);
     let name = if name.len() > MAX_NAME { Vec::new() } else { name };
-    ask(agent, &Opening { goal: to, name, window, opener, popup, size }).unwrap_or(Opened::Blocked)
+    // What the user did is of the document that he did it in, and of those that it counts for; the supervisor knows of the page alone.
+    let is_new = agent.host.elapsed().map_or(false, |now| activation::counts(agent.host.page.activated, now));
+    if !is_new && (name.len() == 0 || !opener) {
+        return Opened::Blocked;
+    }
+    ask(agent, &Opening { goal: to, name, window, opener, popup, size, is_new }).unwrap_or(Opened::Blocked)
 }
 
 /// Opens a window for a link or a form of the entered document that names none which is there, to a URL: false where none is opened.
@@ -418,21 +472,25 @@ fn open(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completi
         value => things::scalar(agent, value, budget)?,
     };
     let target = match argument(arguments, 1) {
-        Value::Undefined => name::ascii(b"_blank"),
+        Value::Undefined => Vec::new(),
         value => text(agent, value, budget)?,
     };
+    // No name is that of a new window here, as browsers have it and pages expect.
+    let target = if target.len() == 0 { name::ascii(b"_blank") } else { target };
     let said = match argument(arguments, 2) {
         Value::Undefined | Value::Null => Vec::new(),
         value => text(agent, value, budget)?,
     };
     let to = if given.len() == 0 { None } else { Some(parsed(agent, &given)?) };
     let wanted = features(&said);
-    // A window that is there takes the document.
-    if let (Some(realm), false) = (frames::chosen(agent, &target), wanted.noopener) {
+    // A window that is there takes the document: one without an opener is found by the words for the window itself and those around it alone.
+    let is_around = [b"_self".as_slice(), b"_parent".as_slice(), b"_top".as_slice()].iter().any(|word| name::equal_ignoring_ascii_case(&target, &name::ascii(word)));
+    let found = if is_around || !wanted.noopener { frames::chosen(agent, &target) } else { None };
+    if let Some(realm) = found {
         if let Some(to) = to {
             frames::send(agent, realm, to, budget)?;
         }
-        return Ok(agent.host.local(realm).map_or(Value::Null, |local| local.this));
+        return Ok(if wanted.noopener { Value::Null } else { agent.host.local(realm).map_or(Value::Null, |local| local.this) });
     }
     let policy = if wanted.noreferrer { Policy::NoReferrer } else { agent.host.page.referrer_policy };
     let to = match &to {
@@ -445,7 +503,10 @@ fn open(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completi
     };
     let name = if name::equal_ignoring_ascii_case(&target, &name::ascii(b"_blank")) { Vec::new() } else { target };
     match opened(agent, to, &name, !wanted.noopener, wanted.popup, wanted.size) {
-        Opened::Page(page) => window(agent, Place { page, window: 0 }),
+        Opened::Page(page) => {
+            let realm = messages::caller(agent);
+            window(agent, realm, Place { page, window: 0 })
+        }
         Opened::Apart => Ok(Value::Null),
         Opened::Blocked => {
             agent.host.log(Severity::Warn, &units::units(b"A window was not opened: no host shows it, the page's user did nothing that it would be for, or there are as many as there may be"));
@@ -461,7 +522,10 @@ pub fn member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u
     Ok(Some(match id {
         WINDOW_OPEN => open(agent, arguments, budget)?,
         WINDOW_OPENER => match agent.host.pages.opener {
-            Some(place) if is_top => window(agent, place)?,
+            Some(place) if is_top => {
+                let realm = messages::caller(agent);
+                window(agent, realm, place)?
+            }
             _ => Value::Null,
         },
         WINDOW_CLOSE => {
