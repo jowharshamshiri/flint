@@ -204,6 +204,13 @@ def crossing(page):
     page.same("() => seen.splice(0)", ["pover in", "penter box", "penter in", "mover in", "menter box", "menter in", "pmove in", "mmove in", "pdown in",
                                        "pover box", "mover box", "mdown box", "pup box", "mup box"],
               "an element that is taken away hears no more, and what is under the pointer then is told so, but not that it was entered again")
+    page.run("() => { const h = document.body.appendChild(document.createElement('div')); h.id = 'host'; h.style = 'position: absolute; left: 400px; top: 0'; h.innerHTML = '<div id=child></div>'; "
+             "const r = h.attachShadow({ mode: 'open' }); r.innerHTML = '<div id=around style=\"width: 100px; height: 40px\"><slot></slot></div>'; window.moved = []; "
+             "r.addEventListener('mousemove', e => moved.push(e.target.id), true); $('child').addEventListener('pointermove', () => r.querySelector('slot').remove(), { once: true }); }")
+    page.click("#host")
+    page.same("() => { $('host').remove(); seen.length = 0; return moved[0]; }", "around", "what no slot shows any more hears no more, and what was around the slot does")
+    page.click("#box")
+    page.run("async () => { await frames(3); seen.length = 0; }")
     page.same("async () => { $('lid').style.display = 'block'; await frames(3); return [seen.splice(0), $('lid').offsetWidth]; }",
               [["pout box lid", "pleave box lid", "pover lid box", "penter lid box", "mout box lid", "mleave box lid", "mover lid box", "menter lid box"], 101],
               "a change of the page under a pointer that stays is told with a frame")
@@ -266,6 +273,14 @@ def focusing(page):
     """Where the focus goes, what it shows and what is scrolled to it (HTML §6.6)."""
     flint = page.flint
     flint.ask("navigate", url=page.origin + "/focusing")
+    # A style that hides what has the focus takes that away with the next frame, whether or not script asked for the style before, and in a shadow tree too.
+    # No pointer was over the page yet, for which there would be frames anyway.
+    page.same("async () => { const style = document.head.appendChild(document.createElement('style')); style.textContent = '#t:focus, #h:focus { display: none }'; const seen = []; "
+              "const h = document.body.appendChild(document.createElement('div')); h.id = 'h'; const r = h.attachShadow({ mode: 'open', delegatesFocus: true }); r.innerHTML = '<input>'; "
+              "for (const [e, asks] of [[$('t'), false], [$('t'), true], [r.firstChild, false], [r.firstChild, true]]) { await new Promise(r => setTimeout(r, 100)); let lost = 0; const hear = () => lost++; e.addEventListener('blur', hear); e.focus(); "
+              "const had = document.activeElement !== document.body; if (asks) getComputedStyle(e).display; for (let i = 0; i < 50 && !lost; i++) await new Promise(r => setTimeout(r, 20)); "
+              "e.removeEventListener('blur', hear); seen.push([had, lost, document.activeElement === document.body]); } style.remove(); h.remove(); return seen; }",
+              [[True, 1, True]] * 4, "what its own focus hides has it no longer")
     page.same("() => { $('in').focus(); const seen = [$('box').scrollTop]; $('box').scrollTop = 0; $('in').focus(); seen.push($('box').scrollTop); return seen; }",
               [910, 0], "focus() brings an element to the middle, and one that has the focus nowhere")
     page.same("() => { $('x').focus(); $('in').focus({ preventScroll: true }); $('in').focus(); return $('box').scrollTop; }", 0,
