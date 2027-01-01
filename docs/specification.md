@@ -30,7 +30,7 @@ Flint implements its own HTML parser, DOM, JavaScript interpreter, web platform 
 | Native JavaScript VM | Execute application code and asynchronous interactions |
 | Software rendering | Produce visually useful viewport and full-page PNG captures without display server or GPU |
 | User input simulation | Click, type, keyboard navigation, scroll, select controls and submit forms through normal DOM event behavior |
-| A window for a person | At the controlling program's command, show the session's page on a Linux desktop, for a person to sign in or answer a check by hand (§8.4) |
+| A window for a person | At the controlling program's command, show the session's page on the computer's desktop, for a person to sign in or answer a check by hand (§8.4) |
 | Browser state | In-memory origin storage and cookies; intentional persistence through explicit export/import |
 | Local automation | Language-neutral commands, inspection, script evaluation, errors and deterministic waits |
 | Dependency-free browser installation | Extract one signed archive; no system browser, daemon or graphical desktop |
@@ -49,7 +49,7 @@ No promises of automation undetectability are made. Flint honestly identifies it
 |---|---|
 | D01 | New native engine, not a browser fork or embedding. All browser logic and JS runtime source is Rattle `.rt`. |
 | D02 | Linux x86-64 with AVX2, kernel 6.8+ for distribution; build on a fixed Ubuntu 24.04 x86-64 image. Native Windows/macOS/ARM binaries are out of scope because upstream Rattle's documented target is x86-64 Linux. |
-| D03 | Headless by default: CPU rasterization, RGBA framebuffer, no GPU. A session needs no display, and looks for none until the controlling program shows its window (§8.4). Only the window helper speaks X11 or Wayland. |
+| D03 | Headless by default: CPU rasterization, RGBA framebuffer, no GPU. A session needs no display, and looks for none until the controlling program shows its window (§8.4). Only the window helper speaks to the desktop, on Linux by X11 or Wayland. |
 | D04 | Own bytecode interpreter; no JIT or native code generation from webpage scripts. Interpreter step budget and bounded GC permit predictable resource accounting. |
 | D05 | Single main-thread deterministic event loop per worker. No parallel JS execution; network broker handles concurrent I/O. Distinct OS processes provide cross-instance isolation. |
 | D06 | One automation client uses inherited stdin/stdout pipes, serial commands, and no event but the ready line: a caller asks for what a person did in the window (`awaitWindow`); no listening socket or remote control endpoint. |
@@ -60,7 +60,7 @@ No promises of automation undetectability are made. Flint honestly identifies it
 | D11 | All network access is confined to exact operator-configured origins. Redirects and subresource/fetch requests are reauthorized by the broker. Default session is ephemeral. |
 | D12 | No broad production/untrusted-web claim is permitted on the strength of proofs. Audit and release gate §12 apply to the pinned toolchain, kernel assumptions, proof specifications and composed browser. |
 | D13 | No browser cache persisted between jobs. Within one page, resources may use bounded memory cache with HTTP validation rules. Persistence is explicit through a versioned state snapshot over the control channel. |
-| D14 | The window is for a person to do by hand what the controlling program cannot, and is no browser for an end user: it shows pages, whose they are, and nothing to go elsewhere with. While it is shown, the person has the page and the controlling program only watches it (§8.4). |
+| D14 | The window is for a person to do by hand what the controlling program cannot, and is no browser for an end user: it shows pages, whose they are, and nothing to go elsewhere with. One interface between the session and the window helper serves every system; what a system does its own way stays behind it. While it is shown, the person has the page and the controlling program only watches it (§8.4). |
 
 "From scratch" means new browser implementation, not reimplementing cryptography, OS process isolation, font shaping or image codecs. The only project-authored non-Rattle runtime code is narrow foreign-library adapter/launcher code; there is no off-the-shelf browser or JS engine in the distribution.
 
@@ -166,7 +166,7 @@ flint/
         launcher/              # bounded OS adapter
         network/               # libcurl adapter, TLS/HTTP I/O, no policy
         codec/                 # image/font adapter, no browser semantics
-        window/                # X11 and Wayland adapter: windows, the origin line, keys and pointer, no browser semantics
+        window/                # windows, the origin line, keys and pointer, no browser semantics: one part for every system, and one for each of X11 and Wayland
         build.sh               # builds the native programs
       resources/               # the runtime's data: fonts with their licenses, CA bundle
       docs/                    # for its users: getting started, operator guide, API reference, supported profile
@@ -306,7 +306,7 @@ Error codes: INVALID_REQUEST, DUPLICATE_ID, UNSUPPORTED, POLICY_DENIED, TLS_ERRO
 
 Each private pipe uses 4-byte unsigned big-endian byte length followed by JSON, max 16 MiB. Internal frame {v:1,kind,id,generation,payload}; kinds are request, reply, chunk, cancel, storageRead, storageWrite, renderJob, renderReply, input, fatal. IDs uniquely correlate request/reply; chunks have monotonic sequence starting 0, bytes base64, eof boolean. Request payload is the §7 Request record; reply carries status, canonical URL, ordered header pairs or error code; renderJob is decode image (MIME+bytes), encode RGBA (width,height,bytes), shape text (fontId, UTF-8, size, direction, language), or glyph raster (fontId,glyphId,size); renderReply returns dimensions/stride/pixels or ordered glyph IDs/position/cluster and error. Larger pixel buffers split into chunks, reassembled only up to the surface budget. Storage operations carry origin, key/value or clear and storage kind; supervisor validates established origin and active generation before accepting. Internal messages are never interpreted as externally authorized operations; unexpected kind, sequence, ID, length or generation fails closed and terminates offending child. All buffers, frame counts and outstanding request counts are bounded before allocation.
 
-An `input` frame has what a person did in the window and no reply; it goes from the window helper to the supervisor and from there to the worker, also while a request waits there. Pixels are the one thing that is no JSON and does not pass through the supervisor: a worker writes them to a pipe that the window helper reads (§8.4).
+An `input` frame has what a person did in the window and no reply; it goes from the window helper to the supervisor and from there to the worker, also while a request waits there. It is the same whatever the system (§8.4). Pixels are the one thing that is no JSON and does not pass through the supervisor: a worker writes them to a pipe that the window helper reads (§8.4).
 
 ### 8.4 The window
 
@@ -316,6 +316,32 @@ An `input` frame has what a person did in the window and no reply; it goes from 
 
 **Who draws it.** The page's worker paints the page, with the insertion point, the selection of a field, the open list of a drop-down box and the message of a field that is not valid, none of which a `screenshot` has. The window helper, a process of its own, puts these pixels on the desktop and draws the line, from what the supervisor tells it. It decodes nothing of a page: pixels have a head of fixed size (generation, place and size), each number checked against the size that the supervisor gave.
 
+**One interface for every system.** The supervisor, the worker and what they say to the window helper know nothing of the system that the window is on. All of it goes over streams of bytes, one each way between supervisor and helper and one for each page's pixels, without a descriptor, a handle or memory that two of flint's processes share, so that each system can have them its own way.
+
+| To the helper | From the helper |
+|---|---|
+| a page's window: to open with this size, to close | a window was closed by the person, has the keyboard's focus, or lost it |
+| the line of a page: origin, whether it is secure, its state, for which generation | the page's area is blank and nothing of an older generation is left to come |
+| the pointer's shape, one of arrow, hand, text | pointer: place in 1/64 of a pixel of the page, button, pressed, released or moved, modifiers |
+| | wheel: distance each way in 1/64 of a pixel of the page |
+| | key: pressed, repeated or released, with UI Events' `code` for its place and `key` for its meaning, the text that it gives, modifiers, and the editing command that it is on this system, if any |
+| | text that the person pasted |
+
+The editing commands are a closed list: paste, select all, and moving, selecting and deleting by character, word, line and whole field. The helper knows which keys those are on its system, and the page what they do to a field, after a `keydown` that script did not cancel. So the page has no table of any system's keys. Sizes are in pixels of the page everywhere; how large one is on the screen is the system's.
+
+| What differs | Linux, X11 | Linux, Wayland | macOS | Windows |
+|---|---|---|---|---|
+| Keys | the server's keymap by XKB, dead keys by a Compose table | the same, the keymap given by the compositor; the helper repeats held keys itself | the system's layout and dead keys; Command is `Meta`, and Option gives characters | the system's layout and dead keys; AltGr comes as Ctrl and Alt, and is `AltGraph` |
+| Editing keys | Ctrl; Home and End for the line | the same | Command for paste, all and the line's ends; Option for words | Ctrl; Home and End for the line |
+| Pasting | Ctrl+V, Shift+Insert; the middle button pastes the selection | the same, the middle button where the compositor has a selection | Command+V; no middle button | Ctrl+V, Shift+Insert; no middle button |
+| Scrolling | steps of a wheel | steps or exact distances | exact distances, with the system's direction and its running on | steps, parts of one among them |
+| Scale of a dense screen | none: one pixel for one | the compositor enlarges | the system enlarges | the system enlarges |
+| Frame of the window | the window manager's | the compositor's, or the line's own button and dragging | the system's | the system's |
+
+A step of a wheel is 120 pixels of the page on every system. The columns for macOS and Windows say what the interface has to carry; which systems a release runs on is D02's.
+
+**Who reaches what, on Linux.** Every system keeps the last column; the means are its own.
+
 | Process | Gets for the window | Never has |
 |---|---|---|
 | Launcher | the names DISPLAY, WAYLAND_DISPLAY, XDG_RUNTIME_DIR, XAUTHORITY and HOME of its environment, read at `showWindow` alone. It connects the one socket, opens the X authority file for reading, and hands both to the window helper | what comes over the socket |
@@ -324,11 +350,11 @@ An `input` frame has what a person did in the window and no reply; it goes from 
 | Page worker | the person's input; the write end of one pipe | the display: no descriptor of it, no socket, no path, and a network namespace without the desktop's |
 | Network and codec helper | nothing | the same as before |
 
-WAYLAND_DISPLAY decides for Wayland where it is set, else DISPLAY for X11, by a local socket alone. What was decided for and does not answer, or lacks what the window needs, is NO_DISPLAY, whose message says which of these it was; the other is not tried in its place.
+On Linux, WAYLAND_DISPLAY decides for Wayland where it is set, else DISPLAY for X11, by a local socket alone. What was decided for and does not answer, or lacks what the window needs, is NO_DISPLAY, whose message says which of these it was; the other is not tried in its place.
 
-**Whose pixels, whose keys.** Each document has a worker of its own. Before the worker of a next document starts, the old one has ended, and the window helper has emptied the pipe, blanked the page's area and put the new origin in the line, and said so. So no page is ever seen under another's origin. Each input carries the generation of the document that the person saw when he made it; the supervisor drops one of another generation, and the window helper sends none before the document's first pixels are shown.
+**Whose pixels, whose keys.** Each document has a worker of its own. Before the worker of a next document starts, the old one has ended, and the window helper has taken what was left of its pixels, blanked the page's area and put the new origin in the line, and said so. So no page is ever seen under another's origin. Each input carries the generation of the document that the person saw when he made it; the supervisor drops one of another generation, and the window helper sends none before the document's first pixels are shown.
 
-**What a person does.** Moving, pressing and releasing three buttons; the wheel; keys as they are pressed, repeated and released, with the layout that the desktop has, its levels and its dead keys; selecting in a field by dragging, by double click and with Shift; pasting with Ctrl+V, Shift+Insert or the middle button into a field. Each gives the page the events of UI Events, Pointer Events and Clipboard API that a browser's user gives it, `isTrusted` among them. The clipboard is read only at that moment, as plain text of at most 64 KiB, and a page cannot ask for it. Keys that the window or the desktop keep for themselves do not reach the page.
+**What a person does.** Moving, pressing and releasing three buttons; the wheel; keys as they are pressed, repeated and released, with the layout that the desktop has, its levels and its dead keys; selecting in a field by dragging, by double click and with Shift; pasting into a field, in the ways of his system. Each gives the page the events of UI Events, Pointer Events and Clipboard API that a browser's user gives it, `isTrusted` among them. The clipboard is read only at that moment, as plain text of at most 64 KiB, and a page cannot ask for it. Keys that the window or the desktop keep for themselves do not reach the page.
 
 **Pages that a page opens.** While the window is shown, `window.open`, and a link or form whose target is a new window, open a second page in a window of its own, if the person's click or key within the last 5 seconds made it (HTML's transient activation). It has the same line, closes alone, and belongs to the same session: the same cookies, localStorage, `allowOrigins` and limits. At most 3 are open at once. Each is a page with workers and a codec helper of its own, whatever its origin. What the web gives an opener and what it opened works across them as messages by way of the supervisor, which puts in the sender's origin itself:
 
@@ -344,7 +370,7 @@ Any other use of the other window, such as its `document` or a function of its s
 
 **How often.** The worker paints when something changed, at most 30 times a second and after all input that waits, and sends the rows that differ from what it sent last. It writes without waiting, and paints no next picture while the last is not taken. A picture of 1280 by 720 is 3,686,400 bytes.
 
-**Left out.** Tabs, an address, back and reload buttons, zoom, fullscreen, settings, downloads, printing, page dialogs (`alert`, `confirm`, `prompt`); input methods that compose text, such as those for Chinese, Japanese and Korean; touch, pen and drag and drop; copying out of a page, and selecting text that is in no field; scaling for dense screens beyond what the desktop does itself; screen readers; a display over the network; keeping or filling in passwords; frames of another origin, which stay blank (F14), so that a check that a site embeds from another origin is not shown.
+**Left out.** Tabs, an address, back and reload buttons, zoom, fullscreen, settings, downloads, printing, page dialogs (`alert`, `confirm`, `prompt`); input methods that compose text, such as those for Chinese, Japanese and Korean; touch, pen and drag and drop; copying out of a page, and selecting text that is in no field; a page painted finer for dense screens, which the system enlarges where it does so; screen readers; a display over the network; keeping or filling in passwords; frames of another origin, which stay blank (F14), so that a check that a site embeds from another origin is not shown.
 
 ## 9. Functional requirements and compatibility profile
 
@@ -483,7 +509,7 @@ Freeze before implementation: timestamped source snapshots of ECMA-262 2026, WHA
 | T07 F17, N01–N09 | Extract package on clean Linux host without browser, perform §10 E2E and every resource/latency test; benchmark artifacts use same release candidate. |
 | T08 F18, S05 | Proof builds and independent backend check; inspect proof/axiom register; property tests on length bounds, URL policy, DOM tree invariants, JS stack accounting, layout geometry and raster bounds. |
 | T09 S06 | Independent audited security evidence; automated regressions for every remediated finding; explicit release approval scoped to authorized origins. |
-| T10 F19, S07 | On an X11 server and on a Wayland compositor, with input made at the display and pictures read from it: every sentence of §8.4. A stand-in site's sign-in by password and one-time code, and one by a second site in an opened window, after which the program reads a page that only the signed-in person gets. What was typed is a marker, looked for as text, base64 and single keys in every protocol line, diagnostic and error. A child in the worker's place tries each way to the display and is refused. A hostile page tries S07's list. Without a display: NO_DISPLAY, and everything else as before. Once for each release by a person on a desktop of each kind. |
+| T10 F19, S07 | On an X11 server and on a Wayland compositor, which have to give a page the same events for the same acts, with input made at the display and pictures read from it: every sentence of §8.4. A stand-in site's sign-in by password and one-time code, and one by a second site in an opened window, after which the program reads a page that only the signed-in person gets. What was typed is a marker, looked for as text, base64 and single keys in every protocol line, diagnostic and error. A child in the worker's place tries each way to the display and is refused. A hostile page tries S07's list. Without a display: NO_DISPLAY, and everything else as before. Once for each release by a person on a desktop of each kind. |
 
 Fuzz parser, JS lexer/VM, CSS, wire, URL, DOM operation sequences, image/font adapter and IPC under process isolation for ≥24 CPU-hours per listed target, each with valid and invalid corpus. Zero unresolved crashes, out-of-bounds, leaks across origin, deadlocks or unbounded growth; minimized reproducers become mandatory regression tests. Run own tests on every change; profile+security/perf gates on release candidate. Unit coverage percentages do not substitute for passing behavior. Security audit manually reviews meaningful proofs against requirements and tests actual OS confinement.
 
