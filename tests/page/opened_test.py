@@ -18,6 +18,8 @@ import time
 import urllib.parse
 
 FAILURES = []
+# An origin that is allowed, and where nobody answers.
+DEAD = "http://127.0.0.1:9"
 
 
 def check(good, what, seen=None):
@@ -85,7 +87,7 @@ class Host:
     def __init__(self, launcher, origins, folder, pages=True):
         config = os.path.join(folder, "flint.json")
         with open(config, "w", encoding="utf-8") as out:
-            json.dump({"version": 1, "allowOrigins": origins, "timeoutMs": 20000, "events": True}, out)
+            json.dump({"version": 1, "allowOrigins": origins + [DEAD], "timeoutMs": 20000, "events": True}, out)
         theirs, self.to = os.pipe()
         self.of, ours = os.pipe()
         place = lambda: (os.dup2(theirs, 3), os.dup2(ours, 4))
@@ -223,7 +225,151 @@ def signs_in(host, app, service):
         print(f"     {when}: {sum(size for _, size in processes):.0f} MiB: " + ", ".join(f"{name} {size}" for name, size in processes))
 
 
-PARTS = [signs_in]
+def opened(host, how, title="Other"):
+    """Has page 0 open a window by a click, as `how` says: its number, once its document is there."""
+    count = len(host.told("opens"))
+    host.run("() => { window.how = " + how + "; seen.length = 0; opened = null; }")
+    host.click(0, 20, 60)
+    if not host.until(lambda: len(host.told("opens")) > count):
+        return None
+    number = host.newest()
+    return number if title is None or host.at(number, title) else None
+
+
+NAMES = "const name = f => { try { return [f()]; } catch (e) { return e.name; } };"
+
+
+def reaches(host, app, service):
+    """What an opener may do with the window, and what it may not."""
+    host.ask("navigate", url=app + "/")
+    host.at(0, "App")
+    page = opened(host, "() => open('SERVICE/other')".replace("SERVICE", service))
+    check(host.until(lambda: host.run("() => seen.length") == 1) and host.run("() => seen[0][0]") == "ready", "the window speaks to its opener")
+    got = host.run("() => { " + NAMES + """ const w = opened, l = w.location; return [name(() => w.document), name(() => w.foo), name(() => { w.foo = 1; }), name(() => l.href), name(() => l.assign), name(() => 'x' in w), name(() => w[0]),
+        name(() => w.closed), name(() => w.length), name(() => w.opener), name(() => w === w.window && w === w.self && w === w.top && w === w.parent && w === w.frames), name(() => w.then), name(() => Object.getPrototypeOf(w)),
+        Reflect.ownKeys(w).map(String).slice(0, 14), name(() => w.postMessage({}, '*', [new MessageChannel().port1])), name(() => w.postMessage(() => 1, '*')), name(() => w.postMessage('x'.repeat(600000), '*')), name(() => w.postMessage(1, 'no URL')), typeof w.blur()]; }""")
+    check(got == ["SecurityError"] * 7 + [[False], [0], [None], [True], [None], [None], ["window", "self", "location", "close", "closed", "focus", "blur", "frames", "length", "top", "opener", "parent", "postMessage", "then"],
+                  "DataCloneError", "DataCloneError", "DataCloneError", "SyntaxError", "undefined"], "what any origin may use, and no more", got)
+    host.run("() => { seen.length = 0; opened.postMessage('for another', 'https://other.example'); opened.postMessage('for anyone', '*'); opened.postMessage('for it', '" + service + "'); opened.postMessage('by default'); }")
+    got = host.until(lambda: len(seen := host.run("() => seen.map(s => s[0])")) == 2 and seen)
+    check(got == [["for anyone", app, True], ["for it", app, True]], "a message is heard by the origin that it is for alone", host.run("() => seen"))
+    # It is sent elsewhere, and is there still.
+    host.run("() => { opened.location = 'SERVICE/login'; }".replace("SERVICE", service))
+    check(host.at(page, "Log in"), "its opener sends it elsewhere", host.pages)
+    host.run("() => { opened.location.replace('/same'); }")
+    check(host.at(page, "Same") and host.pages[page]["origin"] == app, "and to a page of its own origin, by an address that is relative to it", host.pages)
+    got = host.until(lambda: isinstance(where := host.run("() => { " + NAMES + " return name(() => opened.location.href); }"), list) and where)
+    check(got == [app + "/same"], "whose address it may read then", got)
+    got = host.run("() => new Promise(r => { onmessage = e => r(e.data); opened.postMessage({ a: [1] }, location.origin); })")
+    check(got == ["same", {"a": [1]}, True], "while a command waits the two go on speaking", got)
+    check(host.run("() => { " + NAMES + " return name(() => opened.document); }") == "SecurityError", "but its document is in another process")
+    host.run("() => { opened.close(); }")
+    check(host.until(lambda: {"page": page} in host.told("closes")) and host.run("() => opened.closed") is True, "its opener closes it")
+    host.run("() => { opened.postMessage('nobody', '*'); opened.location = '/'; opened.close(); }")
+    check(host.ask("info")["url"] == app + "/", "and nothing comes of what is asked of it then")
+
+
+def blocks(host, app, service):
+    """Where no window is opened."""
+    host.ask("navigate", url=app + "/")
+    host.at(0, "App")
+    check(host.run("() => open('/same')") is None and host.told("opens") == [], "script alone opens none")
+    words = [entry["message"] for entry in host.ask("console")["entries"]]
+    check(any("window was not opened" in word for word in words), "and the console says so", words)
+    first = opened(host, "() => { window.second = open('SERVICE/other'); const w = open('SERVICE/other'); window.third = w; return second; }".replace("SERVICE", service))
+    check(first and len(host.told("opens")) == 1 and host.run("() => third") is None, "a click opens one alone", host.told("opens"))
+    check(opened(host, "() => { window.got = ['javascript:1', 'data:,x', 'https://nowhere.example/'].map(u => open(u)); }", None) is None and host.run("() => got") == [None, None, None], "none for script, for data and for an origin that is not allowed")
+    check(host.until(lambda: host.session["pages"][0]["refused"] == "https://nowhere.example"), "which the program is told of", host.session)
+    before = len(host.ask("console")["entries"])
+    apart = opened(host, "() => { window.got = open('SERVICE/other', '', 'noopener'); }".replace("SERVICE", service))
+    words = [entry["message"] for entry in host.ask("console")["entries"][before:]]
+    check(apart and host.run("() => [got, seen.length]") == [None, 0] and not any("window was not opened" in word for word in words), "one without an opener is opened, and script gets null", (apart, words))
+    check(host.session["pages"][-1]["opener"] is None, "nor does the program see one", host.session)
+    opened(host, "() => open('SERVICE/other')".replace("SERVICE", service))
+    check(len(host.pages) == 4 and opened(host, "() => open('SERVICE/other')".replace("SERVICE", service), None) is None, "there are four pages at the most", host.pages.keys())
+    # The user closes one, and there is room again.
+    host.say({"end": {"page": first}})
+    check(host.until(lambda: {"page": first} in host.told("closes")) and host.run("() => second.closed") is True, "the host ends one")
+    check(opened(host, "() => open('SERVICE/other')".replace("SERVICE", service)), "and another finds room")
+    host.say({"hide": {"page": 0}})
+    host.show(0)
+    host.until(lambda: False, 0.3)
+    check(opened(host, "() => { window.got = open('SERVICE/other'); }".replace("SERVICE", service), None) is None and host.run("() => got") is None, "a host that shows no other pages opens none")
+
+
+def links(host, app, service):
+    """Links and forms that name another window."""
+    host.ask("navigate", url=app + "/")
+    host.at(0, "App")
+    link = "document.body.innerHTML = `<a class=b %s href=SERVICE/other>x</a><form action=SERVICE/other target=_blank><button>y</button></form>`".replace("SERVICE", service)
+
+    def follows(attributes, y=20):
+        count = len(host.told("opens"))
+        host.run("() => { seen.length = 0; " + link % attributes + " }")
+        host.click(0, 20, y)
+        host.until(lambda: len(host.told("opens")) > count, 5)
+        number = host.newest() if len(host.told("opens")) > count else None
+        if number:
+            host.at(number, "Other")
+            host.until(lambda: False, 0.3)
+        got = (number is not None, host.run("() => seen.length"))
+        if number:
+            host.say({"end": {"page": number}})
+            host.until(lambda: number not in host.pages)
+        return got
+
+    check(follows("target=_blank") == (True, 0), "a link to a new window, which does not know its opener")
+    check(follows("target=_blank rel=opener") == (True, 1), "but where it says so")
+    check(follows("target=named") == (True, 1), "one that has a name does")
+    check(follows("target=named rel=noreferrer") == (True, 0), "but where it says not")
+    referrers = [headers.get("Referer") for _, path, headers in host.servers["service"].asked if path.startswith("/other")]
+    check(referrers[-2:] == [app + "/", None], "and the service is told of the page, or not", referrers)
+    check(follows("", 60) == (True, 0), "and a form")
+    check(host.ask("info")["url"] == app + "/", "and the page stays where it is")
+
+
+def policies(host, app, service):
+    """Cross-Origin-Opener-Policy (HTML §7.1.3)."""
+    more = host.servers["service"].more
+    for policy, known in (("same-origin", False), ("same-origin-allow-popups", False), ("unsafe-none", True)):
+        more["/other"] = {"Cross-Origin-Opener-Policy": policy}
+        host.ask("navigate", url=app + "/")
+        host.at(0, "App")
+        page = opened(host, "() => open('SERVICE/other')".replace("SERVICE", service))
+        host.until(lambda: False, 0.5)
+        got = host.run("() => [opened.closed, seen.length]")
+        check(page and got == ([False, 1] if known else [True, 0]), f"a service with {policy} " + ("knows its opener" if known else "is for itself, and closed to who opened it"), got)
+        host.say({"end": {"page": page}})
+        host.until(lambda: page not in host.pages)
+    del more["/other"]
+    host.servers["app"].more["/"] = {"Cross-Origin-Opener-Policy": "same-origin-allow-popups"}
+    host.ask("navigate", url=app + "/")
+    host.at(0, "App")
+    page = opened(host, "() => open('SERVICE/other')".replace("SERVICE", service))
+    check(page and host.until(lambda: host.run("() => [opened.closed, seen.length]") == [False, 1]), "a page that allows its popups keeps them")
+    del host.servers["app"].more["/"]
+
+
+def outlives(host, app, service):
+    """What is left where a page goes or breaks."""
+    host.ask("navigate", url=app + "/")
+    host.at(0, "App")
+    page = opened(host, "() => open('SERVICE/other', 'kept')".replace("SERVICE", service))
+    host.ask("navigate", url=app + "/same")
+    check(host.at(0, "Same") and page in host.pages and {"page": page} not in host.told("closes"), "an opened page outlives its opener's document")
+    host.ask("navigate", url=app + "/")
+    host.at(0, "App")
+    host.click(0, 20, 60)
+    host.run("() => { window.how = () => open('', 'kept'); }")
+    host.click(0, 20, 60)
+    check(host.until(lambda: host.run("() => opened && opened.closed === false && seen.length") == 0) is not None, "and is found by its name again", host.run("() => seen"))
+    gone = opened(host, "() => open('" + DEAD + "/')", None)
+    host.until(lambda: host.pages.get(gone, {}).get("failed"))
+    check(gone and host.pages.get(gone, {}).get("failed"), "a window whose document does not come says why", host.pages.get(gone))
+    check(host.run("() => document.title") == "App", "and its opener goes on")
+
+
+PARTS = [signs_in, reaches, blocks, links, policies, outlives]
 
 
 def main():

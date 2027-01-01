@@ -220,7 +220,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `encodings` | F03: encoding UTF-8 only | Decoding, sniffing or inheriting other encodings |
 | `document-open` | F03: document.write for active synchronous parser scripts only | `document.open`, and writes into a document with no active parser, including the `html5lib_write` wrappers |
 | `cross-origin-documents` | §2 Excluded; F14: no cross-origin frame embedding | Documents of another origin |
-| `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. A session has one page |
+| `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. Flint opens one for a host that shows it, which the gate has none of |
 | `range` | F04, F07: APIs outside profile absent | Range, StaticRange, Selection |
 | `shadow-dom` | the same | ShadowRoot, slots, declarative shadow roots |
 | `custom-elements` | the same | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, `:defined` and `:state()`, the prefix of an element that `createElementNS` makes, and an `is` value in markup that is no attribute |
@@ -945,6 +945,10 @@ page's scripts. It keeps 196 interfaces:
   that came whole and was not read among them. The timers of `AbortSignal.timeout` count among the page's 256.
 - Messages (HTML): `postMessage` of a window, to a page's own documents, `MessageChannel`, `MessagePort` and `MessageEvent`, and `structuredClone`. An
   `ArrayBuffer` and a port may be transferred. A page and its frames share one heap, and a message is copied all the same.
+- `window.open` (HTML), where a host shows opened pages (docs/specification.md §8.4). The other window is in another process, so its opener gets what any
+  origin may use of it, of the same origin too: `w.document` is a SecurityError, and a page that opens an empty window and writes into it fails there. Its
+  `location.href` can be read where it is of the reader's origin, and `length` is 0 and `opener` null whatever they are. A `javascript:` or `data:` URL
+  opens nothing and sends no window anywhere, and the console says so. Ports cannot go to another page.
 - `navigator.userActivation` (HTML): a key but Escape and a mouse button count, for 5 seconds, in the document that they went to, in those around
   it, and in those in it that are of its origin.
 - `FileReader` (File API) for a `Blob` or `File`: `readAsArrayBuffer`, `readAsText`, `readAsDataURL`, `readAsBinaryString`, `abort` and its events. A text in an
@@ -997,7 +1001,7 @@ them.
 
 Left out, as outside F06–F08 and F14 or the frozen scope: Trusted Types (dropped from unions such as
 `setTimeout`'s handler and `innerHTML`'s value), the Sanitizer API (`setHTMLUnsafe` throws a NotSupportedError for its `sanitizer`
-option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, shadow DOM and slots, ranges, XPath and XSLT, `print`, `open` on the window, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
+option, so that markup a page wants sanitized is never set as it is), streams (`body`, `stream()`, `textStream()`), `SubtleCrypto`, shadow DOM and slots, ranges, XPath and XSLT, `print`, XML responses (`XMLHttpRequest.responseXML`, and `response` where `responseType` is
 `document`, give the document of an HTML response and null for an XML one), File's constructor (the file-reading exclusion: FormData's entries are Files, but
 scripts make none).
 
@@ -1028,7 +1032,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `trusted-types` | F04, F07, F08: APIs outside profile absent | Trusted Types, and the CSP directives and keyword that turn them on |
 | `shared-memory` | F05: out of profile, SharedArrayBuffer/Atomics | SharedArrayBuffer and Atomics |
 | `document-open` | F03: document.write for active synchronous parser scripts only | Writing into a document that no parser reads |
-| `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. A session has one page |
+| `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. Flint opens one for a host that shows it, which the gate has none of |
 | `not-automated` | §14: suite-native harnesses | Manual and visual tests, which WPT's runner does not run |
 | `javascript-urls` | F14: no file:// or javascript: top-level navigation | Navigating the page itself to a `javascript:` URL, by `location` or a link |
 | `range` | F04, F07: APIs outside profile absent | Range and Selection (`document.createRange`) |
@@ -1247,7 +1251,7 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `shadow-dom` | F04, F07: the same | Shadow trees and `delegatesFocus` | 14 |
 | `custom-elements` | F04, F07: the same | `ElementInternals` and form-associated custom elements | 1 |
 | `cross-origin-documents` | §2 Excluded; F14 | Frames and windows of another origin | 21 |
-| `window-open` | F07: the same | Cases that lie in a window that they open. A session has one page | 30 |
+| `window-open` | F07: the same | Cases that lie in a window that they open, for which the gate has no host | 30 |
 | `top-layer` | F07, F12 | Modal dialogs | 2 |
 | `range` | F04, F07: the same | `getSelection`, ranges, `execCommand`, and what is pasted (§8.2: no clipboard) | 22 |
 | `editing` | F12's list of controls | By subtest: elements that are `contenteditable` | 0 |

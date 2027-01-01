@@ -27,6 +27,7 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | `localStorage`, `sessionStorage`, `document.cookie`, history | IndexedDB |
 | `postMessage` between a page and its frames, `MessageChannel`, `MessagePort`, `structuredClone`, with `ArrayBuffer`s and ports transferred | `BroadcastChannel` |
 | `navigator.userActivation` | |
+| `window.open`, `opener`, and links and forms that name a new window, where a host shows [opened pages](api-reference.md#opened-pages): `postMessage`, `closed`, `close`, `focus`, `location`, and `Cross-Origin-Opener-Policy` | The document of another window, of the same origin too; ports sent there; `sessionStorage` of its own for each window |
 | `crypto.getRandomValues`, `crypto.randomUUID` | Web Crypto's other operations, passkeys |
 
 ## Styles, layout and pictures
