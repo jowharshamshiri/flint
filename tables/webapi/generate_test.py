@@ -118,7 +118,7 @@ def main(argv):
     check(max(len(t.interfaces), len(t.handlers), max(f[3] for f in t.functions)) < 256, "the places fit a u8")
     # The notices of the files that it is made from are quoted as they are, in the comments of its head.
     code = "".join(line for line in text.splitlines(True) if not line.startswith("//"))
-    check(code.isascii() and '"alert"' not in code, "the text is ASCII and names nothing outside the profile")
+    check(code.isascii() and '"WebSocket"' not in code, "the text is ASCII and names nothing outside the profile")
     if FAILURES:
         sys.stderr.write(f"generate_test.py: {len(FAILURES)} failed\n")
         sys.exit(1)
