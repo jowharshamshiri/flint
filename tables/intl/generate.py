@@ -1,9 +1,10 @@
 """Writes crates/flint/resources/intl.dat, what flint has of time zones and languages, from deps.lock's Time Zone Database and CLDR.
 
-    generate.py languages.txt ZONES TZDATA cldr-json.zip LANGUAGES > crates/flint/resources/intl.dat
+    generate.py languages.txt ZONES TZDATA cldr-json.zip LANGUAGES ORDERS > crates/flint/resources/intl.dat
 
-ZONES is the folder that zones.sh makes, TZDATA the archive that it makes it from, and LANGUAGES the tar that
-languages.py makes from CLDR by the can polyglot's own program: a file for each language, and `shared`. //tables/intl:intl_data_test makes the file anew and compares it with the one in the tree.
+ZONES is the folder that zones.sh makes, TZDATA the archive that it makes it from, and LANGUAGES and ORDERS the
+tars that languages.py makes from CLDR by the own programs of the cans polyglot, a file for each language and `shared`, and collate, `root` and a file
+for each order that differs from it. //tables/intl:intl_data_test makes the file anew and compares it with the one in the tree.
 
 The file has records, each with a name; crates/wire/src/records.rt reads it. Every number has 4 bytes, the lowest first:
 
@@ -21,6 +22,7 @@ The file has records, each with a name; crates/wire/src/records.rt reads it. Eve
 | `calendars` | the calendars in use in each region that has others than the Gregorian, the first the one that is used most, a line each: `JP gregory japanese` |
 | `language/NAME` | the texts of a language, and as `language/shared` what all languages have in common, in the form of the can polyglot |
 | `links` | the names of time zones that are others' (ECMA-402 §6.5.1), a line each with the name that is its own: `Asia/Calcutta Asia/Kolkata` |
+| `order/NAME` | the order of a language that is not the root's, as `order/da`, and with its kind `order/de-phonebk` and, for search, `order/da-search`; and as `order/root` that of all others, in the form of the can collate |
 | `places` | the time zones of each country by their own names, sorted, a line each: `NZ Pacific/Auckland Pacific/Chatham` |
 | `scripts` | `rtl` with the scripts that are written from right to left, and `ltr` with those from left to right, a line each |
 | `weeks` | the first day of the week of each region and the days of its weekend, from Monday, 1, to Sunday, 7, a line each: `EG 6 56`. The line of `001` is for the others |
@@ -145,6 +147,17 @@ def texts(archive, languages):
     return {"language/" + name: content for name, content in found.items()}
 
 
+def orders(archive, languages):
+    with tarfile.open(archive) as source:
+        found = {os.path.basename(member.name): source.extractfile(member).read() for member in source if member.isfile()}
+    for name in found:
+        if name not in ("root", "und-search") and name.split("-")[0] not in languages:
+            sys.exit(f"{archive} has an order {name}, which is of no language of languages.txt")
+    if "root" not in found:
+        sys.exit(f"{archive} has no order of the root")
+    return {"order/" + name: content for name, content in found.items()}
+
+
 def zones(folder):
     found = {}
     for parent, _, names in os.walk(folder):
@@ -161,11 +174,12 @@ def zones(folder):
 
 
 def main():
-    languages_file, zones_folder, tzdata, cldr, polyglot = sys.argv[1:]
+    languages_file, zones_folder, tzdata, cldr, polyglot, collate = sys.argv[1:]
     with open(languages_file, encoding="ascii") as file:
         languages = file.read().split()
     records = {name.encode("ascii"): content for name, content in zones(zones_folder).items()}
     records |= {name.encode("ascii"): content for name, content in texts(polyglot, languages).items()}
+    records |= {name.encode("ascii"): content for name, content in orders(collate, languages).items()}
     records[b"locales"] = locales(languages, cldr)
     records[b"calendars"] = calendars(cldr)
     records[b"links"] = links(tzdata)
