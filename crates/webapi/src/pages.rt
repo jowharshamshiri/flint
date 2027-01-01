@@ -12,6 +12,7 @@ use crate::packed;
 use crate::realm::FOREIGN;
 use crate::reflect::base_url;
 use crate::text as units;
+use crate::sandbox;
 use crate::things;
 use crate::window::{Severity, Window, text};
 use flint_js::agent::{Abrupt, Agent, Completion};
@@ -44,6 +45,8 @@ pub struct Pages {
     /// Those that it may speak to, and those that were opened since it was told.
     mates: Vec<Mate>,
     fresh: Vec<u32>,
+    /// Those that documents here opened, each with the realm of its document.
+    made: Vec<(u32, u32)>,
     /// Those that it closed, which are on their way to their end.
     closing: Vec<u32>,
     /// What stands for each window in the documents here, by the realm of the one that has it: the window's, and its location's.
@@ -56,7 +59,7 @@ pub struct Pages {
 
 impl Pages {
     pub fn new() -> Pages {
-        Pages { number: 0, opener: None, mates: Vec::new(), fresh: Vec::new(), closing: Vec::new(), stands: HashMap::new(), words: Vec::new(), sent: 0, bytes: 0 }
+        Pages { number: 0, opener: None, mates: Vec::new(), fresh: Vec::new(), made: Vec::new(), closing: Vec::new(), stands: HashMap::new(), words: Vec::new(), sent: 0, bytes: 0 }
     }
 
     pub fn trace(&self, out: &mut Vec<Value>) {
@@ -94,6 +97,7 @@ impl Pages {
     /// The document of `realm` is gone, and what stood for windows there.
     pub fn discard(&mut self, realm: u32) {
         self.stands.retain(|known, _| known.0 != realm);
+        self.made.retain(|made| made.1 != realm);
     }
 
     /// What is to be said since this was asked last.
@@ -261,7 +265,7 @@ fn call_entered(agent: &mut Agent<Window>, function: Value, arguments: &[Value],
             agent.string(&units::units(&url))?
         }
         CLOSE => {
-            if !agent.host.pages.is_closed(page) && page != 0 {
+            if !agent.host.pages.is_closed(page) && page != 0 && may_steer(&mut agent.host, page) {
                 agent.host.pages.closing.push(page);
                 agent.host.pages.say(FromPage::Close(page));
             }
@@ -321,10 +325,23 @@ fn parsed(agent: &mut Agent<Window>, given: &[u16]) -> Completion<Url> {
     }
 }
 
+/// Whether the entered document may send another page elsewhere, or close it: one in a sandbox only what it opened (HTML §7.4.2.1, "allowed by
+/// sandboxing to navigate"). The console is told of a refusal.
+fn may_steer(host: &mut Window, page: u32) -> bool {
+    let may = host.page.sandbox == 0 || host.pages.made.contains(&(page, host.page.realm));
+    if !may {
+        host.log_error(b"A frame neither sends nor closes a window that it did not open: it is in a sandbox");
+    }
+    may
+}
+
 #[unconfined]
 fn go(agent: &mut Agent<Window>, page: u32, given: Value, replace: bool, budget: u32) -> Completion<()> {
     let given = things::scalar(agent, given, budget)?;
     let to = parsed(agent, &given)?;
+    if !may_steer(&mut agent.host, page) {
+        return Err(crossing::insecure(agent));
+    }
     let policy = agent.host.page.referrer_policy;
     if let Sent::To(goal) = goal(agent, &to, policy) {
         agent.host.pages.say(FromPage::Go { page, goal, replace });
@@ -435,6 +452,8 @@ fn ask(agent: &mut Agent<Window>, opening: &Opening) -> Option<Opened> {
     // The supervisor's list of pages that has it is on its way.
     if is_fresh {
         agent.host.pages.fresh.push(page);
+        let realm = agent.host.page.realm;
+        agent.host.pages.made.push((page, realm));
     }
     Some(Opened::Page(page))
 }
@@ -445,7 +464,8 @@ pub fn opened(agent: &mut Agent<Window>, to: Option<Goal>, name: &[u16], opener:
     let realm = agent.host.page.realm;
     let window = agent.host.window_number(realm).unwrap_or(0);
     let name = units::utf8(name);
-    let name = if name.len() > MAX_NAME { Vec::new() } else { name };
+    // One in a sandbox finds no window by a name: it may send none elsewhere that it did not open.
+    let name = if name.len() > MAX_NAME || agent.host.page.sandbox != 0 { Vec::new() } else { name };
     // What the user did is of the document that he did it in, and of those that it counts for; the supervisor knows of the page alone.
     let is_new = agent.host.elapsed().map_or(false, |now| activation::counts(agent.host.page.activated, now));
     if !is_new && (name.len() == 0 || !opener) {
@@ -488,9 +508,16 @@ fn open(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completi
     let found = if is_around || !wanted.noopener { frames::chosen(agent, &target) } else { None };
     if let Some(realm) = found {
         if let Some(to) = to {
+            let asker = messages::caller(agent);
+            if !sandbox::may_send(agent, asker, realm)? {
+                return Err(crossing::insecure(agent));
+            }
             frames::send(agent, realm, to, budget)?;
         }
         return Ok(if wanted.noopener { Value::Null } else { agent.host.local(realm).map_or(Value::Null, |local| local.this) });
+    }
+    if !sandbox::may_open(&mut agent.host) {
+        return Ok(Value::Null);
     }
     let policy = if wanted.noreferrer { Policy::NoReferrer } else { agent.host.page.referrer_policy };
     let to = match &to {
@@ -531,7 +558,8 @@ pub fn member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u
         WINDOW_CLOSE => {
             // The session's own page is closed by its session, and a frame by nobody.
             let number = agent.host.pages.number;
-            if is_top && number != 0 {
+            let (asker, own) = (messages::caller(agent), agent.host.page.realm);
+            if is_top && number != 0 && sandbox::may_send(agent, asker, own)? {
                 agent.host.pages.say(FromPage::Close(number));
             }
             Value::Undefined
@@ -572,6 +600,8 @@ pub fn told(agent: &mut Agent<Window>, told: ToPage) -> Completion<()> {
             let pages = &mut agent.host.pages;
             pages.fresh.retain(|page| !mates.iter().any(|mate| mate.page == *page));
             pages.closing.retain(|page| mates.iter().any(|mate| mate.page == *page));
+            let fresh = pages.fresh.clone();
+            pages.made.retain(|made| fresh.contains(&made.0) || mates.iter().any(|mate| mate.page == made.0));
             pages.mates = mates;
             Ok(())
         }

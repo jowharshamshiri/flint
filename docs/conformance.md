@@ -1017,13 +1017,14 @@ out, and a change of it counts for the next document. The console says what is r
 | `allow-scripts` | Scripts, `autofocus` and the refresh of a `meta` element | None of them |
 | `allow-forms` | The submission of forms | None, by a button or by script |
 | `allow-modals` | `alert`, `confirm` and `prompt`, and the question of `beforeunload` | They return as if dismissed, and nobody is asked |
+| `allow-popups` with `allow-popups-to-escape-sandbox` | To open windows, by `window.open`, a link or a form | None is opened, `window.open` gives null, and a link or a form does nothing. With `allow-popups` alone the window would have the frame's sandbox, which flint cannot give another page: none is opened then either |
 | `allow-top-navigation` | To send the page elsewhere: by its `location`, by a link or a form, or through the history | A `SecurityError` of `location`; the others do nothing |
 | `allow-top-navigation-by-user-activation` | The same for five seconds after the user pressed a key or a button in the document, in one in it, or in one of its origin around it | The same |
 
-A document in a sandbox sends the documents in it and around it elsewhere, but for the page's own, and none beside it. None in a sandbox sets
+A document in a sandbox sends the documents in it and around it elsewhere, but for the page's own, and none beside it. Of other
+pages it sends and closes those that it opened, and finds none by its name. None in a sandbox sets
 `document.domain`. `allow-downloads`, `allow-pointer-lock`, `allow-orientation-lock`, `allow-presentation`, `allow-storage-access-by-user-activation` and
-`allow-top-navigation-to-custom-protocols` count for nothing: flint has none of what they allow. Nor do `allow-popups` and
-`allow-popups-to-escape-sandbox`, while a page opens no window.
+`allow-top-navigation-to-custom-protocols` count for nothing: flint has none of what they allow.
 
 A document that is shown without `allow-same-origin` still asks as the page's own where its user sends a document around it elsewhere, by a link or by a
 form with `allow-forms`: the request has the page's origin in `Origin` and its `SameSite` cookies. By the standard its `Origin` is `null`, and it
