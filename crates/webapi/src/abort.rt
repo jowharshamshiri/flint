@@ -1,0 +1,371 @@
+//! AbortController and AbortSignal as scripts see them (DOM Standard §3): what is to end when a signal is aborted, and the signals that
+//! depend on it.
+//!
+//! A signal is an event target, and its number among those is its own here. A controller has the number of its signal.
+
+use crate::collections::platform;
+use crate::events::{self, Events};
+use crate::exception;
+use crate::frames;
+use crate::interfaces::*;
+use crate::net;
+use crate::nodes::forget_freed;
+use crate::realm::{ABORT_TIMEOUT, Interfaces};
+use crate::event_loop::Handler;
+use crate::window::Window;
+use flint_js::agent::{Abrupt, Agent, Completion};
+use flint_js::builtin::Builtin;
+use flint_js::builtins::argument;
+use flint_js::heap::Roots;
+use flint_js::number::integer_or_infinity;
+use flint_js::value::{Ref, Value, is_finite, to_i64_exact};
+use nest::events::Target;
+use nest::node::Dom;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// The largest integer that a double has along with all below it, which is the most that [EnforceRange] lets by.
+const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// What a signal ends as it is aborted.
+#[derive(Clone, Copy)]
+pub enum Step {
+    /// The listener of this id at a target is removed.
+    Listener(Target, u64),
+    /// fetch()'s promise, or what it gave a script to read, is rejected: the fetch of this number, of the document of a realm.
+    Fetch(u32, u64),
+}
+
+#[derive(Drop)]
+struct Signal {
+    object: Ref,
+    controller: Option<Ref>,
+    /// Why it was aborted, once it is.
+    reason: Option<Value>,
+    /// It is one of `AbortSignal.any`, or of a Request: it is aborted with its sources.
+    dependent: bool,
+    sources: Vec<u64>,
+    dependents: Vec<u64>,
+    steps: Vec<Step>,
+}
+
+/// The signals of a page and its frames.
+#[derive(Drop)]
+pub struct Signals {
+    entries: HashMap<u64, Signal>,
+}
+
+impl Signals {
+    pub fn new() -> Signals {
+        Signals { entries: HashMap::new() }
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Forgets the signal whose object a collection freed: another may have its number next.
+    pub fn forget(&mut self, number: u64) {
+        let Some(gone) = self.entries.remove(&number) else { return };
+        for source in &gone.sources {
+            if let Some(signal) = self.entries.get_mut(source) {
+                signal.dependents.retain(|one| *one != number);
+            }
+        }
+        for dependent in &gone.dependents {
+            if let Some(signal) = self.entries.get_mut(dependent) {
+                signal.sources.retain(|one| *one != number);
+            }
+        }
+    }
+
+    /// Forgets the controller whose object a collection freed.
+    pub fn forget_controller(&mut self, number: u64) {
+        if let Some(signal) = self.entries.get_mut(&number) {
+            signal.controller = None;
+        }
+    }
+
+    /// The collector's roots: a controller holds its signal, a signal its reason, and one that another depends on holds that while it has
+    /// something to end or to tell.
+    pub fn trace(&self, dom: &Dom, targets: &Events, out: &mut Roots) {
+        if self.entries.len() == 0 {
+            return;
+        }
+        let heard = if self.entries.values().any(|signal| signal.dependents.len() > 0) { targets.heard(dom) } else { Vec::new() };
+        for (_, signal) in &self.entries {
+            if let Some(controller) = signal.controller {
+                out.links.push((controller, Value::Object(signal.object)));
+            }
+            if let Some(reason) = signal.reason {
+                out.links.push((signal.object, reason));
+            }
+            for number in &signal.dependents {
+                if let Some(dependent) = self.entries.get(number) {
+                    if dependent.steps.len() > 0 || heard.contains(number) {
+                        out.links.push((signal.object, Value::Object(dependent.object)));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The number of the signal that a value is; None for any other value.
+#[unconfined]
+pub fn signal_of(agent: &Agent<Window>, value: Value) -> Option<u64> {
+    let (class, number) = platform(agent, value)?;
+    if class == I_ABORT_SIGNAL as u32 { Some(number) } else { None }
+}
+
+/// An `AbortSignal` argument or member.
+#[unconfined]
+pub fn signal_argument(agent: &mut Agent<Window>, value: Value) -> Completion<u64> {
+    match signal_of(agent, value) {
+        Some(number) => Ok(number),
+        None => Err(agent.type_error(b"The signal is not an AbortSignal")),
+    }
+}
+
+/// Why a signal was aborted; None while it is not.
+pub fn reason_of(host: &Window, number: u64) -> Option<Value> {
+    host.signals.entries.get(&number)?.reason
+}
+
+/// Has a signal do a step as it is aborted, which it is not yet.
+pub fn on_abort(host: &mut Window, number: u64, step: Step) {
+    if let Some(signal) = host.signals.entries.get_mut(&number) {
+        signal.steps.push(step);
+    }
+}
+
+/// A new signal of the entered document: its number and its object.
+#[unconfined]
+fn create(agent: &mut Agent<Window>) -> Completion<(u64, Value)> {
+    forget_freed(agent)?;
+    let number = agent.host.targets.new_target();
+    let made = Interfaces::own_object(agent, I_ABORT_SIGNAL, number)?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    agent.host.targets.set_target(number, object);
+    agent.host.signals.entries.insert(number, Signal { object, controller: None, reason: None, dependent: false, sources: Vec::new(), dependents: Vec::new(), steps: Vec::new() });
+    Ok((number, made))
+}
+
+/// A DOMException of this name, as a value.
+#[unconfined]
+fn error(agent: &mut Agent<Window>, name: &[u8], message: &[u8]) -> Completion<Value> {
+    match exception::throw(agent, name, message) {
+        Abrupt::Throw(error) => Ok(error),
+        abrupt => Err(abrupt),
+    }
+}
+
+/// The reason that a script gave, or an AbortError for none.
+#[unconfined]
+fn reason(agent: &mut Agent<Window>, given: Value) -> Completion<Value> {
+    if given == Value::Undefined { error(agent, b"AbortError", b"The signal was aborted without a reason") } else { Ok(given) }
+}
+
+/// "Create a dependent abort signal" (§3.2): one that is aborted once any of `from` is, or is already.
+#[unconfined]
+pub fn dependent(agent: &mut Agent<Window>, from: &[u64]) -> Completion<Value> {
+    let (number, made) = create(agent)?;
+    for &source in from {
+        if let Some(reason) = reason_of(&agent.host, source) {
+            if let Some(signal) = agent.host.signals.entries.get_mut(&number) {
+                signal.reason = Some(reason);
+            }
+            return Ok(made);
+        }
+    }
+    let mut sources: Vec<u64> = Vec::new();
+    for &given in from {
+        // One that depends on others stands for those.
+        let of: Vec<u64> = match agent.host.signals.entries.get(&given) {
+            Some(signal) => if signal.dependent { signal.sources.clone() } else { vec![given] },
+            None => return Err(Abrupt::Defect),
+        };
+        for &source in &of {
+            if !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+    }
+    for source in &sources {
+        if let Some(signal) = agent.host.signals.entries.get_mut(source) {
+            signal.dependents.push(number);
+        }
+    }
+    if let Some(signal) = agent.host.signals.entries.get_mut(&number) {
+        signal.dependent = true;
+        signal.sources = sources;
+    }
+    Ok(made)
+}
+
+/// "Signal abort" (§3.2): the signal and those that depend on it are aborted, and then each does its steps and tells its listeners.
+#[unconfined]
+fn abort(agent: &mut Agent<Window>, number: u64, given: Value, budget: u32) -> Completion<()> {
+    if agent.host.signals.entries.get(&number).map_or(true, |signal| signal.reason.is_some()) {
+        return Ok(());
+    }
+    let base = agent.roots.len();
+    agent.roots.push(given);
+    let done = abort_steps(agent, number, given, budget);
+    agent.roots.truncate(base);
+    done
+}
+
+#[unconfined]
+fn abort_steps(agent: &mut Agent<Window>, number: u64, given: Value, budget: u32) -> Completion<()> {
+    let why = reason(agent, given)?;
+    agent.roots.push(why);
+    let mut aborted: Vec<u64> = vec![number];
+    if let Some(signal) = agent.host.signals.entries.get(&number) {
+        aborted.extend_from_slice(&signal.dependents);
+    }
+    let mut ending: Vec<(u64, Vec<Step>)> = Vec::new();
+    for &one in &aborted {
+        if let Some(signal) = agent.host.signals.entries.get_mut(&one) {
+            if signal.reason.is_none() {
+                signal.reason = Some(why);
+                ending.push((one, std::mem::replace(&mut signal.steps, Vec::new())));
+                // Its number stays its own while its object is held.
+                agent.roots.push(Value::Object(signal.object));
+            }
+        }
+    }
+    for (one, steps) in &ending {
+        for &step in steps {
+            match step {
+                Step::Listener(target, id) => agent.host.nodes.dom.remove_listener_by_id(target, id),
+                Step::Fetch(realm, id) => {
+                    if agent.host.local(realm).is_some() {
+                        let before = frames::enter(agent, realm)?;
+                        let ended = net::abort(agent, id, why);
+                        frames::leave(agent, before)?;
+                        ended?;
+                    }
+                }
+            }
+        }
+        events::fire(agent, Target::Host(*one), None, b"abort", I_EVENT, (false, false), &[], budget)?;
+    }
+    Ok(())
+}
+
+/// The time of `AbortSignal.timeout` has come for the signal that is given.
+#[unconfined]
+pub fn time_out(agent: &mut Agent<Window>, signal: Value, budget: u32) -> Completion<()> {
+    let Some(number) = signal_of(agent, signal) else { return Err(Abrupt::Defect) };
+    let why = error(agent, b"TimeoutError", b"The signal timed out")?;
+    abort(agent, number, why, budget)
+}
+
+/// `AbortSignal.timeout(milliseconds)`.
+#[unconfined]
+fn timeout(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Value> {
+    let number = agent.to_number(given, budget)?;
+    let wait = if is_finite(number) { to_i64_exact(integer_or_infinity(number)) } else { None };
+    let wait = match wait {
+        Some(wait) => if wait >= 0 && wait <= MAX_SAFE_INTEGER { Some(wait) } else { None },
+        None => None,
+    };
+    let Some(wait) = wait else { return Err(agent.type_error(b"The time is no whole number of milliseconds")) };
+    let (_, made) = create(agent)?;
+    if !agent.host.page.active {
+        return Ok(made);
+    }
+    agent.roots.push(made);
+    let callback = agent.builtin_function(Builtin::Host(ABORT_TIMEOUT), &[made], 0, b"");
+    agent.roots.pop();
+    let now = agent.host.elapsed()?;
+    let handler = Handler { callback: callback?, arguments: Vec::new(), script: agent.active_referrer() };
+    // No page lives as long as the longest time that a timer has.
+    let wait = i32::try_from(wait).unwrap_or(i32::MAX);
+    match agent.host.events.set_timer(agent.host.page.realm, handler, wait, false, now) {
+        Ok(_) => Ok(made),
+        Err(_) => Err(exception::quota_exceeded(agent, b"The page has 256 pending timers, the most it may have")),
+    }
+}
+
+/// `AbortSignal.any(signals)`.
+#[unconfined]
+fn any(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Value> {
+    if !given.is_object() {
+        return Err(agent.type_error(b"The signals are no list"));
+    }
+    let values = agent.iterable_to_list(given, budget)?;
+    let base = agent.roots.len();
+    agent.roots.extend_from_slice(&values);
+    let mut from: Vec<u64> = Vec::new();
+    for &value in &values {
+        match signal_argument(agent, value) {
+            Ok(number) => from.push(number),
+            Err(abrupt) => {
+                agent.roots.truncate(base);
+                return Err(abrupt);
+            }
+        }
+    }
+    let made = dependent(agent, &from);
+    agent.roots.truncate(base);
+    made
+}
+
+/// `new AbortController()`.
+#[unconfined]
+fn new_controller(agent: &mut Agent<Window>, new_target: Value, budget: u32) -> Completion<Value> {
+    let given = events::member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.page.interfaces.prototype(I_ABORT_CONTROLLER) };
+    let (number, signal) = create(agent)?;
+    agent.roots.push(signal);
+    let made = Interfaces::create(agent, I_ABORT_CONTROLLER, number, prototype, &[]);
+    agent.roots.pop();
+    let made = made?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    if let Some(signal) = agent.host.signals.entries.get_mut(&number) {
+        signal.controller = Some(object);
+    }
+    Ok(made)
+}
+
+/// The members of AbortController and AbortSignal; None if `id` is of another interface.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    let first = argument(arguments, 0);
+    match id {
+        NEW_ABORT_CONTROLLER => return Ok(Some(new_controller(agent, new_target, budget)?)),
+        STATIC_ABORT_SIGNAL_ABORT => {
+            let why = reason(agent, first)?;
+            agent.roots.push(why);
+            let made = create(agent);
+            agent.roots.pop();
+            let (number, made) = made?;
+            if let Some(signal) = agent.host.signals.entries.get_mut(&number) {
+                signal.reason = Some(why);
+            }
+            return Ok(Some(made));
+        }
+        STATIC_ABORT_SIGNAL_TIMEOUT => return Ok(Some(timeout(agent, first, budget)?)),
+        STATIC_ABORT_SIGNAL_ANY => return Ok(Some(any(agent, first, budget)?)),
+        ABORT_CONTROLLER_SIGNAL | ABORT_CONTROLLER_ABORT | ABORT_SIGNAL_ABORTED | ABORT_SIGNAL_REASON | ABORT_SIGNAL_THROW_IF_ABORTED => {}
+        _ => return Ok(None),
+    }
+    let Some((_, number)) = platform(agent, this) else { return Err(Abrupt::Defect) };
+    if id == ABORT_CONTROLLER_ABORT {
+        abort(agent, number, first, budget)?;
+        return Ok(Some(Value::Undefined));
+    }
+    let Some(signal) = agent.host.signals.entries.get(&number) else { return Err(Abrupt::Defect) };
+    Ok(Some(match id {
+        ABORT_CONTROLLER_SIGNAL => Value::Object(signal.object),
+        ABORT_SIGNAL_ABORTED => Value::Boolean(signal.reason.is_some()),
+        ABORT_SIGNAL_REASON => signal.reason.unwrap_or(Value::Undefined),
+        _ => match signal.reason {
+            Some(reason) => return Err(Abrupt::Throw(reason)),
+            None => Value::Undefined,
+        },
+    }))
+}

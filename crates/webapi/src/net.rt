@@ -4,6 +4,7 @@
 //! goes on when the host gives the outcome; its end is a task of the page's own, however it came, so that no fetch ends
 //! before the script that began it does.
 
+use crate::abort::{self, Step as AbortStep};
 use crate::blob::Blob;
 use crate::body::{self, Extracted, FormData, Init};
 use crate::collections;
@@ -89,6 +90,8 @@ pub struct RequestState {
     /// Its referrer is the page, which script sees as about:client.
     from_client: bool,
     keepalive: bool,
+    /// Its AbortSignal, once it has one: that of a request which none was given for is made as script asks for it.
+    pub signal: Value,
 }
 
 /// What a Response object is beside its response.
@@ -97,6 +100,10 @@ pub struct ResponseState {
     pub response: Response,
     pub headers: u64,
     pub used: bool,
+    /// The fetch that it is of, 0 for none.
+    pub fetch: u64,
+    /// Why its body cannot be read any more: the signal of its fetch was aborted.
+    pub aborted: Option<Value>,
 }
 
 /// What a fetch is for.
@@ -215,12 +222,14 @@ pub struct Net {
 }
 
 impl Net {
-    pub fn new(generation: u64) -> Net {
+    /// The fetches of the document whose realm this is: their numbers are none of another document's.
+    pub fn new(generation: u64, realm: u32) -> Net {
+        let first = (realm as u64) << 40;
         Net {
             fetches: HashMap::new(),
-            next: 1,
+            next: first.saturating_add(1),
             made: 0,
-            next_handed: FIRST_HANDED,
+            next_handed: first.saturating_add(FIRST_HANDED),
             preloads: Vec::new(),
             exchanges: Vec::new(),
             open: Vec::new(),
@@ -801,6 +810,34 @@ pub fn terminate(agent: &mut Agent<Window>, id: u64) {
     give_up(agent, Some(id));
 }
 
+/// The signal of a script's fetch was aborted (Fetch §5.6, "abort a fetch() call"): its promise is rejected, or what reads the body of its
+/// response, and nothing more of it comes.
+#[unconfined]
+pub fn abort(agent: &mut Agent<Window>, id: u64, reason: Value) -> Completion<()> {
+    let mut waiting: Vec<Value> = Vec::new();
+    if let Some(fetching) = agent.host.page.net.fetches.get(&id) {
+        if let Goal::Promise(promise) = fetching.goal {
+            waiting.push(promise);
+        }
+        for reader in &fetching.readers {
+            waiting.push(reader.promise);
+        }
+        terminate(agent, id);
+    }
+    agent.host.things.abort(id, reason);
+    let base = agent.roots.len();
+    agent.roots.extend_from_slice(&waiting);
+    for &promise in &waiting {
+        let settled = agent.settle(promise, reason, true);
+        if settled.is_err() {
+            agent.roots.truncate(base);
+            return settled;
+        }
+    }
+    agent.roots.truncate(base);
+    Ok(())
+}
+
 /// Gives up the exchanges that the line is making for this fetch, or for every one.
 #[unconfined]
 fn give_up(agent: &mut Agent<Window>, of: Option<u64>) {
@@ -1035,7 +1072,7 @@ pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
         Goal::Body => Err(Abrupt::Defect),
         Goal::Promise(promise) => {
             agent.roots.push(promise);
-            let settled = settle(agent, promise, response);
+            let settled = settle(agent, promise, response, id);
             agent.roots.pop();
             settled
         }
@@ -1073,7 +1110,7 @@ fn response_came(agent: &mut Agent<Window>, id: u64, given: Response, budget: u3
             fetching.goal = Goal::Body;
             response.arriving = Some(id);
             agent.roots.push(promise);
-            let settled = settle(agent, promise, response);
+            let settled = settle(agent, promise, response, id);
             agent.roots.pop();
             settled
         }
@@ -1181,14 +1218,14 @@ fn broken(agent: &mut Agent<Window>) -> Abrupt {
     agent.type_error(b"The network failed before the body had come whole")
 }
 
-/// Settles fetch()'s promise: a TypeError for a network error, or the Response.
+/// Settles the promise of the fetch of this number: a TypeError for a network error, or the Response.
 #[unconfined]
-fn settle(agent: &mut Agent<Window>, promise: Value, response: Response) -> Completion<()> {
+fn settle(agent: &mut Agent<Window>, promise: Value, response: Response, fetch: u64) -> Completion<()> {
     if let Some(failure) = response.failure {
         let Abrupt::Throw(error) = agent.type_error(failure.message()) else { return Err(Abrupt::Heap) };
         return agent.settle(promise, error, true);
     }
-    let object = response_object(agent, response, Guard::Immutable, None)?;
+    let object = response_object(agent, response, Guard::Immutable, None, fetch)?;
     agent.settle(promise, object, false)
 }
 
@@ -1248,9 +1285,11 @@ enum Reading {
 /// "Consume body" (§5.3): a promise of it. A body that was read is not read again.
 #[unconfined]
 fn consume(agent: &mut Agent<Window>, handle: u64, reading: Reading, budget: u32) -> Completion<Value> {
+    let mut aborted: Option<Value> = None;
     let (given, headers, used, arriving, is_broken) = match agent.host.things.thing(handle) {
         Some(Thing::Request(state)) => (state.request.body.clone(), state.headers, state.used, None, false),
         Some(Thing::Response(state)) => {
+            aborted = state.aborted;
             let response = &state.response;
             let body = response.visible_body().cloned();
             let has_body = body.is_some();
@@ -1260,6 +1299,10 @@ fn consume(agent: &mut Agent<Window>, handle: u64, reading: Reading, budget: u32
     };
     if used {
         return Err(agent.type_error(b"The body was read already"));
+    }
+    if let Some(reason) = aborted {
+        agent.host.things.use_body(handle);
+        return Err(Abrupt::Throw(reason));
     }
     let bytes = match given {
         Some(bytes) => {
@@ -1336,14 +1379,14 @@ fn headers_object(agent: &mut Agent<Window>, list: Headers, guard: Guard) -> Com
 
 /// The object of a response, whose Headers have this guard.
 #[unconfined]
-fn response_object(agent: &mut Agent<Window>, response: Response, guard: Guard, prototype: Option<Value>) -> Completion<Value> {
+fn response_object(agent: &mut Agent<Window>, response: Response, guard: Guard, prototype: Option<Value>, fetch: u64) -> Completion<Value> {
     let (handle, headers) = headers_object(agent, response.visible_headers(), guard)?;
     agent.roots.push(headers);
     let above = match prototype {
         Some(given) => given,
         None => agent.host.page.interfaces.prototype(I_RESPONSE),
     };
-    let made = add(agent, I_RESPONSE as u32, above, Thing::Response(ResponseState { response, headers: handle, used: false }), headers);
+    let made = add(agent, I_RESPONSE as u32, above, Thing::Response(ResponseState { response, headers: handle, used: false, fetch, aborted: None }), headers);
     agent.roots.pop();
     Ok(made?.1)
 }
@@ -1360,7 +1403,15 @@ fn request_object(agent: &mut Agent<Window>, state: RequestState, prototype: Opt
     };
     let mut held = state;
     held.headers = handle;
+    let base = agent.roots.len();
+    if let Some(number) = abort::signal_of(agent, held.signal) {
+        // Its own signal follows that which it was given, or that of the Request it is made from (§5.4).
+        agent.roots.push(held.signal);
+        held.signal = abort::dependent(agent, &[number])?;
+        agent.roots.push(held.signal);
+    }
     let made = add(agent, I_REQUEST as u32, above, Thing::Request(held), headers);
+    agent.roots.truncate(base);
     agent.roots.pop();
     Ok(made?.1)
 }
@@ -1446,9 +1497,11 @@ struct Given {
     redirect: Option<Vec<u8>>,
     referrer: Option<Vec<u8>>,
     referrer_policy: Option<Vec<u8>>,
+    /// An AbortSignal, or null for none.
+    signal: Value,
 }
 
-/// Reads a RequestInit; its body and headers are rooted until the caller lets go.
+/// Reads a RequestInit; its body, headers and signal are rooted until the caller lets go.
 #[unconfined]
 fn request_init(agent: &mut Agent<Window>, init: Value, budget: u32) -> Completion<Given> {
     let body = member_value(agent, init, b"body", budget)?;
@@ -1473,11 +1526,16 @@ fn request_init(agent: &mut Agent<Window>, init: Value, budget: u32) -> Completi
     let redirect = word(agent, init, b"redirect", budget)?;
     let referrer = word(agent, init, b"referrer", budget)?;
     let referrer_policy = word(agent, init, b"referrerPolicy", budget)?;
+    let signal = member_value(agent, init, b"signal", budget)?;
+    agent.roots.push(signal);
+    if !signal.is_nullish() {
+        abort::signal_argument(agent, signal)?;
+    }
     let window = member_value(agent, init, b"window", budget)?;
     if window != Value::Undefined && window != Value::Null {
         return Err(agent.type_error(b"A request's window can only be null"));
     }
-    Ok(Given { body, cache, credentials, headers, integrity, keepalive, method, mode, redirect, referrer, referrer_policy })
+    Ok(Given { body, cache, credentials, headers, integrity, keepalive, method, mode, redirect, referrer, referrer_policy, signal })
 }
 
 impl Given {
@@ -1485,7 +1543,7 @@ impl Given {
         self.body == Value::Undefined && self.cache.is_none() && self.credentials.is_none() && self.headers == Value::Undefined
             && self.integrity.is_none() && self.keepalive.is_none() && self.method.is_none() && self.mode.is_none()
             && self.redirect.is_none() && self.referrer.is_none()
-            && self.referrer_policy.is_none()
+            && self.referrer_policy.is_none() && self.signal == Value::Undefined
     }
 }
 
@@ -1531,7 +1589,7 @@ fn construct_request(agent: &mut Agent<Window>, arguments: &[Value], budget: u32
             request.blob = blob;
             request.mode = Mode::Cors;
             request.referrer = Referrer::Url(agent.host.page.source().clone());
-            RequestState { request, headers: 0, used: false, from_client: true, keepalive: false }
+            RequestState { request, headers: 0, used: false, from_client: true, keepalive: false, signal: Value::Undefined }
         }
     };
     let options = dictionary(agent, argument(arguments, 1))?;
@@ -1539,6 +1597,9 @@ fn construct_request(agent: &mut Agent<Window>, arguments: &[Value], budget: u32
     state.request.origin = origin.clone();
     state.request.destination = Destination::Empty;
     state.request.unsafe_request = true;
+    if given.signal != Value::Undefined {
+        state.signal = if given.signal == Value::Null { Value::Undefined } else { given.signal };
+    }
     if !given.is_empty() {
         if state.request.mode == Mode::Navigate {
             state.request.mode = Mode::SameOrigin;
@@ -1708,7 +1769,7 @@ fn make_response(agent: &mut Agent<Window>, id: u32, arguments: &[Value], new_ta
     let first = argument(arguments, 0);
     let second = argument(arguments, 1);
     match id {
-        STATIC_RESPONSE_ERROR => response_object(agent, Response::error(Failure::Network), Guard::Immutable, None),
+        STATIC_RESPONSE_ERROR => response_object(agent, Response::error(Failure::Network), Guard::Immutable, None, NO_FETCH),
         STATIC_RESPONSE_REDIRECT => {
             let written = units::utf8(&text(agent, first, budget)?);
             let status = if second == Value::Undefined { 302 } else { (to_uint32(agent.to_number(second, budget)?) % 0x1_0000) as u16 };
@@ -1723,20 +1784,20 @@ fn make_response(agent: &mut Agent<Window>, id: u32, arguments: &[Value], new_ta
             if let Err(why) = response.headers.append(b"Location", &url.to_string().into_bytes()) {
                 return Err(things::refused(agent, headers::Thrown::of(why)));
             }
-            response_object(agent, response, Guard::Immutable, None)
+            response_object(agent, response, Guard::Immutable, None, NO_FETCH)
         }
         STATIC_RESPONSE_JSON => {
             let written = agent.call_json(JsonFn::Stringify, &[first], budget)?;
             let Value::String(string) = written else { return Err(agent.type_error(b"The value has no JSON")) };
             let made = Extracted { bytes: units::utf8(&agent.text_units(string)?), kind: Some(b"application/json".to_vec()) };
             let response = new_response(agent, Some(made), second, budget)?;
-            response_object(agent, response, Guard::Response, None)
+            response_object(agent, response, Guard::Response, None, NO_FETCH)
         }
         _ => {
             let made = if first.is_nullish() { None } else { Some(extracted(agent, first, budget)?) };
             let response = new_response(agent, made, second, budget)?;
             let given = member_value(agent, new_target, b"prototype", budget)?;
-            response_object(agent, response, Guard::Response, if given.is_object() { Some(given) } else { None })
+            response_object(agent, response, Guard::Response, if given.is_object() { Some(given) } else { None }, NO_FETCH)
         }
     }
 }
@@ -1765,6 +1826,17 @@ fn destination_word(destination: Destination) -> &'static [u8] {
     }
 }
 
+/// A Request's AbortSignal: one that was given none has one that nothing aborts.
+#[unconfined]
+fn signal_of_request(agent: &mut Agent<Window>, handle: u64, known: Value) -> Completion<Value> {
+    if known.is_object() {
+        return Ok(known);
+    }
+    let made = abort::dependent(agent, &[])?;
+    agent.host.things.set_signal(handle, made);
+    Ok(made)
+}
+
 /// The members of the Request `handle`, but those of Body.
 #[unconfined]
 fn request_member(agent: &mut Agent<Window>, id: u32, this: Value, handle: u64, holds: Value) -> Completion<Value> {
@@ -1772,6 +1844,7 @@ fn request_member(agent: &mut Agent<Window>, id: u32, this: Value, handle: u64, 
     let request = &state.request;
     let word: &[u8] = match id {
         REQUEST_HEADERS => return Ok(holds),
+        REQUEST_SIGNAL => return signal_of_request(agent, handle, state.signal),
         REQUEST_METHOD => return agent.ascii(request.method.name()),
         REQUEST_URL => return agent.string(&units::units(&request.url.to_string().into_bytes())),
         REQUEST_BODY_USED => return Ok(Value::Boolean(state.used)),
@@ -1860,9 +1933,12 @@ fn response_member(agent: &mut Agent<Window>, id: u32, handle: u64, holds: Value
                 Some(Thing::Headers(headers)) => (headers.list.clone(), headers.guard),
                 _ => return Err(Abrupt::Defect),
             };
-            let made = response_object(agent, state.response.clone(), guard, None)?;
+            let made = response_object(agent, state.response.clone(), guard, None, state.fetch)?;
             // The copy's Headers are a copy of these, which script may have changed.
             if let Some((_, copy)) = agent.platform_object(made) {
+                if let Some(reason) = state.aborted {
+                    agent.host.things.abort_one(copy, reason);
+                }
                 agent.host.things.set_headers_of(copy, list);
             }
             Ok(made)
@@ -1871,15 +1947,33 @@ fn response_member(agent: &mut Agent<Window>, id: u32, handle: u64, holds: Value
     }
 }
 
+/// `fetch` of a request (§5.6), which the request's signal may abort.
+#[unconfined]
+fn fetch(agent: &mut Agent<Window>, state: RequestState) -> Completion<Value> {
+    let signal = abort::signal_of(agent, state.signal);
+    agent.roots.push(state.signal);
+    let promise = agent.new_promise();
+    agent.roots.pop();
+    let promise = promise?;
+    if let Some(reason) = signal.and_then(|signal| abort::reason_of(&agent.host, signal)) {
+        agent.settle(promise, reason, true)?;
+        return Ok(promise);
+    }
+    let (realm, id) = (agent.host.page.realm, agent.host.page.net.next_number());
+    if let Some(signal) = signal {
+        abort::on_abort(&mut agent.host, signal, AbortStep::Fetch(realm, id));
+    }
+    begin(agent, state.request, Goal::Promise(promise))?;
+    Ok(promise)
+}
+
 /// fetch, and the constructors, static functions and members of Request and Response; None if `id` is another.
 #[unconfined]
 pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
     match id {
         WINDOW_FETCH => {
             let state = new_request(agent, arguments, budget)?;
-            let promise = agent.new_promise()?;
-            begin(agent, state.request, Goal::Promise(promise))?;
-            return Ok(Some(promise));
+            return Ok(Some(fetch(agent, state)?));
         }
         NEW_REQUEST => {
             let state = new_request(agent, arguments, budget)?;
