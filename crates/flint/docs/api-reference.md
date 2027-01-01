@@ -267,6 +267,7 @@ session's page.
 |---|---|---|
 | `page` | `page`, `generation`, `url`, `origin`, `secure`, `loaded`, `title`, `failed` | Before the first picture of a document, and as one of them changes. `failed` is null, or the [code](#errors) by which the page could not be loaded or ended; `url` is that page's then. Show that there is none, and not the last picture |
 | `cursor` | `page`, `shape` | The pointer has another shape: a name of CSS's `cursor` |
+| `caret` | `page`, `at`: `x`, `y`, `width` and `height` in CSS pixels, or null | The place where the next letter goes is another: the insertion point, or the end of what is selected. Null where no field takes one, as at the start of each document. An input method shows its window there |
 | `float` | `page`, `at`: `x` and `y` in CSS pixels, or null | Something lies over the page at this place, such as an open list, whose picture follows; or nothing does any more |
 | `unused` | `page`, `number`, `event` | A key went down, by this event of this input, and neither script nor the page did anything with it. The host may take it for a shortcut of its own |
 | `leave` | `page`, `back` | Tab went past the last thing in the page, or before the first. Move the focus to what the host has there, and say so by `focus` |
