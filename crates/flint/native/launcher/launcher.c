@@ -38,8 +38,8 @@
 // the system calls of their allowlists, answer the denied calls below with EPERM so that a program sees the
 // refusal, and kill the process for any other call (§12 S01).
 //
-// It looks at the memory that they have in use together, sooner the less room is left, and ends the page when that passes the session's
-// budget (§11): the supervisor learns why when it has the generation ended.
+// It looks at the memory that they have in use together, sooner the less room is left, and when that passes the session's budget
+// (§11) ends the largest of the pages that were opened, and the session's own last: the supervisor learns why when it has the generation ended.
 //
 // Exit status: the supervisor's own (0, 2, 3 or 4, §8.1); 4 if the supervisor is killed by a signal, or the session is over its
 // budget without a page; 3 if the host has no AVX2 or a kernel before 6.8 (D02), the
@@ -589,6 +589,7 @@ struct child {
   bool over;     // the launcher ended it since the session's memory was over the budget
   enum role role;
   uint64_t generation;
+  uint64_t page;  // whom a worker or a codec helper works for: 0 is the session's own page, the others are those that pages opened
   int keep_in;   // the launcher's writer of w<generation>.in, until the supervisor has attached
   int keep_out;  // the launcher's reader of w<generation>.out, until then
   bool named;    // whether the FIFOs still have names
@@ -680,8 +681,8 @@ static void end_all_children(void) {
   for (int i = 0; i < MAX_CHILDREN; i++) end_child(&children[i]);
 }
 
-// Spawns a child of `role` (a worker or a helper) for `generation`; returns NULL with errno set if it cannot.
-static const char *spawn_child(uint64_t generation, enum role role) {
+// Spawns a child of `role` (a worker or a helper) for `generation`, which works for the page `of_page` unless it is the network helper; returns NULL with errno set if it cannot.
+static const char *spawn_child(uint64_t generation, enum role role, uint64_t of_page) {
   if (find(generation) != NULL) return "the generation already has a child";
   struct child *slot = NULL;
   for (int i = 0; i < MAX_CHILDREN && slot == NULL; i++) {
@@ -710,7 +711,7 @@ static const char *spawn_child(uint64_t generation, enum role role) {
     unlinkat(folder, in, 0);
     return "making the worker's output FIFO";
   }
-  *slot = (struct child){.pid = 0, .used = true, .role = role, .generation = generation, .keep_in = -1, .keep_out = -1, .named = true, .lines = page};
+  *slot = (struct child){.pid = 0, .used = true, .role = role, .generation = generation, .page = of_page, .keep_in = -1, .keep_out = -1, .named = true, .lines = page};
   // Readers first, so that the writers' opens do not wait: the child's standard input is a reader of .in. Until the
   // supervisor has opened its own end, the launcher holds a writer of .in, so that the child's first read waits for
   // the supervisor rather than finding no writer and the end of its input; and a reader of .out, so that the child's
@@ -811,6 +812,7 @@ struct control {
   enum op op;
   enum role role;  // for SPAWN
   uint64_t generation;
+  uint64_t page;  // for SPAWN of a worker or a codec helper
   char id[24];
   char generation_text[24];
 };
@@ -823,14 +825,15 @@ static bool parse_control(const char *frame, struct control *c) {
   if (!literal(&at, "\",\"generation\":\"")) return false;
   if (!counter(&at, &c->generation, c->generation_text, sizeof c->generation_text)) return false;
   if (!literal(&at, "\",\"payload\":{\"op\":\"")) return false;
-  if (literal(&at, "spawn\",\"role\":\"worker\"}}")) {
+  c->page = 0;
+  bool is_worker = literal(&at, "spawn\",\"role\":\"worker\",\"page\":");
+  if (is_worker || literal(&at, "spawn\",\"role\":\"codec\",\"page\":")) {
+    char digits[24];
     c->op = SPAWN;
-    c->role = WORKER;
+    c->role = is_worker ? WORKER : CODEC;
+    if (!counter(&at, &c->page, digits, sizeof digits) || !literal(&at, "}}")) return false;
   } else if (literal(&at, "spawn\",\"role\":\"network\"}}")) {
     c->role = NETWORK;
-    c->op = SPAWN;
-  } else if (literal(&at, "spawn\",\"role\":\"codec\"}}")) {
-    c->role = CODEC;
     c->op = SPAWN;
   } else if (literal(&at, "attached\"}}")) {
     c->op = ATTACHED;
@@ -882,7 +885,7 @@ static enum served serve_control(int from) {
   bool replied = false;
   switch (c.op) {
     case SPAWN: {
-      const char *failure = spawn_child(c.generation, c.role);
+      const char *failure = spawn_child(c.generation, c.role, c.page);
       char result[24] = "{}";
       if (failure == NULL && c.role == WORKER) snprintf(result, sizeof result, "{\"lines\":%d}", find(c.generation)->lines);
       replied = reply(&c, result, failure, failure == NULL ? 0 : errno);
@@ -938,23 +941,46 @@ static long session_in_use(void) {
 
 static _Noreturn void finish(int code);
 
-// Keeps the session within its budget: over it, the page ends, which is its worker and the codec helper that works for it alone; and
-// the session, if it is over the budget without them. Returns after how many milliseconds to look again.
+// The page to end next, by one of its children: of those that pages opened the one that has the most in use, its worker and its codec helper
+// together, and the session's own only where there is no other. NULL where no page has a child.
+static struct child *largest_page(void) {
+  struct child *found = NULL;
+  long most = -1;
+  for (int i = 0; i < MAX_CHILDREN; i++) {
+    struct child *c = &children[i];
+    if (c->pid == 0 || c->role == NETWORK) continue;
+    long sum = 0;
+    for (int j = 0; j < MAX_CHILDREN; j++) {
+      if (children[j].pid != 0 && children[j].role != NETWORK && children[j].page == c->page) sum += in_use(children[j].pid);
+    }
+    bool before = found == NULL || (found->page == 0 && c->page != 0) || (c->page != 0 && sum > most);
+    if (before) {
+      found = c;
+      most = sum;
+    }
+  }
+  return found;
+}
+
+// Keeps the session within its budget: over it, pages end one after the other, each with its worker and the codec helper that works for it
+// alone, until the rest is within; and the session, if it is over the budget without any. Returns after how many milliseconds to look again.
 static int keep_budget(void) {
   long used = session_in_use();
-  if (used > BUDGET_KIB) {
+  while (used > BUDGET_KIB) {
+    struct child *one = largest_page();
+    if (one == NULL) {
+      diagnose("FATAL", "the session's processes took more memory than it may have, without a page", 0);
+      finish(4);
+    }
+    uint64_t page = one->page;
     for (int i = 0; i < MAX_CHILDREN; i++) {
       struct child *c = &children[i];
-      if (c->pid != 0 && c->role != NETWORK) {
+      if (c->pid != 0 && c->role != NETWORK && c->page == page) {
         end_child(c);
         c->over = true;
       }
     }
     used = session_in_use();
-    if (used > BUDGET_KIB) {
-      diagnose("FATAL", "the session's processes took more memory than it may have, without a page", 0);
-      finish(4);
-    }
   }
   long pause = (BUDGET_KIB - used) / FILL_KIB_PER_MS;
   return pause < 1 ? 1 : (int)pause;

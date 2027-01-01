@@ -5,7 +5,7 @@
 #include "supervisor.h"
 
 __attribute__((force_align_arg_pointer)) void _start(void) {
-  control("{\"v\":1,\"kind\":\"request\",\"id\":\"1\",\"generation\":\"1\",\"payload\":{\"op\":\"spawn\",\"role\":\"worker\"}}");
+  control("{\"v\":1,\"kind\":\"request\",\"id\":\"1\",\"generation\":\"1\",\"payload\":{\"op\":\"spawn\",\"role\":\"worker\",\"page\":0}}");
   struct {
     long seconds, nanos;
   } half = {0, 500000000};
