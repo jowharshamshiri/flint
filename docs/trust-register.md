@@ -294,7 +294,7 @@ are proved to end as well as not to panic. Review of the adapter: it parses only
 supervisor's frames, reads no environment, reads only the bundled fonts (`resources/fonts`, deps.lock's Noto
 releases) and the bytes that jobs carry, and checks each input's size before it decodes it: at most 16 MiB of bytes
 and of decoded pixels or font (§11), 64 loaded fonts and 64 MiB of them, sizes up to 4096 px, glyph coverage up to
-4 MiB, runs and paragraphs up to 65536 code points.
+4 MiB, runs up to 65536 code points, and lines of text whose directions are asked for up to 262144.
 
 The helper links the pinned toolchain's static glibc 2.44, and its start-up before `main` makes the same calls as
 the network helper's: `brk`, `arch_prctl`, `set_tid_address`, `set_robust_list`, `rseq`, `getrandom` (twice),
