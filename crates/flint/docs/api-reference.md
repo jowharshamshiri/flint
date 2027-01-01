@@ -38,6 +38,8 @@ A JSON file of at most 64 KiB. A member that is not listed here is refused.
 | `maxParallelRequests` | How many requests the page may have open at once, 1 to 8 | 8 |
 | `events` | Whether flint writes [events](#events) unasked, `true` or `false` | `false` |
 | `caBundle` | A PEM file of the certificate authorities to trust in place of the packaged ones, at most 4 MiB. A relative path starts at the configuration's folder | the packaged public authorities |
+| `timeZone` | The time zone of the page's `Date`: a name of the IANA Time Zone Database, such as `Europe/Berlin`, in any case of letters. flint does not read the computer's | `UTC` |
+| `locale` | The language that the page prefers, which `navigator.language` and `Accept-Language` name: a language with a region, such as `fa-IR`, `de-AT` or `zh-TW`. The languages are Arabic, Chinese, Czech, Danish, Dutch, English, French, German, Hebrew, Hindi, Indonesian, Italian, Japanese, Korean, Persian, Polish, Portuguese, Russian, Spanish, Swedish, Thai, Turkish, Ukrainian and Vietnamese | `en-US` |
 
 ## The protocol
 

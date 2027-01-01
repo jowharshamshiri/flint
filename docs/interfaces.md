@@ -15,8 +15,8 @@ checked.
 | `flint_worker` | [proved](trust-register.md#what-proved-means) Rattle (`crates/flint/src/bin/flint_worker`) | child of `flint`, isolated | `flint`, when the supervisor asks (at start, and for each document) |
 | `flint_codec` | C over libpng, libjpeg-turbo, Little CMS, FreeType, HarfBuzz, FriBidi and woff2 (`crates/flint/native/codec`) | child of `flint`, isolated, with no network and only the bundled fonts | `flint`, when the supervisor asks |
 
-The five lie side by side in one folder. `flint` finds the others beside it, and its data in `resources/` there: the CA bundle and the bundled
-fonts in `resources/fonts`, as `crates/flint/resources/` has them (`runtime/package.bzl` assembles that layout). It
+The five lie side by side in one folder. `flint` finds the others beside it, and its data in `resources/` there: the CA bundle, the
+languages and time zones (`intl.dat`) and the bundled fonts in `resources/fonts`, as `crates/flint/resources/` has them (`runtime/package.bzl` assembles that layout). It
 passes the supervisor its own arguments, standard input, output and error, an empty environment, and:
 
 | Descriptor | What it is |
@@ -26,10 +26,11 @@ passes the supervisor its own arguments, standard input, output and error, an em
 | 5 | the launcher's private folder: a tmpfs reachable through no path, holding the children's FIFOs |
 | 6 | the packaged CA bundle (`resources/ca-bundle.pem`, deps.lock's `ca-bundle`), read only if the configuration names no `caBundle` |
 | 7 to 26 | the lines of four page workers, five for each: its requests to the network helper, which the supervisor reads, and their answers, which it writes; its jobs for the codec helper, and their answers, likewise; and its pictures and words for the host, which the supervisor reads |
-| 27, 28 | with `--view`, the host's stream and the one to it: the caller's descriptors 3 and 4, which the launcher sets to be read and written without waiting |
+| 27 | the packaged languages and time zones (`resources/intl.dat`, which `tables/intl` makes), whose first part the supervisor reads to check a configuration |
+| 28, 29 | with `--view`, the host's stream and the one to it: the caller's descriptors 3 and 4, which the launcher sets to be read and written without waiting |
 
 A worker or a helper gets its input FIFO as descriptor 0, its output FIFO as 1 and `/dev/null` as 2. A worker also gets the
-other ends of five lines that no other has as its descriptors 3 to 7, the last with `--view` alone. The launcher chooses them, and empties them before. They are pipes since the worker reads and writes them without waiting, which Linux does for a pipe and not for a FIFO.
+other ends of five lines that no other has as its descriptors 3 to 6 and, with `--view` alone, 8, and the languages and time zones as 7, which it reads at the places that the file's index names. The launcher chooses the lines, and empties them before. They are pipes since the worker reads and writes them without waiting, which Linux does for a pipe and not for a FIFO.
 Nothing else is open in a child.
 The codec helper's one argument is `/fonts`, the bundled fonts in its root.
 
@@ -312,13 +313,13 @@ the replies; `crates/flint/src/bin/flint_supervisor/child.rt` is the supervisor'
 | Payload | Reply result |
 |---|---|
 | `{"command":{"method":"viewport","params":{"width":W,"height":H}}}` | `{"width":W,"height":H}` |
-| `{"open":{"url","status","headers","start","cookies","stored","before","after","state","scroll","referrer","visit"}}` | `{}`: the page of the document that this response brings; `start` is its first bytes, at most 1024, which may say its encoding; `cookies` are its host's, `stored` the bytes that other origins store; `before` and `after` count the history's entries around the document's, `state` is the JSON of the state that its entry has, or null, and `scroll` how far that was scrolled, in 1/64 of a CSS pixel: the page is scrolled there once it has loaded, unless its `scrollRestoration` is `manual`; `referrer` is what the request said, or empty, and `visit` how the document is come to, `navigate`, `reload` or `back_forward` |
+| `{"open":{"url","status","headers","start","cookies","stored","before","after","state","scroll","referrer","visit","locale","timeZone"}}` | `{}`: the page of the document that this response brings; `start` is its first bytes, at most 1024, which may say its encoding; `cookies` are its host's, `stored` the bytes that other origins store; `before` and `after` count the history's entries around the document's, `state` is the JSON of the state that its entry has, or null, and `scroll` how far that was scrolled, in 1/64 of a CSS pixel: the page is scrolled there once it has loaded, unless its `scrollRestoration` is `manual`; `referrer` is what the request said, or empty, and `visit` how the document is come to, `navigate`, `reload` or `back_forward` |
 | `{"store":{"storage","entries","eof"}}` | `{}`: more of the origin's localStorage or sessionStorage, before the document |
 | `{"feed":{"bytes","eof"}}` | `{}`: more of the document |
 | `{"load":{"wait":"domcontentloaded"\|"load"}}` | `{}`, once the document has loaded so far; for `load` the page is laid out then, and one that cannot be is refused as a picture of it would be |
 | `{"command":{"method","params"}}` for a method of §8.2's that the page answers | the method's result; for `screenshot` its width and height, with the PNG streamed; for `console` what was written since it was asked last |
 | `{"command":{"method":"traverse","params":{"back":BOOL}}}` | `{}`: the page goes to the entry of its own document before or after the current one |
-| `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","dumpable","socket","openRoot"}`, each a system call's answer |
+| `{"selfTest":{}}` | `{"pid","parentPid","uid","noNewPrivs","dumpable","socket","openRoot","intl"}`, each a system call's answer, but `intl`, which is 1 if the worker can read the packaged time zones |
 
 A `cancel` frame gives up the request that waits, which is then answered with a failure; one that crossed the answer is ignored.
 
@@ -424,6 +425,7 @@ over a limit, and a glyph that a font's tables name and the font lacks is .notde
 | `input` | `events_of(list) -> Option<Vec<Event>>`, whole or not at all; `Event {act, modifiers}`, `Act`, `Key`, `Button`, `Command {named}`, `Step` |
 | `view` | the view's frames: `said(body) -> Option<Said>`, what a host says; `words(json)`; `Head {frame(pixels)}` and `picture(body)`, a part of a picture written and read; `parts(size)`, the rows that a large one is sent in; `show`, `hide` and `input`, what the worker is told; `Place {width, height, scale}`, its scale in 120ths |
 | `ipc` | `parse(&[u8]) -> Result<Frame, Violation>`; `Frame {kind, id, generation, payload(), member(name)}`; `Channel {request, cancel, receive, open_requests}` (a codec channel's requests are `renderJob`s and its replies `renderReply`s); `Role {Network, Worker, Codec}` (`may_send`, `request_kind`); `FrameKind`; `Event`; `control`, `launcher_reply`; `base64_length`; the budgets |
+| `records` | the index of `resources/intl.dat`: `head(&[u8]) -> Option<Head>`, `Index {read(&[u8]), find(name) -> Option<Place>, zone(name)`, a time zone's name as the Time Zone Database writes it, `has_locale(tag)}` |
 
 Its `#[test]` functions run with `rack test` in its folder ([rack.md](rack.md)); the process tests are in
 `tests/lifecycle` (one `sh_test` each for the command line, the configuration's rules, the envelope, T06's frame
@@ -618,7 +620,7 @@ the can unicoil's case mapping and normalization) and `js_date`. Identifiers and
 `Date.parse`, and `new Date(string)`, accept the Date Time String Format (§21.4.1.32) in all its forms and the forms
 that `Date.prototype.toString`, `toDateString` and `toUTCString` give, which ECMA-262 2026 §21.4.3.2 requires to read
 back; any other string is NaN. §21.4.3.2 lets an implementation fall back to heuristics or formats of its own, and
-Flint has none, so that a time value never depends on guessing. Local time is UTC.
+Flint has none, so that a time value never depends on guessing. Local time is that of the agent's `zone`, a time zone of the can `sundial`, or UTC without one.
 
 ### Modules
 

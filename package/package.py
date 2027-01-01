@@ -28,6 +28,7 @@ CARRIED = {
     "noto-sans": "resources/fonts", "noto-serif": "resources/fonts", "noto-sans-mono": "resources/fonts",
     "noto-sans-arabic": "resources/fonts", "noto-naskh-arabic": "resources/fonts", "noto-sans-hebrew": "resources/fonts",
     "noto-serif-hebrew": "resources/fonts", "ca-bundle": "resources/ca-bundle.pem",
+    "tzdata": "resources/intl.dat", "cldr-json": "resources/intl.dat",
     "public-suffix-list": "flint_supervisor and flint_worker", "rattle": "flint_supervisor and flint_worker",
     "c-toolchain": "GCC's runtime libraries (libgcc, libstdc++) in flint and the helpers, by the GCC Runtime Library Exception",
 }
