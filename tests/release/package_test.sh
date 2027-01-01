@@ -16,7 +16,7 @@ echo "PASS verified"
 
 tar --zstd -xf "$work/$name" -C "$work"
 cmp "$manifest" "$folder/manifest.json" || fail "the manifest beside the archive is another than the one in it"
-for file in flint{,_supervisor,_worker,_network,_codec} resources/ca-bundle.pem schemas/wire-v1.json examples/greeting.py \
+for file in flint{,_supervisor,_worker,_network,_codec} resources/ca-bundle.pem resources/intl.dat schemas/wire-v1.json examples/greeting.py \
   docs/{getting-started,embedding,api-reference,operator-guide,supported-profile}.md README.md LICENSE THIRD-PARTY-NOTICES.md sbom.spdx.json; do
   [ -f "$folder/$file" ] || fail "the package has no $file"
 done
