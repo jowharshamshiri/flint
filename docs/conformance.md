@@ -997,6 +997,10 @@ A document in a sandbox sends the documents in it and around it elsewhere, but f
 `allow-top-navigation-to-custom-protocols` count for nothing: flint has none of what they allow. Nor do `allow-popups` and
 `allow-popups-to-escape-sandbox`, while a page opens no window.
 
+A document that is shown without `allow-same-origin` still asks as the page's own where its user sends a document around it elsewhere, by a link or by a
+form with `allow-forms`: the request has the page's origin in `Origin` and its `SameSite` cookies. By the standard its `Origin` is `null`, and it
+comes from another site.
+
 An `Integrity-Policy` header has the scripts and style sheets of a document refused that are asked for without integrity metadata
 (Subresource Integrity §3.10); the reports that it and its report-only form ask for are not sent.
 
