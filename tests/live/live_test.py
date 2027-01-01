@@ -110,6 +110,29 @@ def field(name):
     check(at(5) is None, "and it is gone with the focus", at(5))
 
 
+def letters(name):
+    """A word of Persian before one of Latin, in a field from the left: where the insertion point is at each place, and what a selection over both covers."""
+    word, rest = "\u06af\u0646\u062c\u200c\u0647\u0627", " abc"
+    moves = [edit("moveStart")] + [edit("moveForward")] * len(word + rest)
+    select = edit("moveStart") + edit("moveForward") + edit("selectWordForward") + edit("selectForward") + edit("selectForward")
+    html = STYLE % "input { top: 10px; width: 300px; height: 30px; font: 20px/30px sans-serif }" + f"<meta charset=utf-8><input value='{word}{rest}'>"
+    seen = shown(name, html, [press(200, 25)] + moves + [select, edit("moveEnd") + [{"type": "text", "text": "\u06cc"}]])
+    at = [step[1].differs(step[2]) for step in seen[2:3 + len(word)]]
+    across = [place[0] for place in at if place]
+    # The word is read from the right, and its non-joiner has no width: the places go left. At its end the Latin text goes on, to the right of it.
+    check(len(across) == len(at) and across[:-1] == sorted(across[:-1], reverse=True) and len(set(across)) == len(word) - 1 and across[-2] > 10 and across[-1] == across[0],
+          "in a word from the right the insertion point goes left from letter to letter", across)
+    check(all(place[2] - place[0] == 1 and place[3] - place[1] >= 20 and 10 <= place[1] and place[3] <= 40 for place in at if place), "a pixel wide and within the field", at)
+    end = seen[3 + len(word)][1].differs(seen[3 + len(word)][2])
+    check(end and end[0] > across[0], "and then right, past the word, in Latin text", (end, across[0]))
+    lit = seen[3 + len(word + rest)][2].box(SELECTED)
+    check(lit and lit[0] <= 10 and lit[2] > across[0] + 5, "a selection from within the word into the Latin one covers both", lit)
+    gap = {seen[3 + len(word + rest)][2].at(x, 12) for x in range(across[1] + 1, across[0])}
+    check(SELECTED not in gap, "but not the first letter, which is between them", gap)
+    last = seen[4 + len(word + rest)]
+    check(last[1].differs(seen[0][1]) is not None and last[1].differs(last[2]) is not None, "a letter that is typed at the end is shown, with the insertion point", last[1].differs(seen[0][1]))
+
+
 def lines(name):
     seen = shown(name, STYLE % "textarea { top: 10px; width: 200px; height: 120px; resize: none }" + "<textarea>ab\n\n\ncd</textarea>",
                  [press(15, 20) + edit("moveStart") + edit("moveDown"), edit("moveDown"), edit("selectAll")])
@@ -255,7 +278,7 @@ def large(name):
         check(changed[2] * changed[3] < 40000, "a letter in a large page changes little", changed)
 
 
-CASES = {"changes": changes, "scales": scales, "large": large, "field": field, "lines": lines, "choices": choices, "closing": closing, "framed": framed, "long": long, "message": message, "fixed": fixed, "huge": huge, "cursors": cursors}
+CASES = {"changes": changes, "scales": scales, "large": large, "field": field, "letters": letters, "lines": lines, "choices": choices, "closing": closing, "framed": framed, "long": long, "message": message, "fixed": fixed, "huge": huge, "cursors": cursors}
 
 
 def main():
