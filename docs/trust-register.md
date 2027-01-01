@@ -116,6 +116,11 @@ gets no verdict, so what ships rests on none.
 | `@flint_supervisor`: `os::open_read`, `os::open_fifo` | `openat` | They open a file for reading, and a channel in the launcher's private folder |
 | `@flint_supervisor`: `os::read_file`, `os::read_packaged_ca` | `close`, `openat`, `read` | They read the configuration and the certificate authorities |
 | `@flint_supervisor`: `os::session_id` | `getrandom` | It makes the session's id |
+| `@flint_supervisor`: `events::impl-Events::flush` | `poll`, `write` | It writes the events that the program asked for, as far as there is room |
+| `@flint_supervisor`: `events::impl-Events::finish` | `clock_gettime`, `poll`, `write` | It writes the rest of an event's line that was begun, and waits for room until a deadline |
+| `@flint_supervisor`: `view::impl-View::flush` | `write` | It writes the page's pictures and words to the host that shows it, as far as there is room |
+| `@flint_supervisor`: `view::impl-View::hear` | `read` | It reads what that host says, its user's input among it |
+| `@flint_supervisor`: `view::impl-View::take` | `read` | It reads the pictures that the worker made for the host |
 | `@flint_supervisor`: `broker`, `child`, `hub` | `clock_gettime`, `close`, `openat`, `poll`, `read`, `write` | They open, use and close the channels to the launcher, the worker and the helpers |
 | `@flint_supervisor`: `serve` | `clock_gettime`, `close`, `getrandom`, `openat`, `poll`, `read`, `write` | It serves a session, with the calls of `os` and `hub` |
 | `@flint_supervisor`: `self_test` | `clock_gettime`, `close`, `openat`, `poll`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `read`, `socket`, `write` | `flint --self-test` tries what its sandbox has to refuse, and asks a worker of the same |
