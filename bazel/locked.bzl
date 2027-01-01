@@ -91,6 +91,25 @@ _FONT_BUILD = """
 exports_files(glob(["*/unhinted/ttf/*.ttf"]) + ["OFL.txt"], visibility = ["//visibility:public"])
 """
 
+_POLYGLOT_BUILD = """
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The program that writes the can polyglot's files of languages (deps.lock: polyglot-source), for tables/intl. It stops at anything in CLDR
+# that it does not expect, and is of no build of flint's.
+rattle_binary(
+    name = "make",
+    srcs = glob(["polyglot-source/conformance/make/src/**"]),
+    root = "polyglot-source/conformance/make/src/main.rt",
+    o3 = True,
+    proved = False,
+    visibility = ["//visibility:public"],
+    deps = [
+        "@polyglot//:polyglot",
+        "@rattle//library/std",
+    ],
+)
+"""
+
 def _locked_impl(mctx):
     lock = json.decode(mctx.read(Label("//:deps.lock")))
 
@@ -348,6 +367,15 @@ def _locked_impl(mctx):
         build_file_content = _TEST262_BUILD,
     )
 
+    polyglot = _entry(lock, "polyglot-source")
+    snapshot_members(
+        name = "polyglot-source",
+        url = polyglot["url"],
+        sha256 = polyglot["sha256"],
+        members = ["polyglot-source/conformance/make/src"],
+        build_file_content = _POLYGLOT_BUILD,
+    )
+
     # Single data files, each as @NAME//file:downloaded.
     for name in [
         "unicode-data",
@@ -356,6 +384,7 @@ def _locked_impl(mctx):
         "public-suffix-list",
         "tzdata",
         "tzcode",
+        "cldr-common",
         "cldr-json",
         "ca-bundle",
         "zlib",
