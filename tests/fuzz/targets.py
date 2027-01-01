@@ -7,6 +7,7 @@ body at a time, and gets each answer; it raises Fault where one does not hold.
 
 import base64
 import json
+import math
 import os
 import re
 import struct
@@ -853,7 +854,174 @@ class Ipc(Target):
                 broken("a channel gives %s where it is to give %s" % (re.sub(r"\d+", "N", line), re.sub(r"\d+", "N", says)), "step %d: %s, not %s" % (i, line, says))
 
 
-# --- 8. The codec and font helper. --------------------------------------------------------------------------------------------------
+# --- 8. The view. ------------------------------------------------------------------------------------------------------------------
+
+def view_says(body):
+    """What schemas/view-v1.json says that a frame of a host's or of a worker's is, as src/view_cases.rt writes it: written for this from the schema,
+    not from crates/wire. None for what is no frame of theirs."""
+    if body[:1] == b"\2":
+        if len(body) < 55:
+            return None
+        page, generation, layer, last, number, width, height, x, y, across, down, later = struct.unpack(">IQBBQIIIIIIQ", body[1:55])
+        if layer > 1 or last > 1 or later or width > 3840 or height > 2160 or not across or not down or x + across > width or y + down > height or len(body) - 55 != across * down * 4:
+            return None
+        return "picture " + " ".join(map(str, (page, generation, layer, last, number, width, height, x, y, across, down)))
+    if body[:1] != b"\1" or strict_json(body[1:]) is None:
+        return None
+
+    class Number(str):
+        pass
+
+    def has(value, needed, other=()):
+        if type(value) is not dict or not set(needed) <= set(value) <= set(needed) | set(other):
+            raise Violation("malformed")
+
+    def one_of(value, names):
+        if type(value) is not str or value not in names:
+            raise Violation("malformed")
+        return value
+
+    def whole(value, low, high):
+        if type(value) is not Number or not re.fullmatch("0|[1-9][0-9]*", value) or not low <= int(value[:12]) <= high or len(value) > 12:
+            raise Violation("malformed")
+        return int(value)
+
+    def real(value):
+        if type(value) is not Number or not math.isfinite(float(value)):
+            raise Violation("malformed")
+        return float(value)
+
+    def flag(value):
+        if type(value) is not bool:
+            raise Violation("malformed")
+        return int(value)
+
+    def text(value, least, most):
+        if type(value) is not str or not least <= len(value.encode()) <= most:
+            raise Violation("malformed")
+        return value
+
+    STEPS = [a + b for a in ("move", "select") for b in ("Backward", "Forward", "WordBackward", "WordForward", "LineStart", "LineEnd", "Start", "End", "Up", "Down")]
+    STEPS += ["delete" + b for b in ("Backward", "Forward", "WordBackward", "WordForward", "LineStart", "LineEnd")]
+    MODIFIERS = ["Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock", "NumLock"]
+
+    def pasted(event):
+        if one_of(event["command"], ["copy", "cut", "paste", "selectAll"] + STEPS) == "paste":
+            return text(event.get("text"), 0, 65536)
+        if "text" in event:
+            raise Violation("malformed")
+        return ""
+
+    def event(it):
+        if type(it) is not dict:
+            raise Violation("malformed")
+        kind = one_of(it.get("type"), ["move", "down", "up", "out", "wheel", "keyDown", "keyUp", "text", "edit"])
+        modifiers, strings, more = 0, [], []
+        if kind in ("move", "down", "up", "wheel"):
+            has(it, ["type", "x", "y"] + {"wheel": ["dx", "dy"], "move": []}.get(kind, ["button"]), ["modifiers"])
+            for name in set(it) & {"x", "y", "dx", "dy"}:
+                real(it[name])
+            if "button" in it:
+                one_of(it["button"], ["left", "middle", "right", "back", "forward"])
+        elif kind == "out":
+            has(it, ["type"], ["modifiers"])
+        elif kind == "text":
+            has(it, ["type", "text"])
+            strings = [text(it["text"], 1, 65536)]
+        elif kind == "edit":
+            has(it, ["type", "command"], ["text"])
+            strings = [pasted(it)]
+        else:
+            has(it, ["type", "key"], ["code", "modifiers"] + (["text", "repeat", "command"] if kind == "keyDown" else []))
+            strings = [text(it["key"], 1, 64), text(it.get("code", ""), 0, 64), pasted(it) if "command" in it else text(it.get("text", ""), 0, 64)]
+            more = [flag(it.get("repeat", False)), int("command" in it)]
+        given = it.get("modifiers", [])
+        if type(given) is not list:
+            raise Violation("malformed")
+        for name in given:
+            modifiers += 1 << MODIFIERS.index(one_of(name, MODIFIERS))
+        if len(set(given)) != len(given):
+            raise Violation("malformed")
+        return " ".join([kind] + [json.dumps(string, ensure_ascii=False) for string in strings] + [str(number) for number in more + [modifiers]])
+
+    try:
+        root = json.loads(body[1:], parse_int=Number, parse_float=Number)
+        if type(root) is not dict or len(root) != 1:
+            return None
+        (name, it), = root.items()
+        members = {"show": (["page", "width", "height", "scale"], ["dialogs"]), "hide": (["page"], []), "done": (["page"], []), "focus": (["page", "has"], ["from"]), "answer": (["page", "dialog", "accept"], ["text"]),
+                   "input": (["page", "number", "generation", "events"], [])}
+        if name not in members:
+            return None
+        has(it, *members[name])
+        out, end = [whole(it["page"], 0, 1000000)], ""
+        if name == "show":
+            width, height, scale = whole(it["width"], 1, 3840), whole(it["height"], 1, 2160), real(it["scale"])
+            if not 1 <= scale <= 4:
+                return None
+            parts = math.floor(scale * 120 + 0.5)
+            across, down = (width * parts + 60) // 120, (height * parts + 60) // 120
+            if across > 3840 or down > 2160:
+                return None
+            out += [width, height, parts, flag(it.get("dialogs", False)), across, down]
+        elif name == "focus":
+            out += [flag(it["has"]), 0]
+            if "from" in it:
+                out[-1] = 1 + ["start", "end"].index(one_of(it["from"], ["start", "end"]))
+                if not it["has"]:
+                    return None
+        elif name == "answer":
+            out += [counter(it["dialog"]), flag(it["accept"])]
+            end = " " + json.dumps(text(it.get("text", ""), 0, 65536), ensure_ascii=False)
+        elif name == "input":
+            out += [counter(it["number"]), counter(it["generation"])]
+            if type(it["events"]) is not list or not 1 <= len(it["events"]) <= 256:
+                return None
+            end = "".join("\n" + event(one) for one in it["events"])
+        return name + " " + " ".join(map(str, out)) + end
+    except Violation:
+        return None
+
+
+class View(Target):
+    """Parts: a frame's body, which is all of a case (src/view_cases.rt)."""
+
+    program = "fuzz_cases"
+    fixed = ()
+    EVENTS = [{"type": "move", "x": 1, "y": -2.5, "modifiers": ["Shift", "NumLock"]}, {"type": "down", "x": 1e2, "y": 2, "button": "left"}, {"type": "up", "x": 0, "y": 2, "button": "forward", "modifiers": []}, {"type": "out"},
+              {"type": "wheel", "x": 1, "y": 2, "dx": 0, "dy": 120}, {"type": "keyDown", "key": "\u00e9", "code": "KeyE", "text": "\u00e9", "repeat": True, "modifiers": ["AltGraph"]}, {"type": "keyDown", "key": "v", "command": "paste", "text": "a\nb"},
+              {"type": "keyDown", "key": "ArrowLeft", "command": "selectWordBackward", "modifiers": ["Control", "Shift"]}, {"type": "keyUp", "key": "a"}, {"type": "text", "text": "\u6f22"}, {"type": "edit", "command": "copy"}, {"type": "edit", "command": "paste", "text": ""}]
+    WORDS = [b'"page"', b'"show"', b'"hide"', b'"input"', b'"focus"', b'"answer"', b'"done"', b'"from":"end"', b'"start"', b'"dialogs":true', b'"scale":1.25', b'"type"', b'"modifiers":["Alt"]', b'"CapsLock"', b'"command":"deleteLineEnd"',
+             b'"moveUp"', b'"deleteUp"', b'"paste"', b'"text":""', b'"repeat":false', b'"key":""', b"3840", b"2160", b"1000001", b"4.004", b"0.997", b"1e999", b"18446744073709551616", b"1.0"]
+
+    def corpus(self):
+        words = [{"show": {"page": 0, "width": 800, "height": 600, "scale": 1}}, {"show": {"page": 1000000, "width": 3072, "height": 1728, "scale": 1.25, "dialogs": True}}, {"show": {"page": 0, "width": 960, "height": 540, "scale": 4, "dialogs": False}},
+                 {"hide": {"page": 1}}, {"done": {"page": 0}}, {"focus": {"page": 0, "has": False}}, {"focus": {"page": 0, "has": True, "from": "start"}}, {"focus": {"page": 0, "has": True, "from": "end"}},
+                 {"answer": {"page": 0, "dialog": "18446744073709551615", "accept": True, "text": "me"}}, {"answer": {"page": 0, "dialog": "1", "accept": False}}]
+        # At the edges of what is taken, and past them.
+        words += [{"show": {"page": 0, "width": width, "height": height, "scale": scale}} for width, height, scale in ((10, 10, 0.997), (10, 10, 4.003), (3840, 2160, 1.004), (3840, 2160, 1.005), (960, 540, 4), (961, 540, 4), (0, 1, 1))]
+        words += [{"input": {"page": 0, "number": str(i), "generation": "7", "events": self.EVENTS[i:i + 3]}} for i in range(len(self.EVENTS))]
+        out = [[b"\1" + json.dumps(word, ensure_ascii=i % 2 == 0).encode()] for i, word in enumerate(words)]
+        for whole, at, size in (((4, 3), (0, 0), (4, 3)), ((3840, 2160), (3838, 2159), (2, 1)), ((5, 5), (1, 2), (2, 3))):
+            out.append([struct.pack(">BIQBBQIIIIIIQ", 2, 0, 9, at[0] % 2, at[1] % 2, 12, *whole, *at, *size, 0) + bytes(range(size[0] * size[1] * 4))])
+        return out
+
+    def change(self, rng, parts, other):
+        return [mutate.mixed(rng, parts[0], other[0], JSON_WORDS + self.WORDS)]
+
+    def session(self, parts, program):
+        answer = checked_answer((yield b"\5" + parts[0])).decode("utf-8")
+        said = view_says(parts[0]) or "none"
+
+        def plain(text):
+            # A string may be escaped in more than one way.
+            return re.sub(r'"(?:[^"\\]|\\.)*"', lambda found: repr(json.loads(found[0])), text)
+
+        if plain(answer) != plain(said):
+            broken("a frame of the view says something else than its schema", (said, answer))
+
+
+# --- 9. The codec and font helper. --------------------------------------------------------------------------------------------------
 
 def png_mended(data):
     """The PNG with the length and checksum that each of its chunks is to have, as far as its chunks can be told apart."""
@@ -1074,4 +1242,4 @@ class Codec(Target):
         return []
 
 
-TARGETS = {"parser": Parser, "js": Js, "css": Css, "dom": Dom, "url": Url, "wire": Wire, "ipc": Ipc, "codec": Codec}
+TARGETS = {"parser": Parser, "js": Js, "css": Css, "dom": Dom, "url": Url, "wire": Wire, "ipc": Ipc, "view": View, "codec": Codec}

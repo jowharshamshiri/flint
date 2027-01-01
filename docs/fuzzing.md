@@ -52,6 +52,7 @@ findings by themselves.
 | `url` | The URL parser and the setters, through `tests/url`'s program | A URL's text parses to the same URL, after a setter too |
 | `wire` | JSON, request lines, frames and the configuration | JSON is accepted and read as Python's strict reader does, and a stream gives the same however it is cut |
 | `ipc` | A channel's frames of both sides, and the launcher's replies | Each verdict is that of a model of §8.3 in the driver |
+| `view` | The view's frames of a host's and of a worker's | Each says what a model of `schemas/view-v1.json` in the driver says, or is refused by both, and a part of a picture is written as it was read |
 | `codec` | The codec helper, with its images, fonts, shaping and bidi | Replies are the protocol's, and sizes agree with what is sent |
 
 The rattle cans whose code a target runs, beside Flint's crates:
@@ -63,7 +64,7 @@ The rattle cans whose code a target runs, beside Flint's crates:
 | `css` | snip, forage, coral, squiggle, nest, hatch |
 | `dom` | nest, hatch, ampersnake, vertebra |
 | `url` | slither, forktongue, unicoil |
-| `wire`, `ipc` | jaws |
+| `wire`, `ipc`, `view` | jaws |
 
 `codec` runs none. The cans of other parts, such as those of HTTP's headers, cookies, Content Security Policy and drawing, are reached by no
 target.
