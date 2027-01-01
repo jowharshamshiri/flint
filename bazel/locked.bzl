@@ -129,6 +129,7 @@ def _locked_impl(mctx):
             # which of their files are tests.
             "wpt/dom",
             "wpt/domparsing",
+            "wpt/custom-elements",
             "wpt/html/syntax",
             "wpt/html/webappapis/dynamic-markup-insertion",
             "wpt/html/dom/elements/global-attributes",
