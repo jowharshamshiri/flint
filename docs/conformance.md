@@ -238,7 +238,7 @@ Scope: `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-in
 | `structured-clone` | F07: APIs outside profile absent | postMessage, MessageChannel, MessageEvent, and pages that hear of their frames by messages |
 | `web-animations` | the same | `Element.animate` and `getAnimations`, also as WPT's helper for scrolling uses them |
 | `navigation-api` | the same | `window.navigation` |
-| `resource-timing` | F06: performance.now | `performance.getEntriesByName` |
+| `resource-timing` | F06: performance.now with its marks, measures, navigation entry and observers | The entries of resources |
 | `file-reading` | F07: Blob | FileReader |
 | `pseudo-elements-in-script` | F07: APIs outside profile absent | `Event.pseudoTarget`, a CSSPseudoElement |
 | `page-events` | F12's list of events | BeforeUnloadEvent |
@@ -760,8 +760,8 @@ Scope: the whole WPT families of F06, F07, F08 and F14: `console/`, `content-sec
 `encoding/`, `fetch/`, `FileAPI/`, `hr-time/`, `html/browsers/history/` and `origin/`, `html/semantics/scripting-1/`,
 `document-metadata/` and `embedded-content/the-img-element/` beside it, which test the elements that F03 names (script, style, link, image, meta, base),
 the `animation-frames/`, `atob/`, `microtask-queuing/`, `scripting/`, `the-windoworworkerglobalscope-mixin/` and
-`timers/` folders of `html/webappapis/`, `import-maps/`, `intersection-observer/`, `mimesniff/`, `mixed-content/`, `subresource-integrity/`,
-`url/`, WebCryptoAPI's `getRandomValues` and `randomUUID` cases, `webstorage/` and `xhr/`. The folder
+`timers/` folders of `html/webappapis/`, `import-maps/`, `intersection-observer/`, `mimesniff/`, `mixed-content/`, `navigation-timing/`, `performance-timeline/`,
+`subresource-integrity/`, `url/`, `user-timing/`, WebCryptoAPI's `getRandomValues` and `randomUUID` cases, `webstorage/` and `xhr/`. The folder
 `referrer-policy/` is not in scope. The Referrer Policy standard is in all the same, as part of Fetch (F07, F14): its eight policies,
 the `Referrer-Policy` header of a document, of a module script or a style sheet for what it loads, and of a redirect, the
 `referrer` meta element, the `referrerpolicy` attribute of `script`, `link` and `img`, and `referrerPolicy` of `fetch` and
@@ -944,7 +944,14 @@ page's scripts. It keeps 174 interfaces:
 - `Window` keeps its document, location, history, navigator and screen, the viewport sizes, the members that reach
   other windows (`top`, `parent`, `frames`, `length`, `frameElement`, and `opener`, which is null), timers, animation frames, `queueMicrotask`,
   `fetch`, `atob`, `btoa`, `reportError`, `performance`, `crypto`, both storages and its event handlers.
-- The rest: `console`, `Performance` (`now`, `timeOrigin`, `toJSON`), `Crypto` (without `subtle`), `URL`,
+- `performance` (High Resolution Time, Performance Timeline, User Timing, Navigation Timing): `now`, `timeOrigin`, `mark`, `measure`, `clearMarks`,
+  `clearMeasures`, `getEntries`, `getEntriesByType`, `getEntriesByName`, `timing`, `navigation` and `toJSON`, and `PerformanceObserver` for the types of entry
+  that Flint has: `mark`, `measure` and `navigation`. An observer of another type is told of nothing, which the console says. The time origin is when the
+  document's response came to the page. The page is not told what was before it: the times of redirects, of the connection, of the request and of the document
+  before are 0 in the navigation's entry, and so are the sizes of the response; its protocol is empty. In `performance.timing` the first of these are the time
+  origin's. Not covered, and absent: entries of resources (`clearResourceTimings` and `setResourceTimingBufferSize` have none to act on), paints, long tasks, events and
+  layout shifts, `navigationId`, and of a navigation's entry `deliveryType`, `serverTiming`, `notRestoredReasons` and the rest that Flint has nothing to say of.
+- The rest: `console`, `Crypto` (without `subtle`), `URL`,
   `URLSearchParams`, `TextEncoder`, `TextDecoder`, `Blob`, `File`, `FormData`, `Headers`, `Request`, `Response`,
   `XMLHttpRequest` and its event targets, `ProgressEvent`, `DOMException` and `QuotaExceededError`.
 
@@ -1010,7 +1017,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `javascript-urls` | F14: no file:// or javascript: top-level navigation | Navigating the page itself to a `javascript:` URL, by `location` or a link |
 | `range` | F04, F07: APIs outside profile absent | Range and Selection (`document.createRange`) |
 | `filesystem-urls` | F07: APIs outside profile absent | Scripts at a `filesystem:` URL, which no standard has |
-| `resource-timing` | F06: performance.now; F07: APIs outside profile absent | The performance timeline (`performance.getEntriesByName`), `performance.timing` and `performance.navigation` |
+| `resource-timing` | F06: performance.now with its marks, measures, navigation entry and observers; F07: APIs outside profile absent | Entries of resources and paints, `navigationId`, and what a navigation's entry would say of the time before its response came: redirects, the connection, the document before, the sizes of the response |
 | `sanitizer` | F04, F07: APIs outside profile absent | The Sanitizer API, `setHTML` and the `sanitizer` option of the unsafe methods |
 | `contradicts-the-standard` | §14: correcting objectively erroneous inclusion | Cases and subtests that expect what the frozen standard, or their own page, rules out: below |
 | `content-codings` | F02: chunked/gzip responses | Bodies in br or zstd: one in a coding that is not supported is given as it came |

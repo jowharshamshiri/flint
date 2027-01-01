@@ -239,7 +239,12 @@ HEADER = '''// Derived from web-platform-tests (BSD-3-Clause): licenses/web-plat
 // Geometry Interfaces Module Level 1, https://drafts.csswg.org/geometry-1/;
 // UI Events, https://w3c.github.io/uievents/;
 // Pointer Events, https://w3c.github.io/pointerevents/;
-// Input Events Level 2, https://w3c.github.io/input-events/.
+// Input Events Level 2, https://w3c.github.io/input-events/;
+// Intersection Observer, https://w3c.github.io/IntersectionObserver/;
+// Performance Timeline, https://w3c.github.io/performance-timeline/;
+// User Timing, https://w3c.github.io/user-timing/;
+// Resource Timing, https://w3c.github.io/resource-timing/;
+// Navigation Timing Level 2, https://w3c.github.io/navigation-timing/.
 // Copyright © 2026 World Wide Web Consortium. https://www.w3.org/copyright/software-license-2023/
 
 //! The Web IDL interfaces a page's realm has, written by tables/webapi/generate.py from Flint's profile

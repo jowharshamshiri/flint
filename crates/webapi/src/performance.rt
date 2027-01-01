@@ -1,0 +1,1018 @@
+//! `performance` as scripts see it (High Resolution Time, Performance Timeline, User Timing, Navigation Timing): the time of the
+//! document, the marks and measures that its scripts make, the entry of the navigation that brought it, and the observers that are told of them.
+//!
+//! The time origin is when the document's response came to the page. What was before it is not told: the redirects, the connection and the
+//! request have no times of their own, and the protocol and the sizes of the response are empty and 0, as of one that does not let its times be
+//! seen.
+
+use crate::clone;
+use crate::collections::platform;
+use crate::cssom::frozen;
+use crate::events::{member_flag, member_value};
+use crate::exception;
+use crate::interfaces::*;
+use crate::nodes::forget_freed;
+use crate::realm::Interfaces;
+use crate::window::{Window, call_back, report_from, text};
+use flint_js::agent::{Abrupt, Agent, Completion};
+use flint_js::builtins::argument;
+use flint_js::convert::{is_callable, strictly_equal};
+use flint_js::heap::Roots;
+use flint_js::number::{add, less_than, subtract};
+use flint_js::object::Kind;
+use flint_js::property::Property;
+use flint_js::realm::Intrinsic;
+use flint_js::value::{Ref, Value, from_i64, from_u32, is_finite};
+use std::cmp::Ordering;
+use std::vec::Vec;
+
+/// The task that tells a document's observers of entries.
+pub const PERFORMANCE_TASK: u64 = (1 << 63) + 10;
+
+/// The types of entry, in the order of `supportedEntryTypes`, which is theirs by name.
+const TYPES: [&[u8]; 3] = [b"mark", b"measure", b"navigation"];
+const MARK: u8 = 0;
+const MEASURE: u8 = 1;
+const NAVIGATION: u8 = 2;
+
+/// What of a document's load has its time.
+pub const RESPONSE_START: usize = 0;
+pub const RESPONSE_END: usize = 1;
+pub const INTERACTIVE: usize = 2;
+pub const CONTENT_LOADED_START: usize = 3;
+pub const CONTENT_LOADED_END: usize = 4;
+pub const COMPLETE: usize = 5;
+pub const LOAD_START: usize = 6;
+pub const LOAD_END: usize = 7;
+
+/// The getters that give the time of something in the load: of a navigation's entry and of `performance.timing`.
+const MILESTONES: [(u32, u32, usize); 8] = [
+    (PERFORMANCE_RESOURCE_TIMING_RESPONSE_START, PERFORMANCE_TIMING_RESPONSE_START, RESPONSE_START),
+    (PERFORMANCE_RESOURCE_TIMING_RESPONSE_END, PERFORMANCE_TIMING_RESPONSE_END, RESPONSE_END),
+    (PERFORMANCE_NAVIGATION_TIMING_DOM_INTERACTIVE, PERFORMANCE_TIMING_DOM_INTERACTIVE, INTERACTIVE),
+    (PERFORMANCE_NAVIGATION_TIMING_DOM_CONTENT_LOADED_EVENT_START, PERFORMANCE_TIMING_DOM_CONTENT_LOADED_EVENT_START, CONTENT_LOADED_START),
+    (PERFORMANCE_NAVIGATION_TIMING_DOM_CONTENT_LOADED_EVENT_END, PERFORMANCE_TIMING_DOM_CONTENT_LOADED_EVENT_END, CONTENT_LOADED_END),
+    (PERFORMANCE_NAVIGATION_TIMING_DOM_COMPLETE, PERFORMANCE_TIMING_DOM_COMPLETE, COMPLETE),
+    (PERFORMANCE_NAVIGATION_TIMING_LOAD_EVENT_START, PERFORMANCE_TIMING_LOAD_EVENT_START, LOAD_START),
+    (PERFORMANCE_NAVIGATION_TIMING_LOAD_EVENT_END, PERFORMANCE_TIMING_LOAD_EVENT_END, LOAD_END),
+];
+
+/// How a document was come to, by the numbers of PerformanceNavigation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Visit {
+    Navigate,
+    Reload,
+    BackForward,
+}
+
+impl Visit {
+    /// The visit of this name, as a navigation's entry has it.
+    pub fn named(name: &[u8]) -> Option<Visit> {
+        for visit in [Visit::Navigate, Visit::Reload, Visit::BackForward] {
+            if visit.name() == name {
+                return Some(visit);
+            }
+        }
+        None
+    }
+
+    pub fn name(self) -> &'static [u8] {
+        match self {
+            Visit::Navigate => b"navigate",
+            Visit::Reload => b"reload",
+            Visit::BackForward => b"back_forward",
+        }
+    }
+
+    fn number(self) -> u32 {
+        match self {
+            Visit::Navigate => 0,
+            Visit::Reload => 1,
+            Visit::BackForward => 2,
+        }
+    }
+}
+
+/// The performance timeline of a document.
+#[derive(Drop)]
+pub struct Timeline {
+    /// The entries' objects, in the order they came.
+    entries: Vec<Value>,
+    /// The entry of the navigation, once script asks for entries or the document has loaded.
+    navigation: Value,
+    /// The observers that observe, in the order they began to.
+    observers: Vec<Value>,
+    /// `supportedEntryTypes`, `performance.timing` and `performance.navigation`, once script has them.
+    types: Value,
+    timing: Value,
+    visited: Value,
+    /// When each step of the load was, in microseconds of the agent's time.
+    reached: [Option<u64>; 8],
+    /// The address that the document came from.
+    url: Option<Vec<u8>>,
+    pub visit: Visit,
+}
+
+impl Timeline {
+    pub fn new() -> Timeline {
+        Timeline {
+            entries: Vec::new(),
+            navigation: Value::Undefined,
+            observers: Vec::new(),
+            types: Value::Undefined,
+            timing: Value::Undefined,
+            visited: Value::Undefined,
+            reached: [None; 8],
+            url: None,
+            visit: Visit::Navigate,
+        }
+    }
+
+    pub fn trace(&self, out: &mut Vec<Value>) {
+        out.extend_from_slice(&self.entries);
+        out.extend_from_slice(&self.observers);
+        for value in [self.navigation, self.types, self.timing, self.visited] {
+            out.push(value);
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Observer {
+    object: Ref,
+    callback: Value,
+    /// Whether it observes by `type`, which may be asked again for another, or by `entryTypes`: None before the first time.
+    single: Option<bool>,
+    types: Vec<u8>,
+    buffer: Vec<Value>,
+    /// It is to be told how many entries were dropped: none ever is.
+    asks_dropped: bool,
+}
+
+/// An entry, or the list that an observer is given.
+#[derive(Drop)]
+struct Held {
+    object: Ref,
+    /// The entry's type, by its place in `TYPES`; a list has none.
+    kind: u8,
+    name: Value,
+    /// The bits of doubles.
+    start: u64,
+    duration: u64,
+    detail: Value,
+    list: Vec<Value>,
+}
+
+/// The observers and entries that the scripts of a page and its frames have.
+#[derive(Drop)]
+pub struct Performances {
+    observers: Vec<Option<Observer>>,
+    held: Vec<Option<Held>>,
+    free: Vec<usize>,
+}
+
+impl Performances {
+    pub fn new() -> Performances {
+        Performances { observers: Vec::new(), held: Vec::new(), free: Vec::new() }
+    }
+
+    fn observer_mut(&mut self, handle: u64) -> Option<&mut Observer> {
+        match self.observers.get_mut(handle as usize) {
+            Some(Some(observer)) => Some(observer),
+            _ => None,
+        }
+    }
+
+    fn held(&self, handle: u64) -> Option<&Held> {
+        match self.held.get(handle as usize) {
+            Some(Some(held)) => Some(held),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> (usize, usize) {
+        (self.observers.iter().filter(|slot| slot.is_some()).count(), self.held.iter().filter(|slot| slot.is_some()).count())
+    }
+
+    /// Forgets what a collection freed the object of, if it was one of these.
+    pub fn forget(&mut self, class: u32, handle: u64) {
+        let index = handle as usize;
+        if class == I_PERFORMANCE_OBSERVER as u32 {
+            if let Some(slot) = self.observers.get_mut(index) {
+                *slot = None;
+            }
+        } else if is_held(class) {
+            if let Some(slot) = self.held.get_mut(index) {
+                if slot.take().is_some() {
+                    self.free.push(index);
+                }
+            }
+        }
+    }
+
+    /// The collector's roots: an observer holds its callback and what waits for it, and an entry its name and detail.
+    pub fn trace(&self, out: &mut Roots) {
+        for slot in &self.observers {
+            let Some(observer) = slot else { continue };
+            out.links.push((observer.object, observer.callback));
+            for &entry in &observer.buffer {
+                out.links.push((observer.object, entry));
+            }
+        }
+        for slot in &self.held {
+            let Some(held) = slot else { continue };
+            out.links.push((held.object, held.name));
+            out.links.push((held.object, held.detail));
+            for &entry in &held.list {
+                out.links.push((held.object, entry));
+            }
+        }
+    }
+}
+
+/// Whether the objects of the interface at `class` are entries or lists of them.
+pub fn is_held(class: u32) -> bool {
+    class == I_PERFORMANCE_MARK as u32 || class == I_PERFORMANCE_MEASURE as u32 || class == I_PERFORMANCE_NAVIGATION_TIMING as u32
+        || class == I_PERFORMANCE_OBSERVER_ENTRY_LIST as u32
+}
+
+// ---- The load of the document
+
+/// The entered document's response has come: what it is the entry of.
+#[unconfined]
+pub fn opened(agent: &mut Agent<Window>) -> Completion<()> {
+    let url = agent.host.page.url.to_string().into_bytes();
+    let timeline = &mut agent.host.page.timeline;
+    timeline.url = Some(url);
+    timeline.reached = [None; 8];
+    reached(agent, RESPONSE_START)
+}
+
+/// The load of the entered document has come to this step.
+#[unconfined]
+pub fn reached(agent: &mut Agent<Window>, step: usize) -> Completion<()> {
+    let now = agent.host.elapsed()?;
+    if let Some(slot) = agent.host.page.timeline.reached.get_mut(step) {
+        *slot = Some(now);
+    }
+    Ok(())
+}
+
+/// The entered document has loaded: its navigation's entry is complete.
+#[unconfined]
+pub fn loaded(agent: &mut Agent<Window>) -> Completion<()> {
+    reached(agent, LOAD_END)?;
+    let entry = navigation_entry(agent)?;
+    queue(agent, entry, NAVIGATION)
+}
+
+/// When a step of the load was, in the time of the document's script; 0 before it.
+fn time_of(host: &Window, step: usize) -> u64 {
+    match host.page.timeline.reached.get(step) {
+        Some(&Some(at)) => number_of(host.script_time(at)),
+        _ => from_i64(0),
+    }
+}
+
+fn number_of(value: Value) -> u64 {
+    match value {
+        Value::Number(bits) => bits,
+        _ => from_i64(0),
+    }
+}
+
+/// The same as milliseconds since the epoch, which are whole.
+fn date_of(host: &Window, step: usize) -> i64 {
+    match host.page.timeline.reached.get(step) {
+        Some(&Some(at)) => {
+            let since = at.saturating_sub(host.page.began) / 1000;
+            host.page.began_at.saturating_add(i64::try_from(since).unwrap_or(0))
+        }
+        _ => 0,
+    }
+}
+
+/// An attribute of `performance.timing` by its getter; None for any other function.
+fn timing(host: &Window, id: u32) -> Option<i64> {
+    for &(_, getter, step) in &MILESTONES {
+        if getter == id {
+            return Some(date_of(host, step));
+        }
+    }
+    match id {
+        // What was before the time origin is at it.
+        PERFORMANCE_TIMING_NAVIGATION_START | PERFORMANCE_TIMING_FETCH_START | PERFORMANCE_TIMING_DOMAIN_LOOKUP_START | PERFORMANCE_TIMING_DOMAIN_LOOKUP_END
+        | PERFORMANCE_TIMING_CONNECT_START | PERFORMANCE_TIMING_CONNECT_END | PERFORMANCE_TIMING_REQUEST_START | PERFORMANCE_TIMING_DOM_LOADING => Some(host.page.began_at),
+        PERFORMANCE_TIMING_UNLOAD_EVENT_START | PERFORMANCE_TIMING_UNLOAD_EVENT_END | PERFORMANCE_TIMING_REDIRECT_START | PERFORMANCE_TIMING_REDIRECT_END
+        | PERFORMANCE_TIMING_SECURE_CONNECTION_START => Some(0),
+        _ => None,
+    }
+}
+
+/// The getter of the attribute of `performance.timing` with this name.
+fn timing_named(name: &[u16]) -> Option<u32> {
+    let &(_, _, _, _, first, count, _) = INTERFACES.get(I_PERFORMANCE_TIMING as usize)?;
+    for &(known, kind, getter, _, _) in MEMBERS.iter().skip(first as usize).take(count as usize) {
+        if kind == ATTRIBUTE && is(name, known) {
+            return Some(getter);
+        }
+    }
+    None
+}
+
+/// Whether the string is this word of ASCII.
+fn is(units: &[u16], word: &[u8]) -> bool {
+    units.len() == word.len() && units.iter().zip(word.iter()).all(|(&unit, &byte)| unit == byte as u16)
+}
+
+// ---- Entries
+
+/// An entry or a list of them, of the interface at `place`, which are held elsewhere until it holds them.
+#[unconfined]
+fn hold(agent: &mut Agent<Window>, place: u8, prototype: Value, kind: u8, values: (Value, u64, u64, Value), list: Vec<Value>) -> Completion<Value> {
+    forget_freed(agent)?;
+    let above = if prototype.is_object() { prototype } else { agent.host.page.interfaces.prototype(place) };
+    let store = &mut agent.host.performances;
+    let handle = match store.free.pop() {
+        Some(handle) => handle,
+        None => {
+            store.held.push(None);
+            store.held.len().saturating_sub(1)
+        }
+    };
+    let made = Interfaces::create(agent, place, handle as u64, above, &[])?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    let (name, start, duration, detail) = values;
+    if let Some(slot) = agent.host.performances.held.get_mut(handle) {
+        *slot = Some(Held { object, kind, name, start, duration, detail, list });
+    }
+    Ok(made)
+}
+
+/// The entry of the navigation that brought the entered document, which is in its timeline from the start.
+#[unconfined]
+fn navigation_entry(agent: &mut Agent<Window>) -> Completion<Value> {
+    let known = agent.host.page.timeline.navigation;
+    if known.is_object() {
+        return Ok(known);
+    }
+    let url = match &agent.host.page.timeline.url {
+        Some(url) => url.clone(),
+        None => agent.host.page.url.to_string().into_bytes(),
+    };
+    let name = agent.string(&crate::text::units(&url))?;
+    agent.roots.push(name);
+    let zero = from_i64(0);
+    let made = hold(agent, I_PERFORMANCE_NAVIGATION_TIMING, Value::Undefined, NAVIGATION, (name, zero, zero, Value::Null), Vec::new());
+    agent.roots.pop();
+    let made = made?;
+    agent.host.page.timeline.navigation = made;
+    agent.host.page.timeline.entries.push(made);
+    Ok(made)
+}
+
+/// Gives an entry to the observers of the entered document that observe its type, and has a task tell them.
+#[unconfined]
+fn queue(agent: &mut Agent<Window>, entry: Value, kind: u8) -> Completion<()> {
+    let mut wanted = false;
+    for &observer in &agent.host.page.timeline.observers.clone() {
+        let Some((_, handle)) = platform(agent, observer) else { return Err(Abrupt::Defect) };
+        if let Some(observer) = agent.host.performances.observer_mut(handle) {
+            if observer.types.contains(&kind) {
+                observer.buffer.push(entry);
+                wanted = true;
+            }
+        }
+    }
+    if wanted { tell_later(agent) } else { Ok(()) }
+}
+
+/// "Queue the PerformanceObserver task" (Performance Timeline §6.2), unless it waits already.
+#[unconfined]
+fn tell_later(agent: &mut Agent<Window>) -> Completion<()> {
+    let now = agent.host.elapsed()?;
+    if !agent.host.events.has_task(PERFORMANCE_TASK, agent.host.page.realm) {
+        agent.host.queue(PERFORMANCE_TASK, now);
+    }
+    Ok(())
+}
+
+/// Tells each observer of the entered document what waits for it.
+#[unconfined]
+pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
+    let base = agent.roots.len();
+    let observers = agent.host.page.timeline.observers.clone();
+    agent.roots.extend_from_slice(&observers);
+    for &observer in &observers {
+        let told = tell(agent, observer, budget);
+        if told.is_err() {
+            agent.roots.truncate(base);
+            return told;
+        }
+    }
+    agent.roots.truncate(base);
+    Ok(())
+}
+
+#[unconfined]
+fn tell(agent: &mut Agent<Window>, this: Value, budget: u32) -> Completion<()> {
+    let Some((_, handle)) = platform(agent, this) else { return Err(Abrupt::Defect) };
+    let Some(observer) = agent.host.performances.observer_mut(handle) else { return Err(Abrupt::Defect) };
+    if observer.buffer.len() == 0 {
+        return Ok(());
+    }
+    let entries = std::mem::replace(&mut observer.buffer, Vec::new());
+    let callback = observer.callback;
+    let asks_dropped = observer.asks_dropped;
+    observer.asks_dropped = false;
+    let base = agent.roots.len();
+    agent.roots.extend_from_slice(&entries);
+    let outcome = call(agent, this, callback, entries, asks_dropped, budget);
+    agent.roots.truncate(base);
+    match outcome {
+        Ok(_) => Ok(()),
+        Err(Abrupt::Throw(error)) => report_from(agent, callback, error, budget),
+        Err(limit) => Err(limit),
+    }
+}
+
+#[unconfined]
+fn call(agent: &mut Agent<Window>, this: Value, callback: Value, entries: Vec<Value>, asks_dropped: bool, budget: u32) -> Completion<Value> {
+    let zero = from_i64(0);
+    let list = hold(agent, I_PERFORMANCE_OBSERVER_ENTRY_LIST, Value::Undefined, MARK, (Value::Null, zero, zero, Value::Null), entries)?;
+    agent.roots.push(list);
+    let prototype = agent.intrinsic(Intrinsic::ObjectPrototype);
+    let options = agent.object(Kind::Ordinary, prototype)?;
+    agent.roots.push(Value::Object(options));
+    if asks_dropped {
+        let key = agent.key(b"droppedEntriesCount")?;
+        agent.put_own(options, key, Property::plain(Value::Number(zero)))?;
+    }
+    call_back(agent, callback, callback, this, &[list, this, Value::Object(options)], budget)
+}
+
+/// An Array of those of `from` that have the name and the type, where these are given, in the order of their start ("filter buffer by name and
+/// type", §6.5).
+#[unconfined]
+fn filtered(agent: &mut Agent<Window>, from: &[Value], name: Option<Value>, kind: Option<&[u16]>, budget: u32) -> Completion<Value> {
+    let mut found: Vec<(u64, Value)> = Vec::new();
+    for &entry in from {
+        let Some((_, handle)) = platform(agent, entry) else { return Err(Abrupt::Defect) };
+        let Some(held) = agent.host.performances.held(handle) else { return Err(Abrupt::Defect) };
+        let is_kind = kind.map_or(true, |kind| TYPES.get(held.kind as usize).map_or(false, |&known| is(kind, known)));
+        if is_kind && name.map_or(true, |name| strictly_equal(&agent.heap, name, held.name)) {
+            found.push((held.start, entry));
+        }
+    }
+    agent.charge(from.len() as u64)?;
+    found.sort_by(|a, b| if less_than(a.0, b.0) == Some(true) { Ordering::Less } else if less_than(b.0, a.0) == Some(true) { Ordering::Greater } else { Ordering::Equal });
+    let values: Vec<Value> = found.iter().map(|&(_, value)| value).collect();
+    agent.create_array_from_list(&values, budget)
+}
+
+/// `getEntries`, `getEntriesByType` or `getEntriesByName`, of a timeline or of what an observer was given.
+#[unconfined]
+fn entries(agent: &mut Agent<Window>, from: &[Value], by: (bool, bool), arguments: &[Value], budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    agent.roots.extend_from_slice(from);
+    let made = entries_steps(agent, from, by, arguments, budget);
+    agent.roots.truncate(base);
+    made
+}
+
+#[unconfined]
+fn entries_steps(agent: &mut Agent<Window>, from: &[Value], by: (bool, bool), arguments: &[Value], budget: u32) -> Completion<Value> {
+    let (by_name, by_type) = by;
+    let mut name = None;
+    let mut kind = None;
+    if by_name {
+        let given = agent.to_string(argument(arguments, 0), budget)?;
+        agent.roots.push(given);
+        name = Some(given);
+        if argument(arguments, 1) != Value::Undefined {
+            kind = Some(text(agent, argument(arguments, 1), budget)?);
+        }
+    } else if by_type {
+        kind = Some(text(agent, argument(arguments, 0), budget)?);
+    }
+    filtered(agent, from, name, kind.as_deref(), budget)
+}
+
+/// Takes the entries of a type out of the entered document's timeline, those of a name alone if one is given.
+#[unconfined]
+fn clear(agent: &mut Agent<Window>, kind: u8, given: Value, budget: u32) -> Completion<Value> {
+    let name = if given == Value::Undefined { None } else { Some(agent.to_string(given, budget)?) };
+    let entries = std::mem::replace(&mut agent.host.page.timeline.entries, Vec::new());
+    let mut kept: Vec<Value> = Vec::new();
+    for &entry in &entries {
+        let goes = match platform(agent, entry).and_then(|(_, handle)| agent.host.performances.held(handle)) {
+            Some(held) => held.kind == kind && name.map_or(true, |name| strictly_equal(&agent.heap, name, held.name)),
+            None => false,
+        };
+        if !goes {
+            kept.push(entry);
+        }
+    }
+    agent.host.page.timeline.entries = kept;
+    agent.charge(entries.len() as u64)?;
+    Ok(Value::Undefined)
+}
+
+// ---- Marks and measures (User Timing)
+
+/// A `DOMHighResTimeStamp`.
+#[unconfined]
+fn timestamp(agent: &mut Agent<Window>, value: Value, budget: u32) -> Completion<u64> {
+    let number = agent.to_number(value, budget)?;
+    if is_finite(number) { Ok(number) } else { Err(agent.type_error(b"The time is not finite")) }
+}
+
+fn is_negative(number: u64) -> bool {
+    less_than(number, from_i64(0)) == Some(true)
+}
+
+/// A dictionary argument: an object, or undefined or null for none.
+#[unconfined]
+fn check_dictionary(agent: &mut Agent<Window>, value: Value) -> Completion<()> {
+    if value.is_object() || value.is_nullish() { Ok(()) } else { Err(agent.type_error(b"The options are no object")) }
+}
+
+/// What an entry has of the `detail` it was given: a copy, or null for none.
+#[unconfined]
+fn detail_of(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Value> {
+    if given.is_nullish() { Ok(Value::Null) } else { clone::clone(agent, given, budget) }
+}
+
+/// `new PerformanceMark(name, options)`, which a mark of `performance.mark` is too (§4.1).
+#[unconfined]
+fn new_mark(agent: &mut Agent<Window>, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+    let name = agent.to_string(argument(arguments, 0), budget)?;
+    agent.roots.push(name);
+    let options = argument(arguments, 1);
+    check_dictionary(agent, options)?;
+    let detail = member_value(agent, options, b"detail", budget)?;
+    agent.roots.push(detail);
+    let given = member_value(agent, options, b"startTime", budget)?;
+    let given = if given == Value::Undefined { None } else { Some(timestamp(agent, given, budget)?) };
+    let Value::String(written) = name else { return Err(Abrupt::Defect) };
+    if timing_named(&agent.text_units(written)?).is_some() {
+        return Err(exception::throw(agent, b"SyntaxError", b"The name of a mark is that of an attribute of performance.timing"));
+    }
+    let start = match given {
+        Some(start) => start,
+        None => now(agent)?,
+    };
+    if is_negative(start) {
+        return Err(agent.type_error(b"The time of a mark is negative"));
+    }
+    let detail = detail_of(agent, detail, budget)?;
+    agent.roots.push(detail);
+    let prototype = member_value(agent, new_target, b"prototype", budget)?;
+    hold(agent, I_PERFORMANCE_MARK, prototype, MARK, (name, start, from_i64(0), detail), Vec::new())
+}
+
+/// The time now, as the document's script reads it.
+#[unconfined]
+fn now(agent: &mut Agent<Window>) -> Completion<u64> {
+    let now = agent.host.elapsed()?;
+    Ok(number_of(agent.host.script_time(now)))
+}
+
+/// A point of a measure: a time, or what has one by its name.
+#[derive(Clone, Copy)]
+enum Point {
+    Time(u64),
+    Named(Value),
+}
+
+/// A `(DOMString or DOMHighResTimeStamp)`, None for undefined.
+#[unconfined]
+fn point(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Option<Point>> {
+    Ok(match given {
+        Value::Undefined => None,
+        Value::Number(_) => Some(Point::Time(timestamp(agent, given, budget)?)),
+        _ => Some(Point::Named(named(agent, given, budget)?)),
+    })
+}
+
+/// A string argument, which is held until the caller lets go of its roots.
+#[unconfined]
+fn named(agent: &mut Agent<Window>, given: Value, budget: u32) -> Completion<Value> {
+    let name = agent.to_string(given, budget)?;
+    agent.roots.push(name);
+    Ok(name)
+}
+
+/// "Convert a mark to a timestamp" (§4.3): that of an attribute of `performance.timing`, or of the last mark of a name.
+#[unconfined]
+fn time_of_point(agent: &mut Agent<Window>, point: Point) -> Completion<u64> {
+    let name = match point {
+        Point::Time(time) => return if is_negative(time) { Err(agent.type_error(b"The time of a measure is negative")) } else { Ok(time) },
+        Point::Named(name) => name,
+    };
+    let Value::String(written) = name else { return Err(Abrupt::Defect) };
+    if let Some(getter) = timing_named(&agent.text_units(written)?) {
+        if getter == PERFORMANCE_TIMING_NAVIGATION_START {
+            return Ok(from_i64(0));
+        }
+        let Some(at) = timing(&agent.host, getter) else { return Err(Abrupt::Defect) };
+        if at == 0 {
+            return Err(exception::throw(agent, b"InvalidAccessError", b"What the measure names has not happened"));
+        }
+        return Ok(from_i64(at.saturating_sub(agent.host.page.began_at)));
+    }
+    let entries = &agent.host.page.timeline.entries;
+    let found = entries.iter().rev().find_map(|&entry| {
+        let held = agent.host.performances.held(platform(agent, entry)?.1)?;
+        if held.kind == MARK && strictly_equal(&agent.heap, name, held.name) { Some(held.start) } else { None }
+    });
+    agent.charge(agent.host.page.timeline.entries.len() as u64)?;
+    match found {
+        Some(start) => Ok(start),
+        None => Err(exception::throw(agent, b"SyntaxError", b"There is no mark of the name that the measure gives")),
+    }
+}
+
+/// `performance.measure(name, startOrOptions, endMark)` (§3.1.3).
+#[unconfined]
+fn measure(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let name = named(agent, argument(arguments, 0), budget)?;
+    let given = argument(arguments, 1);
+    let mut detail = Value::Undefined;
+    let mut duration = None;
+    let mut start = None;
+    let mut end = None;
+    if given.is_object() {
+        detail = member_value(agent, given, b"detail", budget)?;
+        agent.roots.push(detail);
+        let value = member_value(agent, given, b"duration", budget)?;
+        if value != Value::Undefined {
+            duration = Some(timestamp(agent, value, budget)?);
+        }
+        let value = member_value(agent, given, b"end", budget)?;
+        end = point(agent, value, budget)?;
+        let value = member_value(agent, given, b"start", budget)?;
+        start = point(agent, value, budget)?;
+    } else if !given.is_nullish() {
+        start = Some(Point::Named(named(agent, given, budget)?));
+    }
+    let end_mark = match argument(arguments, 2) {
+        Value::Undefined => None,
+        value => Some(Point::Named(named(agent, value, budget)?)),
+    };
+    if given.is_object() && (start.is_some() || end.is_some() || duration.is_some() || detail != Value::Undefined) {
+        if end_mark.is_some() {
+            return Err(agent.type_error(b"A measure with options has no end mark beside them"));
+        }
+        if start.is_none() && end.is_none() {
+            return Err(agent.type_error(b"The options of a measure give neither its start nor its end"));
+        }
+        if start.is_some() && end.is_some() && duration.is_some() {
+            return Err(agent.type_error(b"The options of a measure give its start, its end and its duration"));
+        }
+    }
+    let ends = match (end_mark.or(end), start, duration) {
+        (Some(end), _, _) => time_of_point(agent, end)?,
+        (None, Some(start), Some(duration)) => {
+            let from = time_of_point(agent, start)?;
+            let length = time_of_point(agent, Point::Time(duration))?;
+            add(from, length)
+        }
+        _ => now(agent)?,
+    };
+    let starts = match (start, duration) {
+        (Some(start), _) => time_of_point(agent, start)?,
+        (None, Some(duration)) if end.is_some() => {
+            let length = time_of_point(agent, Point::Time(duration))?;
+            subtract(ends, length)
+        }
+        _ => from_i64(0),
+    };
+    let detail = detail_of(agent, detail, budget)?;
+    agent.roots.push(detail);
+    hold(agent, I_PERFORMANCE_MEASURE, Value::Undefined, MEASURE, (name, starts, subtract(ends, starts), detail), Vec::new())
+}
+
+/// Runs `performance.mark` or `performance.measure`, whose entry is then in the timeline.
+#[unconfined]
+fn add_entry(agent: &mut Agent<Window>, kind: u8, arguments: &[Value], budget: u32) -> Completion<Value> {
+    let base = agent.roots.len();
+    let made = if kind == MARK { new_mark(agent, arguments, Value::Undefined, budget) } else { measure(agent, arguments, budget) };
+    agent.roots.truncate(base);
+    let made = made?;
+    agent.host.page.timeline.entries.push(made);
+    queue(agent, made, kind)?;
+    Ok(made)
+}
+
+// ---- Observers
+
+/// `new PerformanceObserver(callback)`.
+#[unconfined]
+fn new_observer(agent: &mut Agent<Window>, callback: Value, new_target: Value, budget: u32) -> Completion<Value> {
+    if !is_callable(&agent.heap, callback) {
+        return Err(agent.type_error(b"The callback is not a function"));
+    }
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.page.interfaces.prototype(I_PERFORMANCE_OBSERVER) };
+    forget_freed(agent)?;
+    let store = &mut agent.host.performances;
+    let vacant = store.observers.iter().position(|slot| slot.is_none());
+    let handle = match vacant {
+        Some(handle) => handle,
+        None => {
+            store.observers.push(None);
+            store.observers.len().saturating_sub(1)
+        }
+    };
+    let made = Interfaces::create(agent, I_PERFORMANCE_OBSERVER, handle as u64, prototype, &[])?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    if let Some(slot) = agent.host.performances.observers.get_mut(handle) {
+        *slot = Some(Observer { object, callback, single: None, types: Vec::new(), buffer: Vec::new(), asks_dropped: false });
+    }
+    Ok(made)
+}
+
+/// The type of entry of this name.
+fn kind_named(name: &[u16]) -> Option<u8> {
+    TYPES.iter().position(|&known| is(name, known)).map(|at| at as u8)
+}
+
+/// `observe(options)` (Performance Timeline §5.1), whose members are read in the order of their names. A type that Flint has no entries of
+/// is left out, which the console says.
+#[unconfined]
+fn observe(agent: &mut Agent<Window>, this: Value, handle: u64, options: Value, budget: u32) -> Completion<Value> {
+    check_dictionary(agent, options)?;
+    let buffered = member_flag(agent, options, b"buffered", budget)?;
+    let given = member_value(agent, options, b"entryTypes", budget)?;
+    let mut several: Option<Vec<Vec<u16>>> = None;
+    if given != Value::Undefined {
+        if !given.is_object() {
+            return Err(agent.type_error(b"The entry types are no list"));
+        }
+        let values = agent.iterable_to_list(given, budget)?;
+        let base = agent.roots.len();
+        agent.roots.extend_from_slice(&values);
+        let mut names: Vec<Vec<u16>> = Vec::new();
+        for &value in &values {
+            names.push(text(agent, value, budget)?);
+        }
+        agent.roots.truncate(base);
+        several = Some(names);
+    }
+    let given = member_value(agent, options, b"type", budget)?;
+    let one = if given == Value::Undefined { None } else { Some(text(agent, given, budget)?) };
+    let (names, single) = match (several, one) {
+        (None, None) => return Err(agent.type_error(b"The options give neither entryTypes nor type")),
+        (Some(_), Some(_)) => return Err(agent.type_error(b"The options give entryTypes and another member")),
+        (Some(names), None) => {
+            if buffered.is_some() {
+                return Err(agent.type_error(b"The options give entryTypes and another member"));
+            }
+            (names, false)
+        }
+        (None, Some(name)) => (vec![name], true),
+    };
+    let Some(observer) = agent.host.performances.observer_mut(handle) else { return Err(Abrupt::Defect) };
+    if observer.single == Some(!single) {
+        return Err(exception::throw(agent, b"InvalidModificationError", b"An observer observes by entryTypes or by type, not by both"));
+    }
+    observer.single = Some(single);
+    observer.asks_dropped = true;
+    let mut kinds: Vec<u8> = Vec::new();
+    for name in &names {
+        match kind_named(name) {
+            Some(kind) => kinds.push(kind),
+            None => {
+                let mut said = crate::text::units(b"PerformanceObserver: there are no entries of the type ");
+                said.extend_from_slice(name);
+                agent.host.log(crate::window::Severity::Warn, &said);
+            }
+        }
+    }
+    if kinds.len() == 0 {
+        return Ok(Value::Undefined);
+    }
+    let Some(observer) = agent.host.performances.observer_mut(handle) else { return Err(Abrupt::Defect) };
+    if single {
+        for &kind in &kinds {
+            if !observer.types.contains(&kind) {
+                observer.types.push(kind);
+            }
+        }
+    } else {
+        observer.types = kinds.clone();
+    }
+    if !agent.host.page.timeline.observers.contains(&this) {
+        agent.host.page.timeline.observers.push(this);
+    }
+    if buffered != Some(true) {
+        return Ok(Value::Undefined);
+    }
+    navigation_entry(agent)?;
+    // A navigation's entry is given once it is complete, and then to all.
+    let is_loaded = agent.host.page.timeline.reached.get(LOAD_END).map_or(false, |at| at.is_some());
+    let mut past: Vec<Value> = Vec::new();
+    for &entry in &agent.host.page.timeline.entries {
+        let Some(held) = platform(agent, entry).and_then(|(_, handle)| agent.host.performances.held(handle)) else { continue };
+        if kinds.contains(&held.kind) && (held.kind != NAVIGATION || is_loaded) {
+            past.push(entry);
+        }
+    }
+    if past.len() > 0 {
+        let Some(observer) = agent.host.performances.observer_mut(handle) else { return Err(Abrupt::Defect) };
+        observer.buffer.extend_from_slice(&past);
+        tell_later(agent)?;
+    }
+    Ok(Value::Undefined)
+}
+
+// ---- Members
+
+/// `supportedEntryTypes`, one array for each window.
+#[unconfined]
+fn supported(agent: &mut Agent<Window>, budget: u32) -> Completion<Value> {
+    let known = agent.host.page.timeline.types;
+    if known.is_object() {
+        return Ok(known);
+    }
+    let base = agent.roots.len();
+    let mut names: Vec<Value> = Vec::new();
+    for &name in &TYPES {
+        let name = agent.ascii(name)?;
+        agent.roots.push(name);
+        names.push(name);
+    }
+    let made = frozen(agent, &names, budget);
+    agent.roots.truncate(base);
+    let made = made?;
+    agent.host.page.timeline.types = made;
+    Ok(made)
+}
+
+/// The one object of `performance.timing` or `performance.navigation`.
+#[unconfined]
+fn own(agent: &mut Agent<Window>, place: u8) -> Completion<Value> {
+    let timeline = &agent.host.page.timeline;
+    let known = if place == I_PERFORMANCE_TIMING { timeline.timing } else { timeline.visited };
+    if known.is_object() {
+        return Ok(known);
+    }
+    let made = Interfaces::own_object(agent, place, 0)?;
+    if place == I_PERFORMANCE_TIMING {
+        agent.host.page.timeline.timing = made;
+    } else {
+        agent.host.page.timeline.visited = made;
+    }
+    Ok(made)
+}
+
+/// The value of an attribute of these interfaces; None for any other function.
+#[unconfined]
+fn attribute(agent: &mut Agent<Window>, id: u32, this: Value) -> Completion<Option<Value>> {
+    if let Some(at) = timing(&agent.host, id) {
+        return Ok(Some(Value::Number(from_i64(at))));
+    }
+    let visit = agent.host.page.timeline.visit;
+    match id {
+        PERFORMANCE_TIME_ORIGIN => return Ok(Some(Value::Number(from_i64(agent.host.page.began_at)))),
+        PERFORMANCE_TIMING => return Ok(Some(own(agent, I_PERFORMANCE_TIMING)?)),
+        PERFORMANCE_NAVIGATION => return Ok(Some(own(agent, I_PERFORMANCE_NAVIGATION)?)),
+        PERFORMANCE_NAVIGATION_TYPE => return Ok(Some(Value::Number(from_u32(visit.number())))),
+        PERFORMANCE_NAVIGATION_REDIRECT_COUNT => return Ok(Some(Value::Number(from_u32(0)))),
+        _ => {}
+    }
+    let Some((class, handle)) = platform(agent, this) else { return Ok(None) };
+    if !is_held(class) {
+        return Ok(None);
+    }
+    let Some(held) = agent.host.performances.held(handle) else { return Err(Abrupt::Defect) };
+    for &(getter, _, step) in &MILESTONES {
+        if getter == id {
+            return Ok(Some(Value::Number(time_of(&agent.host, step))));
+        }
+    }
+    Ok(Some(match id {
+        PERFORMANCE_ENTRY_NAME => held.name,
+        PERFORMANCE_ENTRY_ENTRY_TYPE => {
+            let Some(&name) = TYPES.get(held.kind as usize) else { return Err(Abrupt::Defect) };
+            agent.ascii(name)?
+        }
+        PERFORMANCE_ENTRY_START_TIME => Value::Number(held.start),
+        // A navigation lasts until its document has loaded.
+        PERFORMANCE_ENTRY_DURATION => Value::Number(if held.kind == NAVIGATION { time_of(&agent.host, LOAD_END) } else { held.duration }),
+        PERFORMANCE_MARK_DETAIL | PERFORMANCE_MEASURE_DETAIL => held.detail,
+        PERFORMANCE_RESOURCE_TIMING_INITIATOR_TYPE => agent.ascii(b"navigation")?,
+        PERFORMANCE_RESOURCE_TIMING_NEXT_HOP_PROTOCOL => agent.ascii(b"")?,
+        PERFORMANCE_RESOURCE_TIMING_RESPONSE_STATUS => Value::Number(from_u32(agent.host.page.status as u32)),
+        PERFORMANCE_NAVIGATION_TIMING_TYPE => agent.ascii(visit.name())?,
+        PERFORMANCE_RESOURCE_TIMING_WORKER_START | PERFORMANCE_RESOURCE_TIMING_REDIRECT_START | PERFORMANCE_RESOURCE_TIMING_REDIRECT_END | PERFORMANCE_RESOURCE_TIMING_FETCH_START
+        | PERFORMANCE_RESOURCE_TIMING_DOMAIN_LOOKUP_START | PERFORMANCE_RESOURCE_TIMING_DOMAIN_LOOKUP_END | PERFORMANCE_RESOURCE_TIMING_CONNECT_START
+        | PERFORMANCE_RESOURCE_TIMING_CONNECT_END | PERFORMANCE_RESOURCE_TIMING_SECURE_CONNECTION_START | PERFORMANCE_RESOURCE_TIMING_REQUEST_START
+        | PERFORMANCE_RESOURCE_TIMING_TRANSFER_SIZE | PERFORMANCE_RESOURCE_TIMING_ENCODED_BODY_SIZE | PERFORMANCE_RESOURCE_TIMING_DECODED_BODY_SIZE
+        | PERFORMANCE_NAVIGATION_TIMING_UNLOAD_EVENT_START | PERFORMANCE_NAVIGATION_TIMING_UNLOAD_EVENT_END | PERFORMANCE_NAVIGATION_TIMING_REDIRECT_COUNT => {
+            Value::Number(from_u32(0))
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// The default `toJSON` of the interface at `place` (Web IDL §3.7.7.1.1): its attributes, those of the interfaces it inherits from first.
+#[unconfined]
+fn to_json(agent: &mut Agent<Window>, place: u8, this: Value) -> Completion<Value> {
+    let prototype = agent.intrinsic(Intrinsic::ObjectPrototype);
+    let made = agent.object(Kind::Ordinary, prototype)?;
+    agent.roots.push(Value::Object(made));
+    let mut above: usize = 0;
+    // An interface comes after the one it inherits from.
+    for &(_, _, _, _, first, count, _) in &INTERFACES {
+        if Interfaces::inherits(place as usize, above) {
+            for &(name, kind, getter, _, flags) in MEMBERS.iter().skip(first as usize).take(count as usize) {
+                if kind != ATTRIBUTE || flags & STATIC != 0 {
+                    continue;
+                }
+                let Some(value) = attribute(agent, getter, this)? else { return Err(Abrupt::Defect) };
+                agent.roots.push(value);
+                let key = agent.key(name)?;
+                let put = agent.put_own(made, key, Property::plain(value));
+                agent.roots.pop();
+                put?;
+            }
+        }
+        above = above.saturating_add(1);
+    }
+    Ok(Value::Object(made))
+}
+
+/// The members of these interfaces; None if `id` is of another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    let place = match FUNCTIONS.get((id as usize).wrapping_sub(1)) {
+        Some(&(place, _, _, _)) => place,
+        None => return Ok(None),
+    };
+    if !matches!(place, I_PERFORMANCE | I_PERFORMANCE_ENTRY | I_PERFORMANCE_MARK | I_PERFORMANCE_MEASURE | I_PERFORMANCE_NAVIGATION | I_PERFORMANCE_OBSERVER
+        | I_PERFORMANCE_OBSERVER_ENTRY_LIST | I_PERFORMANCE_RESOURCE_TIMING | I_PERFORMANCE_TIMING | I_PERFORMANCE_NAVIGATION_TIMING)
+    {
+        return Ok(None);
+    }
+    let base = agent.roots.len();
+    let value = run(agent, id, place, this, arguments, new_target, budget);
+    agent.roots.truncate(base);
+    Ok(Some(value?))
+}
+
+#[unconfined]
+fn run(agent: &mut Agent<Window>, id: u32, place: u8, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+    match id {
+        PERFORMANCE_NOW => return Ok(Value::Number(now(agent)?)),
+        PERFORMANCE_TO_JSON | PERFORMANCE_ENTRY_TO_JSON | PERFORMANCE_NAVIGATION_TO_JSON | PERFORMANCE_RESOURCE_TIMING_TO_JSON | PERFORMANCE_TIMING_TO_JSON
+        | PERFORMANCE_NAVIGATION_TIMING_TO_JSON => return to_json(agent, place, this),
+        PERFORMANCE_GET_ENTRIES | PERFORMANCE_GET_ENTRIES_BY_TYPE | PERFORMANCE_GET_ENTRIES_BY_NAME => {
+            navigation_entry(agent)?;
+            let all = agent.host.page.timeline.entries.clone();
+            return entries(agent, &all, (id == PERFORMANCE_GET_ENTRIES_BY_NAME, id == PERFORMANCE_GET_ENTRIES_BY_TYPE), arguments, budget);
+        }
+        PERFORMANCE_MARK => return add_entry(agent, MARK, arguments, budget),
+        PERFORMANCE_MEASURE => return add_entry(agent, MEASURE, arguments, budget),
+        PERFORMANCE_CLEAR_MARKS => return clear(agent, MARK, argument(arguments, 0), budget),
+        PERFORMANCE_CLEAR_MEASURES => return clear(agent, MEASURE, argument(arguments, 0), budget),
+        // There are no entries of resources, so there is no buffer of them to clear or to fill.
+        PERFORMANCE_CLEAR_RESOURCE_TIMINGS => return Ok(Value::Undefined),
+        PERFORMANCE_SET_RESOURCE_TIMING_BUFFER_SIZE => {
+            agent.to_number(argument(arguments, 0), budget)?;
+            return Ok(Value::Undefined);
+        }
+        NEW_PERFORMANCE_MARK => return new_mark(agent, arguments, new_target, budget),
+        NEW_PERFORMANCE_OBSERVER => return new_observer(agent, argument(arguments, 0), new_target, budget),
+        PERFORMANCE_OBSERVER_SUPPORTED_ENTRY_TYPES => return supported(agent, budget),
+        _ => {}
+    }
+    if let Some(value) = attribute(agent, id, this)? {
+        return Ok(value);
+    }
+    let Some((_, handle)) = platform(agent, this) else { return Err(Abrupt::Defect) };
+    match id {
+        PERFORMANCE_OBSERVER_ENTRY_LIST_GET_ENTRIES | PERFORMANCE_OBSERVER_ENTRY_LIST_GET_ENTRIES_BY_TYPE | PERFORMANCE_OBSERVER_ENTRY_LIST_GET_ENTRIES_BY_NAME => {
+            let Some(held) = agent.host.performances.held(handle) else { return Err(Abrupt::Defect) };
+            let all = held.list.clone();
+            let by = (id == PERFORMANCE_OBSERVER_ENTRY_LIST_GET_ENTRIES_BY_NAME, id == PERFORMANCE_OBSERVER_ENTRY_LIST_GET_ENTRIES_BY_TYPE);
+            entries(agent, &all, by, arguments, budget)
+        }
+        PERFORMANCE_OBSERVER_OBSERVE => observe(agent, this, handle, argument(arguments, 0), budget),
+        PERFORMANCE_OBSERVER_DISCONNECT => {
+            agent.host.page.timeline.observers.retain(|one| *one != this);
+            let Some(observer) = agent.host.performances.observer_mut(handle) else { return Err(Abrupt::Defect) };
+            observer.buffer = Vec::new();
+            observer.types = Vec::new();
+            Ok(Value::Undefined)
+        }
+        PERFORMANCE_OBSERVER_TAKE_RECORDS => {
+            let Some(observer) = agent.host.performances.observer_mut(handle) else { return Err(Abrupt::Defect) };
+            let taken = std::mem::replace(&mut observer.buffer, Vec::new());
+            entries(agent, &taken, (false, false), &[], budget)
+        }
+        _ => Err(Abrupt::Defect),
+    }
+}
