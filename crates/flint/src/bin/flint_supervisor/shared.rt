@@ -8,6 +8,8 @@ use flint_session::storage::Area;
 use flint_transport::base64;
 use flint_wire::text::Text;
 use slither::Url;
+use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 use std::vec::Vec;
 
 /// After how many writes a page is told that they are heard, so that it need not keep them in mind.
@@ -22,29 +24,76 @@ pub struct Change {
     /// What the key has from now on, and what it had; None for nothing.
     pub value: Option<Vec<u8>>,
     pub old: Option<Vec<u8>>,
-    /// The address of the page that made the change.
-    pub url: Vec<u8>,
+    /// The address of the page that made the change, which many have in common.
+    pub url: Rc<Vec<u8>>,
     /// Script hears of it. It does not of a write of its own that there was no room for, which is taken back.
     pub is_told: bool,
+}
+
+/// The changes of one area that a page is yet to be told of, in order.
+#[derive(Drop)]
+struct Waiting {
+    changes: VecDeque<Change>,
+    /// How many were told before the first of them, and the place of each key's among all.
+    first: usize,
+    places: HashMap<Vec<u8>, usize>,
+}
+
+impl Waiting {
+    fn new() -> Waiting {
+        Waiting { changes: VecDeque::new(), first: 0, places: HashMap::new() }
+    }
+
+    fn add(&mut self, change: Change) {
+        let Some(key) = &change.key else {
+            // What was changed before it is gone with it.
+            *self = Waiting::new();
+            self.changes.push_back(change);
+            return;
+        };
+        let known = self.places.get(key).and_then(|place| place.checked_sub(self.first)).and_then(|at| self.changes.get_mut(at));
+        if let Some(known) = known {
+            // What the key had before all of them is told, if script is told of any.
+            if !known.is_told {
+                known.old = change.old;
+                known.is_told = change.is_told;
+            }
+            known.value = change.value;
+            known.url = change.url;
+            return;
+        }
+        self.places.insert(key.clone(), self.first.saturating_add(self.changes.len()));
+        self.changes.push_back(change);
+    }
+
+    fn take(&mut self) -> Option<Change> {
+        let change = self.changes.pop_front()?;
+        self.first = self.first.saturating_add(1);
+        if let Some(key) = &change.key {
+            self.places.remove(key);
+        }
+        Some(change)
+    }
 }
 
 /// What a page has been told, and what it is yet to be.
 #[derive(Drop)]
 pub struct Shared {
-    /// How many writes of the page were heard, and how many it was told of; and how many responses to it had cookies.
+    /// How many writes of the page were heard, and how many responses to it had cookies; and how many of both it was told of.
     written: u64,
-    told: u64,
     responses: u64,
+    told: u64,
     /// The cookies that script of the page can read, as it has them; and whether another changed the jar since.
     cookies: Vec<u8>,
     is_due: bool,
-    changes: Vec<Change>,
+    local: Waiting,
+    session: Waiting,
 }
 
 impl Shared {
     /// Of a page that is about to get its copies, at `url`.
     pub fn new(jar: &Jar, url: Option<&Url>) -> Shared {
-        Shared { written: 0, told: 0, responses: 0, cookies: readable(jar, url), is_due: false, changes: Vec::new() }
+        Shared { written: 0, responses: 0, told: 0, cookies: readable(jar, url), is_due: false, local: Waiting::new(), session: Waiting::new() }
     }
 
     /// The page wrote something, which is heard now.
@@ -69,36 +118,31 @@ impl Shared {
     /// Another page changed the storage. Of changes of one key that the page has not read, it is told as of one: what waits is then no more than
     /// the storage has.
     pub fn changed(&mut self, change: Change) {
-        if change.key.is_none() {
-            self.changes.retain(|known| known.area != change.area);
-        } else if let Some(known) = self.changes.iter_mut().find(|known| known.key == change.key && known.area == change.area) {
-            // What the key had before all of them is told, if script is told of any.
-            if !known.is_told {
-                known.old = change.old;
-                known.is_told = change.is_told;
-            }
-            known.value = change.value;
-            known.url = change.url;
-            return;
-        }
-        self.changes.push(change);
+        if change.area == Area::Local { self.local.add(change) } else { self.session.add(change) }
+    }
+
+    /// Whether there is a change to tell.
+    pub fn has_news(&self) -> bool {
+        self.is_due || self.local.changes.len() > 0 || self.session.changes.len() > 0
     }
 
     /// Whether there is anything to tell.
     pub fn waits(&self) -> bool {
-        self.is_due || self.changes.len() > 0 || self.written.saturating_sub(self.told) >= HEARD
+        self.has_news() || self.heard().saturating_sub(self.told) >= HEARD
     }
 
-    /// What the page is to be told, each a frame's payload.
-    pub fn take(&mut self, jar: &Jar, url: Option<&Url>) -> Vec<Vec<u8>> {
+    fn heard(&self) -> u64 {
+        self.written.saturating_add(self.responses)
+    }
+
+    /// What the page is to be told next, each a frame's payload: of many changes as many as have `most` bytes, and the others after it has read.
+    pub fn take(&mut self, jar: &Jar, url: Option<&Url>, most: usize) -> Vec<Vec<u8>> {
         let mut out: Vec<Vec<u8>> = Vec::new();
         if std::mem::replace(&mut self.is_due, false) {
             let now = readable(jar, url);
             if now != self.cookies {
                 self.cookies = now;
                 let mut words = self.begin(b"cookies");
-                words.raw(b",\"responses\":");
-                words.counter(self.responses);
                 words.raw(b",\"list\":[");
                 if let Some(url) = url {
                     snapshot::push_page_cookies(&mut words, jar, url);
@@ -107,7 +151,9 @@ impl Shared {
                 out.push(words.bytes);
             }
         }
-        for change in std::mem::replace(&mut self.changes, Vec::new()) {
+        let mut size: usize = 0;
+        while size < most {
+            let Some(change) = self.local.take().or_else(|| self.session.take()) else { break };
             let mut words = self.begin(b"stored");
             words.raw(if change.area == Area::Local { b",\"area\":\"local\"" } else { b",\"area\":\"session\"" });
             for (name, given) in [(b",\"key\":".as_slice(), &change.key), (b",\"value\":", &change.value), (b",\"old\":", &change.old)] {
@@ -126,15 +172,16 @@ impl Shared {
             words.raw(b",\"told\":");
             words.boolean(change.is_told);
             words.raw(b"}}");
+            size = size.saturating_add(words.bytes.len());
             out.push(words.bytes);
         }
-        if out.len() == 0 && self.written.saturating_sub(self.told) >= HEARD {
+        if out.len() == 0 && self.heard().saturating_sub(self.told) >= HEARD {
             let mut words = self.begin(b"kept");
             words.raw(b"}}");
             out.push(words.bytes);
         }
         if out.len() > 0 {
-            self.told = self.written;
+            self.told = self.heard();
         }
         out
     }
@@ -145,6 +192,8 @@ impl Shared {
         out.raw(name);
         out.raw(b"\":{\"after\":");
         out.counter(self.written);
+        out.raw(b",\"responses\":");
+        out.counter(self.responses);
         out
     }
 }
@@ -166,7 +215,10 @@ mod tests {
     use flint_session::cookie;
     use flint_session::storage::Area;
     use slither::Url;
+    use std::rc::Rc;
     use std::vec::Vec;
+
+    const ALL: usize = usize::MAX;
 
     #[partial]
     fn at(text: &str) -> Url {
@@ -180,7 +232,7 @@ mod tests {
     }
 
     fn change(key: &[u8], value: Option<&[u8]>, old: Option<&[u8]>) -> Change {
-        Change { area: Area::Local, key: Some(key.to_vec()), value: value.map(|value| value.to_vec()), old: old.map(|old| old.to_vec()), url: b"u".to_vec(), is_told: true }
+        Change { area: Area::Local, key: Some(key.to_vec()), value: value.map(|value| value.to_vec()), old: old.map(|old| old.to_vec()), url: Rc::new(b"u".to_vec()), is_told: true }
     }
 
     fn has(words: &[u8], part: &[u8]) -> bool {
@@ -197,7 +249,7 @@ mod tests {
         for (url, header) in [(&other, b"a=1".as_slice()), (&app, b"h=1; HttpOnly"), (&app, b"h=2; HttpOnly")] {
             sets(&mut jar, url, header);
             shared.jar_changed(false, &jar, Some(&app));
-            assert!(shared.take(&jar, Some(&app)).len() == 0);
+            assert!(shared.take(&jar, Some(&app), ALL).len() == 0);
         }
         // Many changes are one view, which is the newest.
         for header in [b"k=1".as_slice(), b"k=2", b"k=3; Path=/elsewhere", b"k=4"] {
@@ -206,15 +258,15 @@ mod tests {
         }
         shared.wrote();
         shared.answered();
-        let told = shared.take(&jar, Some(&app));
+        let told = shared.take(&jar, Some(&app), ALL);
         assert!(told.len() == 1 && has(&told[0], b"{\"cookies\":{\"after\":\"1\",\"responses\":\"1\",\"list\":[") && has(&told[0], b"\"value\":\"4\"") && !has(&told[0], b"\"value\":\"2\""));
-        assert!(!has(&told[0], b"id.example") && shared.take(&jar, Some(&app)).len() == 0);
+        assert!(!has(&told[0], b"id.example") && shared.take(&jar, Some(&app), ALL).len() == 0);
         // What the page set itself it is not told, nor does that make another's change that it cannot read seen.
         sets(&mut jar, &app, b"own=1");
         shared.jar_changed(true, &jar, Some(&app));
         sets(&mut jar, &other, b"a=2");
         shared.jar_changed(false, &jar, Some(&app));
-        assert!(shared.take(&jar, Some(&app)).len() == 0);
+        assert!(shared.take(&jar, Some(&app), ALL).len() == 0);
     }
 
     #[test]
@@ -226,13 +278,13 @@ mod tests {
             shared.changed(change(b"k", Some(if i % 2 == 0 { b"even" } else { b"odd" }), if i == 0 { None } else { Some(if i % 2 == 0 { b"odd" } else { b"even" }) }));
         }
         shared.changed(change(b"other", Some(b"1"), None));
-        let told = shared.take(&jar, None);
+        let told = shared.take(&jar, None, ALL);
         // "b2Rk" is odd, and what the key had before all of them is nothing.
         assert!(told.len() == 2 && has(&told[0], b"\"key\":\"aw==\",\"value\":\"b2Rk\",\"old\":null,\"url\":\"u\",\"told\":true"));
         shared.changed(change(b"k", Some(b"1"), None));
-        shared.changed(Change { area: Area::Local, key: None, value: None, old: None, url: b"u".to_vec(), is_told: true });
+        shared.changed(Change { area: Area::Local, key: None, value: None, old: None, url: Rc::new(b"u".to_vec()), is_told: true });
         shared.changed(change(b"k", Some(b"2"), None));
-        let told = shared.take(&jar, None);
+        let told = shared.take(&jar, None, ALL);
         assert!(told.len() == 2 && has(&told[0], b"\"key\":null") && has(&told[1], b"\"value\":\"Mg==\""));
     }
 
@@ -244,8 +296,32 @@ mod tests {
         for _ in 0..HEARD - 1 {
             shared.wrote();
         }
-        assert!(!shared.waits() && shared.take(&jar, None).len() == 0);
+        assert!(!shared.waits() && shared.take(&jar, None, ALL).len() == 0);
         shared.wrote();
-        assert!(shared.waits() && shared.take(&jar, None) == [b"{\"kept\":{\"after\":\"64\"}}".to_vec()] && !shared.waits());
+        assert!(shared.waits() && shared.take(&jar, None, ALL) == [b"{\"kept\":{\"after\":\"64\",\"responses\":\"0\"}}".to_vec()] && !shared.waits());
+    }
+
+    #[test]
+    #[unconfined]
+    #[partial]
+    fn a_hundred_thousand_changes_wait_and_go_in_pieces() {
+        let jar = cookie::jar();
+        let mut shared = Shared::new(&jar, None);
+        let start = std::time::Instant::now();
+        for round in [b"1".as_slice(), b"2"] {
+            for i in 0..100_000u32 {
+                shared.changed(change(&i.to_le_bytes(), Some(round), None));
+            }
+        }
+        let (mut count, mut pieces): (usize, u32) = (0, 0);
+        while shared.has_news() {
+            let told = shared.take(&jar, None, 100_000);
+            let size = told.iter().fold(0usize, |size, words| size.saturating_add(words.len()));
+            assert!(size < 101_000 && told.iter().all(|words| has(words, b"\"value\":\"Mg==\"")));
+            count = count.saturating_add(told.len());
+            pieces = pieces.saturating_add(1);
+        }
+        // Each once, in their order, with its last value; and in time that grows as they do.
+        assert!(count == 100_000 && pieces > 50 && start.elapsed().as_secs() < 5);
     }
 }

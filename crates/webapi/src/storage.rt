@@ -14,8 +14,9 @@ use flint_js::value::{Value, from_u64};
 use flint_js::number::to_uint32;
 use nest::events::Target;
 use flint_session::cookie as cookies;
-use flint_session::storage::Area;
+use flint_session::storage::{Area, Item};
 use slither::Url;
+use std::collections::{HashMap, VecDeque};
 use std::vec::Vec;
 
 /// How a script sees cookies: that of a document which is the top level's own.
@@ -39,46 +40,78 @@ pub struct Lately {
     pub is_shared: bool,
     writes: u64,
     responses: u64,
+    /// Those of both that the session had heard of, as it said last.
+    heard: (u64, u64),
+    local: Items,
+    session: Items,
     /// In the order in which the page did it.
-    done: Vec<Done>,
+    cookies: VecDeque<Baked>,
 }
 
-/// One of the page's own changes, with its number among its writes or its responses.
+/// The items of an area that the page wrote or removed lately.
 #[derive(Drop)]
-enum Done {
-    Item(u64, Area, Vec<u8>),
-    Clear(u64, Area),
-    Cookie { number: u64, by_response: bool, url: Url, header: Vec<u8>, time: u64, context: Context },
+struct Items {
+    /// The number of the last write of each key, and of the last clear of them all, 0 for none.
+    last: HashMap<Vec<u8>, u64>,
+    cleared: u64,
+    /// The writes in order, so that those which were heard go from the front.
+    order: VecDeque<(u64, Vec<u8>)>,
+}
+
+/// A cookie that the page's script set, or a response to it, with its number among those.
+#[derive(Drop)]
+struct Baked {
+    number: u64,
+    by_response: bool,
+    url: Url,
+    header: Vec<u8>,
+    time: u64,
+    context: Context,
+}
+
+impl Items {
+    fn new() -> Items {
+        Items { last: HashMap::new(), cleared: 0, order: VecDeque::new() }
+    }
+
+    fn heard(&mut self, writes: u64) {
+        while self.order.front().map_or(false, |first| first.0 <= writes) {
+            let Some((number, key)) = self.order.pop_front() else { return };
+            if self.last.get(&key) == Some(&number) {
+                self.last.remove(&key);
+            }
+        }
+    }
 }
 
 impl Lately {
     pub fn new() -> Lately {
-        Lately { is_shared: false, writes: 0, responses: 0, done: Vec::new() }
+        Lately { is_shared: false, writes: 0, responses: 0, heard: (0, 0), local: Items::new(), session: Items::new(), cookies: VecDeque::new() }
+    }
+
+    fn items(&mut self, area: Area) -> &mut Items {
+        if area == Area::Local { &mut self.local } else { &mut self.session }
     }
 
     /// How many changes are kept in mind.
     #[cfg(test)]
     pub fn count(&self) -> usize {
-        self.done.len()
+        self.local.order.len().saturating_add(self.session.order.len()).saturating_add(self.cookies.len())
     }
 
-    /// Forgets the writes up to `writes`, and if it is given the responses up to there, which the session has by now.
-    fn heard(&mut self, writes: u64, responses: Option<u64>) {
-        self.done.retain(|done| match done {
-            Done::Item(number, _, _) | Done::Clear(number, _) => *number > writes,
-            Done::Cookie { number, by_response: false, .. } => *number > writes,
-            Done::Cookie { number, by_response: true, .. } => responses.map_or(true, |responses| *number > responses),
-        });
+    /// Forgets the changes that the session has heard of by now: so many writes, and so many responses.
+    fn heard(&mut self, writes: u64, responses: u64) {
+        self.heard = (writes, responses);
+        self.local.heard(writes);
+        self.session.heard(writes);
+        while self.cookies.front().map_or(false, |first| is_heard(first, self.heard)) {
+            self.cookies.pop_front();
+        }
     }
+}
 
-    /// Whether the page itself changed this key later than the session has heard, or all of the area.
-    fn has_changed(&self, area: Area, key: &[u8]) -> bool {
-        self.done.iter().any(|done| match done {
-            Done::Item(_, of, known) => *of == area && known.as_slice() == key,
-            Done::Clear(_, of) => *of == area,
-            Done::Cookie { .. } => false,
-        })
-    }
+fn is_heard(baked: &Baked, heard: (u64, u64)) -> bool {
+    baked.number <= if baked.by_response { heard.1 } else { heard.0 }
 }
 
 /// A response to the page sets these cookies, which its copy has by now, the last of them with `time` in seconds.
@@ -89,59 +122,60 @@ pub fn answered(host: &mut Window, url: &Url, headers: Vec<Vec<u8>>, time: u64, 
     }
     let number = host.lately.responses;
     for header in headers {
-        host.lately.done.push(Done::Cookie { number, by_response: true, url: url.clone(), header, time, context });
+        host.lately.cookies.push_back(Baked { number, by_response: true, url: url.clone(), header, time, context });
     }
 }
 
 /// What the page is told of its copies, by the session.
 #[derive(Drop)]
 pub enum Shared {
-    /// The cookies as the session has them for the page, with `writes` and `responses` of its own in them.
-    Cookies { writes: u64, responses: u64, jar: Jar },
+    /// The cookies as the session has them for the page.
+    Cookies(Jar),
     /// Another page changed an item, None for all of an area, or the session had no room for the page's own, of which script is not told.
-    Stored { writes: u64, area: Area, key: Option<Vec<u8>>, value: Option<Vec<u8>>, old: Option<Vec<u8>>, url: Vec<u8>, is_told: bool },
-    Kept { writes: u64 },
+    Stored { area: Area, key: Option<Vec<u8>>, value: Option<Vec<u8>>, old: Option<Vec<u8>>, url: Vec<u8>, is_told: bool },
+    Kept,
 }
 
-/// Takes a change that the session tells of, under what the page did since.
+/// Takes a change that the session tells of, under what the page did since: `heard` is how many of the page's own writes were heard before it, and how many
+/// responses to it that set cookies.
 #[unconfined]
-pub fn shared(agent: &mut Agent<Window>, told: Shared) -> Completion<()> {
+pub fn shared(agent: &mut Agent<Window>, heard: (u64, u64), told: Shared) -> Completion<()> {
+    agent.host.lately.heard(heard.0, heard.1);
     match told {
-        Shared::Kept { writes } => {
-            agent.host.lately.heard(writes, None);
-            Ok(())
-        }
-        Shared::Cookies { writes, responses, jar } => {
+        Shared::Kept => Ok(()),
+        Shared::Cookies(jar) => {
             let host = &mut agent.host;
-            host.lately.heard(writes, Some(responses));
             host.jar = jar;
-            for done in &host.lately.done {
-                if let Done::Cookie { url, header, time, context, .. } = done {
-                    let _ = cookies::set(&mut host.jar, url, header, *time, *context);
+            for baked in &host.lately.cookies {
+                if !is_heard(baked, heard) {
+                    let _ = cookies::set(&mut host.jar, &baked.url, &baked.header, baked.time, baked.context);
                 }
             }
             Ok(())
         }
-        Shared::Stored { writes, area, key, value, old, url, is_told } => {
+        Shared::Stored { area, key, value, old, url, is_told } => {
             let origin = agent.host.origin();
             let host = &mut agent.host;
-            host.lately.heard(writes, None);
-            match &key {
-                Some(key) => if !host.lately.has_changed(area, key) {
-                    match &value {
-                        Some(value) => host.storage.put(&origin, area, key, value),
-                        None => host.storage.remove(&origin, area, key),
-                    }
-                },
-                None => {
-                    let mut gone: Vec<Vec<u8>> = Vec::new();
-                    for index in 0..host.storage.length(&origin, area) {
-                        if let Some(key) = host.storage.key(&origin, area, index).filter(|key| !host.lately.has_changed(area, key)) {
-                            gone.push(key);
+            let own = host.lately.items(area);
+            // Its own clear, which the session has not heard of, holds against all that came before it.
+            if own.cleared <= heard.0 {
+                match &key {
+                    Some(key) => if !own.last.contains_key(key) {
+                        match &value {
+                            Some(value) => host.storage.put(&origin, area, key, value),
+                            None => host.storage.remove(&origin, area, key),
                         }
-                    }
-                    for key in &gone {
-                        host.storage.remove(&origin, area, key);
+                    },
+                    None => {
+                        // All goes at once, and what the page wrote since comes back at once.
+                        let mut back: Vec<Item> = Vec::new();
+                        for key in own.last.keys() {
+                            if let Some(value) = host.storage.get(&origin, area, key) {
+                                back.push(Item { key: key.clone(), value });
+                            }
+                        }
+                        host.storage.clear(&origin, area);
+                        host.storage.refill(&origin, area, back);
                     }
                 }
             }
@@ -155,17 +189,35 @@ pub fn shared(agent: &mut Agent<Window>, told: Shared) -> Completion<()> {
 }
 
 impl Window {
+    /// Sets an item as `setItem` does, for a test of many.
+    #[cfg(test)]
+    pub fn set_item(&mut self, area: Area, key: Vec<u8>, value: Vec<u8>) {
+        let origin = self.origin();
+        assert!(self.storage.set(&origin, area, &key, &value).is_ok());
+        self.wrote(Write::Set(area, key, value), 0);
+    }
+
     /// The page writes something, which its copy has by now.
     fn wrote(&mut self, write: Write, time: u64) {
         let number = self.lately.writes.saturating_add(1);
         self.lately.writes = number;
         if self.lately.is_shared {
-            let done = match &write {
-                Write::Set(area, key, _) | Write::Remove(area, key) => Done::Item(number, *area, key.clone()),
-                Write::Clear(area) => Done::Clear(number, *area),
-                Write::Cookie(header) => Done::Cookie { number, by_response: false, url: self.page.source().clone(), header: header.clone(), time, context: SCRIPT },
-            };
-            self.lately.done.push(done);
+            match &write {
+                Write::Set(area, key, _) | Write::Remove(area, key) => {
+                    let items = self.lately.items(*area);
+                    items.last.insert(key.clone(), number);
+                    items.order.push_back((number, key.clone()));
+                }
+                Write::Clear(area) => {
+                    let items = self.lately.items(*area);
+                    *items = Items::new();
+                    items.cleared = number;
+                }
+                Write::Cookie(header) => {
+                    let url = self.page.source().clone();
+                    self.lately.cookies.push_back(Baked { number, by_response: false, url, header: header.clone(), time, context: SCRIPT });
+                }
+            }
         }
         self.writes.push(write);
     }
