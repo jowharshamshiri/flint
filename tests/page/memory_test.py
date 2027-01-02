@@ -1,4 +1,4 @@
-"""The memory of a session: its processes have at most 512 MiB in use together (docs/specification.md §11).
+"""The memory of a session: its processes have at most 512 MiB in use together, or what its configuration says (docs/specification.md §11).
 
     memory_test.py FLINT GREEDY_WORKER GREEDY_SUPERVISOR TRAPPED_WORKER [PART...]
 
@@ -8,7 +8,7 @@ RESOURCE_LIMIT, and the same session goes on. `evaluated` has a page compile new
 of a page's scripts). `elements` has a page of 20,000 nodes shown within the memory. `values` has long values
 of a style sheet apply to few elements and to many. `long_values` has custom properties of 100 KB each, more than the memory holds: from script,
 from style sheets, from `style` attributes and from var(). `article` has a page of the shape of a long article shown within half of the memory.
-`spaces` reads the address space
+`raised` has both again in a session of 1024 MiB, and a page that needs more than 512 shown there. `spaces` reads the address space
 that each process may have. `without_a_page` has a supervisor take the memory, which ends the session. `crash` has a worker end as a program out of stack does, which is no want of the session's memory. The pages are served by this driver on loopback.
 FLINT is the launcher of a flint_runtime folder, as are the others, whose worker or supervisor is one of //tests/children.
 """
@@ -126,6 +126,29 @@ def ceiling(launchers, origin):
             check(processes(flint).get("flint_superviso") == named["flint_superviso"] and flint.close() == 0, "and the supervisor went on until its close")
 
 
+def raised(launchers, origin):
+    more = {"limits": {"memoryMiB": 1024}}
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launchers[1], [origin], folder, more=more)
+        meter = Meter(processes(flint).values())
+        answer = flint.ask("viewport", width=800, height=600)
+        most = meter.end()
+        said = flint.last["error"]["message"] if answer == "RESOURCE_LIMIT" else None
+        check(said == MESSAGE.replace("512", "1024"), "a session of 1024 MiB says so when a page has taken them", flint.last)
+        check(800 * MIB < most <= 1024 * MIB, f"and had at most those: {most / MIB:.0f}, by {meter.looks} looks", most)
+        check(flint.close() == 0, "close ends flint with 0")
+        # Memory that no limit of a page counts, past what a session has by default.
+        source = "() => { const long = 'a'.repeat(100000); for (let i = 0; i < 5000; i++) document.body.appendChild(document.createElement('div')).style.setProperty('--p' + i, long + i); return document.body.childElementCount; }"
+        for given, wanted in [(None, "RESOURCE_LIMIT"), (more, {"value": 5001})]:
+            flint = Flint(launchers[0], [origin], folder, 60000, more=given)
+            flint.ask("navigate", url=origin + "/")
+            answer = flint.ask("evaluate", source=source)
+            used = sum(peak(pid) for pid in processes(flint).values())
+            check(answer == wanted, f"a page that needs more than 512 MiB, with limits {given}", (answer, used // MIB))
+            check(given is None or used > 512 * MIB, f"which had {used / MIB:.0f} MiB", used)
+            check(flint.close() == 0, "close ends flint with 0")
+
+
 def natively(launchers, origin):
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launchers[0], [origin], folder, 60000)
@@ -219,8 +242,13 @@ def article(launchers, origin):
 
 
 def spaces(launchers, origin):
+    for memory, space in [(512, 3), (1024, 5), (2048, 9)]:
+        spaces_of(launchers, origin, memory, space)
+
+
+def spaces_of(launchers, origin, memory, space):
     with tempfile.TemporaryDirectory() as folder:
-        flint = Flint(launchers[0], [origin], folder, 20000)
+        flint = Flint(launchers[0], [origin], folder, 20000, more={"limits": {"memoryMiB": memory}})
         # The network helper starts for the page, and the codec helper for its text.
         shown = isinstance(flint.ask("navigate", url=origin + "/"), dict) and isinstance(flint.ask("screenshot"), dict)
         found = {}
@@ -229,9 +257,9 @@ def spaces(launchers, origin):
                 soft, hard = next(line.split()[3:5] for line in limits if line.startswith("Max address space"))
             found[name] = (soft, hard)
         del found["flint"]
-        less, more = (str(1024 * MIB),) * 2, (str(3 * 1024 * MIB),) * 2
+        less, more = (str(1024 * MIB),) * 2, (str(space * 1024 * MIB),) * 2
         check(shown and found == {"flint_superviso": less, "flint_network": less, "flint_codec": less, "flint_worker": more},
-              "a worker has 3 GiB of address space, and every other process 1 GiB", found)
+              f"a worker of a session of {memory} MiB has {space} GiB of address space, and every other process 1 GiB", found)
         check(flint.close() == 0, "close ends flint with 0")
 
 
@@ -254,7 +282,7 @@ def main():
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [ceiling, natively, evaluated, elements, values, long_values, article, spaces, without_a_page, crash]:
+    for part in [ceiling, raised, natively, evaluated, elements, values, long_values, article, spaces, without_a_page, crash]:
         if len(sys.argv) < 6 or part.__name__ in sys.argv[5:]:
             part(launchers, origin)
     server.shutdown()

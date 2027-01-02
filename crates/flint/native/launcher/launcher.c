@@ -93,9 +93,20 @@ enum { PRIVATE_FOLDER = 5, PROGRAM_FD = 1000 };
 #define MAX_PAGES 4
 #define MAX_CHILDREN (2 * MAX_PAGES + 1)
 
-// The memory that the session's processes may have in use together (docs/specification.md §11: 512 MiB), less what they may take
-// between two looks at it and what no look sees, such as pipes and page tables (docs/interfaces.md says how that was measured).
-#define BUDGET_KIB (480L * 1024)
+// The memory that the session's processes may have in use together, in MiB: the least and the most that a configuration may set
+// (docs/specification.md §8.1, limits.memoryMiB). MARGIN_MIB of it is kept for what they may take between two looks at it and for what no
+// look sees, such as pipes and page tables (docs/interfaces.md says how that was measured).
+#define LEAST_MEMORY_MIB 512L
+#define MOST_MEMORY_MIB 2048L
+#define MARGIN_MIB 32L
+static long memory_mib = LEAST_MEMORY_MIB;
+// Whether what the session may have is settled: the supervisor has set it, or a child was started, which has its address space by it.
+static bool memory_settled = false;
+
+static long budget_kib(void) {
+  return (memory_mib - MARGIN_MIB) * 1024;
+}
+
 // The next look comes before a process could fill the room that is left: faster than any was measured to, in KiB a millisecond.
 #define FILL_KIB_PER_MS (8L * 1024)
 
@@ -104,8 +115,11 @@ enum { PRIVATE_FOLDER = 5, PROGRAM_FD = 1000 };
 // doubling maps up to four times what it holds, since half of its room may be empty and a block is mapped in whole units.
 #define SPACE_KIB (1L * 1024 * 1024)
 #define RESERVE_KIB (256L * 1024)
-#define WORKER_SPACE_KIB (3L * 1024 * 1024)
-_Static_assert(4 * BUDGET_KIB + RESERVE_KIB < WORKER_SPACE_KIB, "a worker runs out of address space before the session is over its memory");
+
+// A worker's: 3 GiB for a session of 512 MiB, 9 GiB for one of 2048.
+static long worker_space_kib(void) {
+  return (4 * budget_kib() + RESERVE_KIB) / SPACE_KIB * SPACE_KIB + SPACE_KIB;
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Diagnostics: one JSON line on standard error (wire-v1.json, "diagnostic"), with no host path.
@@ -546,7 +560,7 @@ static _Noreturn void become(enum role role, uid_t uid, gid_t gid, int program, 
   if (syscall(SYS_close_range, (unsigned)count, PROGRAM_FD - 1, 0) != 0) sandbox_failed("closing descriptors");
   if (syscall(SYS_close_range, PROGRAM_FD + 1, ~0U, 0) != 0) sandbox_failed("closing descriptors");
   limit(RLIMIT_NOFILE, 64, "RLIMIT_NOFILE");
-  limit(RLIMIT_AS, (rlim_t)(role == WORKER ? WORKER_SPACE_KIB : SPACE_KIB) * 1024, "RLIMIT_AS");
+  limit(RLIMIT_AS, (rlim_t)(role == WORKER ? worker_space_kib() : SPACE_KIB) * 1024, "RLIMIT_AS");
   if (role != SUPERVISOR) {
     // A worker or a helper writes no file and starts no process; its outputs are a FIFO and
     // /dev/null. The supervisor's standard output and error are the operator's, which may be files.
@@ -695,6 +709,7 @@ static const char *spawn_child(uint64_t generation, enum role role, uint64_t of_
     if (!children[i].used) slot = &children[i];
   }
   if (slot == NULL) return "too many children";
+  memory_settled = true;
   int page = 0;
   if (role == WORKER) {
     bool taken[MAX_PAGES] = {false};
@@ -814,13 +829,14 @@ static bool counter(const char **at, uint64_t *value, char *text, size_t text_si
   return true;
 }
 
-enum op { SPAWN, ATTACHED, TERMINATE };
+enum op { MEMORY, SPAWN, ATTACHED, TERMINATE };
 
 struct control {
   enum op op;
   enum role role;  // for SPAWN
   uint64_t generation;
   uint64_t page;  // for SPAWN of a worker or a codec helper
+  uint64_t mib;   // for MEMORY
   char id[24];
   char generation_text[24];
 };
@@ -843,6 +859,10 @@ static bool parse_control(const char *frame, struct control *c) {
   } else if (literal(&at, "spawn\",\"role\":\"network\"}}")) {
     c->role = NETWORK;
     c->op = SPAWN;
+  } else if (literal(&at, "memory\",\"mib\":")) {
+    char digits[24];
+    c->op = MEMORY;
+    if (!counter(&at, &c->mib, digits, sizeof digits) || !literal(&at, "}}")) return false;
   } else if (literal(&at, "attached\"}}")) {
     c->op = ATTACHED;
   } else if (literal(&at, "terminate\"}}")) {
@@ -892,6 +912,13 @@ static enum served serve_control(int from) {
   struct child *child = find(c.generation);
   bool replied = false;
   switch (c.op) {
+    case MEMORY:
+      // Once, and before any child: what a session may have does not change while it runs, whatever becomes of its supervisor.
+      if (memory_settled || c.mib < LEAST_MEMORY_MIB || c.mib > MOST_MEMORY_MIB) return BROKEN;
+      memory_mib = (long)c.mib;
+      memory_settled = true;
+      replied = reply(&c, "{}", NULL, 0);
+      break;
     case SPAWN: {
       const char *failure = spawn_child(c.generation, c.role, c.page);
       char result[24] = "{}";
@@ -974,7 +1001,7 @@ static struct child *largest_page(void) {
 // alone, until the rest is within; and the session, if it is over the budget without any. Returns after how many milliseconds to look again.
 static int keep_budget(void) {
   long used = session_in_use();
-  while (used > BUDGET_KIB) {
+  while (used > budget_kib()) {
     struct child *one = largest_page();
     if (one == NULL) {
       diagnose("FATAL", "the session's processes took more memory than it may have, without a page", 0);
@@ -990,7 +1017,7 @@ static int keep_budget(void) {
     }
     used = session_in_use();
   }
-  long pause = (BUDGET_KIB - used) / FILL_KIB_PER_MS;
+  long pause = (budget_kib() - used) / FILL_KIB_PER_MS;
   return pause < 1 ? 1 : (int)pause;
 }
 
