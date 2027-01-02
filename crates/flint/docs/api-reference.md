@@ -36,7 +36,7 @@ A JSON file of at most 64 KiB. A member that is not listed here is refused.
 | `viewport` | `{"width","height"}` in CSS pixels, at most 1920 by 1080 | 1280 by 720 |
 | `timeoutMs` | How long a command may take, 100 to 60000 | 30000 |
 | `maxParallelRequests` | How many requests the page may have open at once, 1 to 8 | 8 |
-| `limits` | An object that raises some of the [limits](#limits) for the whole session: `memoryMiB`, 512 to 2048. Each is an integer, and may be left out | the limits as they are there |
+| `limits` | An object that raises some of the [limits](#limits) for the whole session: `memoryMiB` 512 to 2048, `heapMiB` 128 to 512, `scriptMiB` 16 to 64, `decodedMiB` 64 to 256, `timers` 256 to 4096, `taskSteps` 10000000 to 100000000, `requests` 512 to 4096 and `styleSheets` 100 to 1000. Each is an integer, and may be left out | the least of each |
 | `events` | Whether flint writes [events](#events) unasked, `true` or `false` | `false` |
 | `caBundle` | A PEM file of the certificate authorities to trust in place of the packaged ones, at most 4 MiB. A relative path starts at the configuration's folder | the packaged public authorities |
 | `timeZone` | The time zone of the page's `Date`: a name of the IANA Time Zone Database, such as `Europe/Berlin`, in any case of letters. flint does not read the computer's | `UTC` |
@@ -381,32 +381,33 @@ command that failed may have had effects at a server. Send it again only if that
 
 ## Limits
 
-flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state Failed, and a line in the console that names the limit.
+flint enforces each of these. Where a row names a member, the configuration's `limits` may raise it, for the whole session. `timers`, `heapMiB`, `scriptMiB` and
+`decodedMiB` are of a page with its frames, and each opened page has as much; `requests` and `styleSheets` are of a document, and each frame's has as many. "Ends the page" means `RESOURCE_LIMIT`, the state Failed, and a line in the console that names the limit.
 
 | Limit | Value | Past it |
 |---|---|---|
-| Memory of all the session's processes | 512 MiB, or `memoryMiB` of `limits` | Ends the page |
+| Memory of all the session's processes | 512 MiB, or `memoryMiB` | Ends the page |
 | DOM nodes of a document | 100,000 | Ends the page |
 | DOM depth | 256 | Ends the page |
 | Elements that markup has open at once, those within `template` elements counted together | 512 | Ends the page |
 | Attributes of an element in markup, those that a tag repeats among them | 1024 | Ends the page |
 | Copies of formatting elements that markup does not nest right, such as `b` in `<b><p></b>` | 16,777,216 characters of their attributes' names and values, and 32 for each attribute, for one document or one piece of markup that script sets | Ends the page |
 | Nodes looked at for the places that `<template for>` fills | 16,777,216 for one document or one piece of markup that script sets | Ends the page |
-| Style sheets that apply | 100 to a document, and 1000 that differ to its shadow trees. Those of shadow trees with the same text, or that are one object, count as one | Ends the page |
+| Style sheets that apply | 100 to a document, or `styleSheets`, and 1000 that differ to its shadow trees. Those of shadow trees with the same text, or that are one object, count as one | Ends the page |
 | CSS rules in the lists of sheets of shadow trees | 200,000 together: each list that differs from the others counts with all of its rules, though its sheets may be in others too | Ends the page |
 | CSS rules | 100,000, with 2,000,000 declarations and parts of their values together. Each 25 characters of a custom property's name, and of the value of a custom property or a declaration with `var()` or `attr()`, count as one part: 50,000,000 characters are too many | Ends the page |
 | Custom properties of `style` attributes, and values that `var()` puts together | The memory of the session. A value that `var()` makes longer than 1,048,576 characters is invalid | As for memory |
 | Steps to find what one selector of a style sheet matches in the document | 268,435,456, some seconds: with 100,000 elements 2,684 for each, which a selector of thousands of parts passes | Ends the page |
-| JavaScript heap | 128 MiB | Ends the page |
-| Scripts and modules together | 16 MiB | Ends the page |
-| Steps of one task | 10,000,000 | Stops the task, and says so in the console; ends the page if a command waits for it |
+| JavaScript heap | 128 MiB, or `heapMiB` | Ends the page |
+| Scripts and modules together | 16 MiB, or `scriptMiB` | Ends the page |
+| Steps of one task | 10,000,000, or `taskSteps` | Stops the task, and says so in the console; ends the page if a command waits for it |
 | Nested calls | 1024 | The script gets a RangeError |
-| Pending timers | 256 | The script gets a QuotaExceededError |
+| Pending timers | 256, or `timers` | The script gets a QuotaExceededError |
 | Messages of a page and its frames that nobody has heard yet, with a value that is being copied (`structuredClone`, `history.pushState`) | 64 MiB | The script gets a DataCloneError |
-| Requests of a document, but those for `data:` and `blob:` URLs, which send nothing | 512 | The request fails, and the console says so |
+| Requests of a document, but those for `data:` and `blob:` URLs, which send nothing | 512, or `requests` | The request fails, and the console says so |
 | Requests at once | 8, or `maxParallelRequests` | The request waits |
 | A document or resource, decoded | 16 MiB | A document: `RESOURCE_LIMIT` alone, without a line in the console. A resource fails |
-| All resources of a document, decoded, with the pixels of pictures | 64 MiB | The resource fails, and the console says so |
+| All resources of a document, decoded, with the pixels of pictures | 64 MiB, or `decodedMiB` | The resource fails, and the console says so |
 | Headers of a response | 64 KiB | As for a resource |
 | A canvas; all canvases | 32 MiB; 64 MiB | The canvas has no bitmap, and the console says so |
 | Memory cache: the responses that may be used again, and the decoded pictures that the page no longer shows | 16 MiB | The pictures go first, then the responses, the oldest of each first |
@@ -460,7 +461,7 @@ each, and pass a second at 17. Wrapping columns in one another pass a second at 
 Drawing on a canvas counts toward the steps of its task: one for each 1,024 pixels that it could touch, and through a clip the whole canvas
 counts.
 
-What a page compiles with `eval` counts toward its steps, its heap and its memory, not toward the 16 MiB of scripts.
+What a page compiles with `eval` counts toward its steps, its heap and its memory, not toward the limit of scripts.
 
 ## Snapshots
 

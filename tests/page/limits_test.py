@@ -377,7 +377,7 @@ def canvases(launcher, origin):
         check(isinstance(flint.ask("screenshot"), dict) and flint.close() == 0, "and the page goes on")
 
 
-SHEETS = "More than 100 style sheets apply to the page"
+SHEETS = "More than 100 style sheets apply to the document, or more than 1000 that differ to its shadow trees"
 
 
 def told(flint):
@@ -434,7 +434,7 @@ def last_words(launcher, origin):
 
 
 HEAP = "The page's JavaScript heap is more than 128 MiB"
-STEPS = "Script that a command waits for ran past the page's limit of steps"
+STEPS = "Script that a command waits for ran past the 10000000 steps that it may take"
 NODES = "The document has more than 100000 nodes, or nodes that are more than 256 deep"
 RULES = "The page's style sheets hold more than 100000 rules, or too many or too long declarations"
 DEEP = "The document's markup nests nodes more than 256 deep, or has more than 512 elements open at once"
@@ -493,7 +493,7 @@ def named(launcher, origin):
 
 def many(launcher, origin):
     """512 requests of a document."""
-    told = "A request was not made: the page has made 512, the most it may"
+    told = "A request was not made: with it the document's would be more than 512, the most they may"
     ask = "async n => { let made = 0, failed = 0; for (let i = 0; i < n; i++) await fetch('/?' + i, {cache: 'no-store'}).then(() => made++, () => failed++); return [made, failed]; }"
     with tempfile.TemporaryDirectory() as folder:
         flint = made(launcher, origin, folder)
@@ -504,6 +504,45 @@ def many(launcher, origin):
         check(answer == {"value": [0, 3]} and errors(flint) == [told] and Handler.seen == 512, "more fail and are not sent, and the console says why once", (answer, errors(flint), Handler.seen))
         flint.ask("navigate", url=origin + "/")
         check(flint.ask("evaluate", source=ask, args=[1]) == {"value": [1, 0]} and flint.close() == 0, "the next page has as many anew")
+
+
+def raised(launcher, origin):
+    """Each limit that the configuration raises: what passes the default is refused without it and there with it, and what passes the raised one is
+    refused again, by words that have the value in force."""
+    script = "sizes => sizes.reduce((after, size) => after.then(() => new Promise(done => { const s = document.createElement('script'); s.onload = done; s.src = `/script?${size}&${Math.random()}`; document.head.append(s); })), Promise.resolve()).then(() => 'loaded')"
+    fetched = "async sizes => { let failed = 0; for (const [n, size] of sizes.entries()) await fetch(`/bytes?${size}&${n}`, {cache: 'no-store'}).then(r => r.arrayBuffer()).catch(() => failed++); return failed; }"
+    asked = "async n => { let failed = 0; for (let i = 0; i < n; i++) await fetch('/?' + i, {cache: 'no-store'}).catch(() => failed++); return failed; }"
+    waiting = "n => { for (let i = 0; i < n; i++) try { setTimeout(() => {}, 1e8); } catch (e) { return e.message; } return 'set'; }"
+    styled = "n => { for (let i = 0; i < n; i++) document.head.append(document.createElement('style')); return getComputedStyle(document.body).display; }"
+    heaped = "n => { globalThis.held = []; for (let i = 0; i < n; i++) held.push(new Uint8Array(1048576)); return held.length; }"
+    counted = "n => { let sum = 0; for (let i = 0; i < n; i++) sum += i; return sum > 0; }"
+    ended, over = "RESOURCE_LIMIT", "A resource was not loaded: with it the page's would be more than {} MiB, the most they may"
+    pending = "The page has {} pending timers, the most it may have"
+    # Of each: its default and a value above, what a page does, how much of it passes the first and how much the second, what comes of a page that
+    # is within its limit, of one that passes it, and what the console says then.
+    cases = [
+        ("heapMiB", 128, 256, heaped, 160, 300, lambda n: n, lambda n: ended, "The page's JavaScript heap is more than {} MiB"),
+        ("scriptMiB", 16, 32, script, [15 * MIB, 2 * MIB], [15 * MIB, 15 * MIB, 3 * MIB], lambda n: "loaded", lambda n: ended, "The page's scripts and modules are more than {} MiB"),
+        ("decodedMiB", 64, 128, fetched, [13 * MIB] * 5, [13 * MIB] * 10, lambda n: 0, lambda n: 1, over),
+        ("timers", 256, 300, waiting, 257, 301, lambda n: "set", None, None),
+        ("taskSteps", 10_000_000, 30_000_000, counted, 12_000_000, 35_000_000, lambda n: True, lambda n: ended, "Script that a command waits for ran past the {} steps that it may take"),
+        ("requests", 512, 600, asked, 513, 601, lambda n: 0, lambda n: 1, "A request was not made: with it the document's would be more than {}, the most they may"),
+        ("styleSheets", 100, 200, styled, 101, 201, lambda n: "block", lambda n: ended, "More than {} style sheets apply to the document, or more than 1000 that differ to its shadow trees"),
+    ]
+    with tempfile.TemporaryDirectory() as folder:
+        for name, usual, more, source, past_usual, past_more, fits, passes, line in cases:
+            for limit, given, past in [(usual, past_usual, True), (more, past_usual, False), (more, past_more, True)]:
+                flint = Flint(launcher, [origin], folder, 60000, None if limit == usual else {"limits": {name: limit}})
+                flint.ask("navigate", url=origin + "/")
+                answer = flint.ask("evaluate", source=source, args=[given])
+                value = answer["value"] if isinstance(answer, dict) else answer
+                wanted = (pending.format(limit) if passes is None else passes(given)) if past else fits(given)
+                # A page that has ended tells its last words to whoever navigates next.
+                flint.ask("navigate", url=origin + "/")
+                said = errors(flint)
+                check(value == wanted and said == ([line.format(limit)] if past and line else []),
+                      f"with {name} {limit} a page that {'passes' if past else 'is within'} it {'is told so' if past else 'has all that it asks for'}", (value, said))
+                check(flint.close() == 0, "  and close ends flint with 0")
 
 
 def files(launcher, origin):
@@ -560,7 +599,7 @@ def console(launcher, origin):
         check(flint.close() == 0, "close ends flint with 0")
 
 
-PARTS = [console, last_words, named, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, boxes, layers, stack, heap, canvases, many]
+PARTS = [console, last_words, named, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, boxes, layers, stack, heap, canvases, many, raised]
 PICTURE = picture(1900)
 NOISE = picture(1900, noise=True)
 

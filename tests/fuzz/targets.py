@@ -582,7 +582,7 @@ class Wire(Target):
                ("type", {"text": "\u00e9"}), ("key", {"key": "Shift+Tab"}),
                ("input", {"events": [{"type": "down", "x": 1, "y": 2.5, "button": "left", "modifiers": ["Shift"]}, {"type": "keyDown", "key": "v", "command": "paste", "text": "\u00e9"}]}), ("scroll", {"x": 1.5, "y": -2}), ("evaluate", {"source": "() => 1", "args": [1, None]}), ("wait", {"selector": "a", "state": "visible", "timeoutMs": 100}),
                ("screenshot", {"fullPage": True}), ("exportState", {}), ("importState", {"snapshot": {}}), ("handOver", {}), ("takeBack", {}), ("close", {})]
-    CONFIGURATION = {"version": 1, "allowOrigins": ["https://127.0.0.1:8443", "http://[::1]"], "viewport": {"width": 1280, "height": 720}, "timeoutMs": 30000, "maxParallelRequests": 8, "caBundle": "/a.pem", "timeZone": "Europe/Berlin", "locale": "fa-IR"}
+    CONFIGURATION = {"version": 1, "allowOrigins": ["https://127.0.0.1:8443", "http://[::1]"], "viewport": {"width": 1280, "height": 720}, "timeoutMs": 30000, "maxParallelRequests": 8, "limits": {"memoryMiB": 1024, "taskSteps": 20000000}, "caBundle": "/a.pem", "timeZone": "Europe/Berlin", "locale": "fa-IR"}
     ORIGINS = [b"https://example.com:8443", b"http://127.0.0.1", b"https://[2001:db8::1]", b"https://a-b.example:1", b"https://1.2.3"]
 
     def corpus(self):
