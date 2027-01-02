@@ -9,6 +9,8 @@
 
 use crate::events::{member_flag, member_value};
 use crate::exception;
+use crate::forms;
+use crate::input;
 use crate::interfaces::*;
 use crate::node_api::node_argument;
 use crate::nodes::{self, done, object};
@@ -23,7 +25,7 @@ use flint_js::value::{Ref, Value};
 use nest::mutate::Effect;
 use nest::name::{self, Namespace};
 use nest::node::{NodeId, ScriptState};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::vec::Vec;
 
 /// The reactions of one element that run one after another, each of which is charged.
@@ -37,11 +39,14 @@ enum Callback {
     Moved,
     Adopted,
     AttributeChanged,
+    FormAssociated,
+    FormReset,
+    FormDisabled,
 }
 
 const CALLBACKS: [&[u8]; 5] = [b"connectedCallback", b"disconnectedCallback", b"connectedMoveCallback", b"adoptedCallback", b"attributeChangedCallback"];
 
-/// Those of a form-associated element, which a definition asks for though no form tells of anything yet (docs/conformance.md).
+/// Those of a form-associated element. The last is for a browser that gives an element back the state that it had: a definition asks for it, and nothing calls it.
 const FORM_CALLBACKS: [&[u8]; 4] = [b"formAssociatedCallback", b"formResetCallback", b"formDisabledCallback", b"formStateRestoreCallback"];
 
 /// What a definition says of its elements beside their callbacks.
@@ -62,7 +67,7 @@ struct Definition {
     local: Vec<u16>,
     constructor: Ref,
     /// Undefined where it has none.
-    callbacks: [Value; 5],
+    callbacks: [Value; 8],
     observed: Vec<Vec<u16>>,
     traits: Traits,
     /// The elements that its constructor is upgrading, the innermost last; None once the constructor of HTMLElement gave one out.
@@ -134,7 +139,7 @@ enum State {
 #[derive(Clone, Drop)]
 enum Given {
     Text(Option<Vec<u16>>),
-    Object(Value),
+    Plain(Value),
 }
 
 #[derive(Clone, Drop)]
@@ -149,6 +154,13 @@ struct Custom {
     state: State,
     definition: Option<Place>,
     reactions: VecDeque<Reaction>,
+}
+
+/// What a form-associated element was told last: its form, and whether it is disabled.
+#[derive(Clone, Copy)]
+struct Told {
+    form: Option<NodeId>,
+    disabled: bool,
 }
 
 /// The custom elements of a page and its frames, and the reactions that are to run.
@@ -167,11 +179,14 @@ pub struct Customs {
     later: bool,
     /// The elements whose reactions that microtask runs, once it is queued.
     backup: Vec<NodeId>,
+    /// The form-associated elements that hear of their form, with what each was told last, and those of them that name their form by an attribute.
+    hearers: BTreeMap<NodeId, Told>,
+    named: BTreeSet<NodeId>,
 }
 
 impl Customs {
     pub fn new() -> Customs {
-        Customs { active: false, kept: HashMap::new(), room: 64, stack: Vec::new(), arrived: Vec::new(), later: false, backup: Vec::new() }
+        Customs { active: false, kept: HashMap::new(), room: 64, stack: Vec::new(), arrived: Vec::new(), later: false, backup: Vec::new(), hearers: BTreeMap::new(), named: BTreeSet::new() }
     }
 
     fn state(&self, node: NodeId) -> State {
@@ -190,7 +205,7 @@ impl Customs {
             for reaction in &custom.reactions {
                 if let Reaction::Call(_, given) = reaction {
                     for one in given {
-                        if let Given::Object(value) = one {
+                        if let Given::Plain(value) = one {
                             out.values.push(*value);
                         }
                     }
@@ -217,6 +232,8 @@ fn keep(host: &mut Window, node: NodeId) -> Option<&mut Custom> {
     if host.customs.kept.len() >= host.customs.room && !host.customs.kept.contains_key(&node) {
         let dom = &host.nodes.dom;
         host.customs.kept.retain(|&id, _| dom.node(id).is_ok());
+        host.customs.hearers.retain(|&id, _| dom.node(id).is_ok());
+        host.customs.named.retain(|&id| dom.node(id).is_ok());
         host.customs.room = host.customs.kept.len().saturating_mul(2).max(64);
     }
     if !host.customs.kept.contains_key(&node) {
@@ -280,12 +297,21 @@ pub fn is_form_associated(host: &Window, node: NodeId) -> bool {
     known.map_or(false, |known| known.traits.form_associated && known.local == known.name)
 }
 
+/// Whether an element's definition has a callback for its form or for whether it is disabled.
+fn hears(host: &Window, node: NodeId) -> bool {
+    let known = host.customs.kept.get(&node).and_then(|custom| custom.definition).and_then(|place| definition(host, place));
+    known.map_or(false, |known| [Callback::FormAssociated, Callback::FormDisabled].iter().any(|&callback| known.callbacks.get(callback as usize).map_or(false, |given| given.is_object())))
+}
+
 /// An element is custom from now on (DOM §4.9): what is shown may ask it.
 fn become_custom(host: &mut Window, node: NodeId) -> Result<(), nest::node::Exception> {
     host.nodes.dom.set_custom(node, true)?;
     // Its form has it from now on, and not while its constructor runs.
     let is_associated = is_form_associated(host, node);
     host.nodes.dom.set_form_associated(node, is_associated)?;
+    if is_associated && hears(host, node) {
+        host.customs.hearers.insert(node, Told { form: None, disabled: false });
+    }
     if refuses_shadow(host, node) {
         host.nodes.dom.refuse_shadow(node)?;
     }
@@ -400,41 +426,201 @@ pub fn note(agent: &mut Agent<Window>, effects: &[Effect]) -> Completion<()> {
     for node in std::mem::replace(&mut agent.host.customs.arrived, Vec::new()) {
         try_upgrade(&mut agent.host, node);
     }
+    let may_hear = agent.host.customs.hearers.len() > 0;
+    let mut concern = Concern { removed: HashSet::new(), asked: Vec::new(), by_name: false };
     for effect in effects {
-        let is_custom = match effect {
-            Effect::Connected(node) | Effect::Removed { node, .. } | Effect::Moved { node, .. } | Effect::Adopted { node, .. } | Effect::AttributeChanged { element: node, .. } =>
-                agent.host.customs.state(*node) == State::Custom,
-            _ => continue,
-        };
-        match effect {
-            Effect::Connected(node) => if is_custom {
-                call_later(&mut agent.host, *node, Callback::Connected, Vec::new());
-            } else {
-                try_upgrade(&mut agent.host, *node);
-            },
-            Effect::Removed { node, old_ancestor, .. } if is_custom => {
-                if agent.host.nodes.dom.is_connected(*old_ancestor) == Ok(true) {
-                    call_later(&mut agent.host, *node, Callback::Disconnected, Vec::new());
+        note_one(agent, effect)?;
+        if may_hear {
+            concern_of(agent, effect, &mut concern)?;
+        }
+    }
+    if concern.by_name {
+        concern.asked.extend(agent.host.customs.named.iter().copied());
+    }
+    agent.charge(concern.asked.len() as u64)?;
+    for &node in &concern.asked {
+        tell(agent, node)?;
+    }
+    Ok(())
+}
+
+#[unconfined]
+fn note_one(agent: &mut Agent<Window>, effect: &Effect) -> Completion<()> {
+    let is_custom = match effect {
+        Effect::Connected(node) | Effect::Removed { node, .. } | Effect::Moved { node, .. } | Effect::Adopted { node, .. } | Effect::AttributeChanged { element: node, .. } =>
+            agent.host.customs.state(*node) == State::Custom,
+        _ => return Ok(()),
+    };
+    match effect {
+        Effect::Connected(node) => if is_custom {
+            call_later(&mut agent.host, *node, Callback::Connected, Vec::new());
+        } else {
+            try_upgrade(&mut agent.host, *node);
+        },
+        Effect::Removed { node, old_ancestor, .. } if is_custom => {
+            if agent.host.nodes.dom.is_connected(*old_ancestor) == Ok(true) {
+                call_later(&mut agent.host, *node, Callback::Disconnected, Vec::new());
+            }
+        }
+        Effect::Moved { node, .. } if is_custom => moved(&mut agent.host, *node),
+        Effect::Adopted { node, old_document } if is_custom => {
+            let old = if agent.host.nodes.dom.node(*old_document).is_ok() { object(agent, *old_document)? } else { Value::Null };
+            agent.roots.push(old);
+            let new = match agent.host.nodes.dom.node_document(*node) {
+                Ok(document) => object(agent, document),
+                Err(_) => Ok(Value::Null),
+            };
+            agent.roots.pop();
+            call_later(&mut agent.host, *node, Callback::Adopted, vec![Given::Plain(old), Given::Plain(new?)]);
+        }
+        Effect::AttributeChanged { element, local, namespace, old, new } if is_custom => {
+            attribute_changed(&mut agent.host, *element, local, namespace, old.as_deref(), new.as_deref());
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The elements that an operation may have given another form, or made disabled or not.
+#[derive(Drop)]
+struct Concern {
+    /// What was taken out of its place so far, each subtree from its root on.
+    removed: HashSet<NodeId>,
+    asked: Vec<NodeId>,
+    /// Another element may have an `id` now that a `form` attribute names.
+    by_name: bool,
+}
+
+/// Notes which elements an effect concerns. One that was taken out hears that it left its form, and that it is not disabled by what is not around it any more,
+/// before it hears of where it came to.
+#[unconfined]
+fn concern_of(agent: &mut Agent<Window>, effect: &Effect, concern: &mut Concern) -> Completion<()> {
+    match effect {
+        Effect::Removed { node, old_ancestor, .. } => {
+            concern.removed.insert(*node);
+            leave(agent, *node, &concern.removed)?;
+            placed(agent, *node, Some(*old_ancestor), concern)
+        }
+        Effect::Inserted(node) => placed(agent, *node, None, concern),
+        Effect::Moved { node, old_ancestor, .. } => placed(agent, *node, Some(*old_ancestor), concern),
+        Effect::AttributeChanged { element, local, .. } => {
+            let disables = name::is(local, b"disabled");
+            if disables && is_html(&agent.host, *element, b"fieldset") {
+                below(agent, *element, concern)?;
+            }
+            if (disables || name::is(local, b"form")) && agent.host.customs.hearers.contains_key(element) {
+                concern.asked.push(*element);
+            }
+            concern.by_name = concern.by_name || name::is(local, b"id");
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A node came to another place, or was taken from under `before`: it is concerned itself, by its `id` what names it, and by a legend the fieldset's other elements.
+#[unconfined]
+fn placed(agent: &mut Agent<Window>, node: NodeId, before: Option<NodeId>, concern: &mut Concern) -> Completion<()> {
+    if agent.host.customs.hearers.contains_key(&node) {
+        concern.asked.push(node);
+    }
+    concern.by_name = concern.by_name || forms::has(&agent.host.nodes.dom, node, b"id");
+    if is_html(&agent.host, node, b"legend") {
+        let around = agent.host.nodes.dom.parent(node).unwrap_or(None);
+        for set in [before, around] {
+            if let Some(set) = set {
+                if is_html(&agent.host, set, b"fieldset") {
+                    below(agent, set, concern)?;
                 }
             }
-            Effect::Moved { node, .. } if is_custom => moved(&mut agent.host, *node),
-            Effect::Adopted { node, old_document } if is_custom => {
-                let old = if agent.host.nodes.dom.node(*old_document).is_ok() { object(agent, *old_document)? } else { Value::Null };
-                agent.roots.push(old);
-                let new = match agent.host.nodes.dom.node_document(*node) {
-                    Ok(document) => object(agent, document),
-                    Err(_) => Ok(Value::Null),
-                };
-                agent.roots.pop();
-                call_later(&mut agent.host, *node, Callback::Adopted, vec![Given::Object(old), Given::Object(new?)]);
-            }
-            Effect::AttributeChanged { element, local, namespace, old, new } if is_custom => {
-                attribute_changed(&mut agent.host, *element, local, namespace, old.as_deref(), new.as_deref());
-            }
-            _ => {}
         }
     }
     Ok(())
+}
+
+fn is_html(host: &Window, node: NodeId, local: &[u8]) -> bool {
+    host.nodes.dom.node(node).map_or(false, |found| found.is_html_element(local))
+}
+
+/// The elements in a fieldset are concerned, in tree order.
+#[unconfined]
+fn below(agent: &mut Agent<Window>, set: NodeId, concern: &mut Concern) -> Completion<()> {
+    let all = done!(agent, agent.host.nodes.dom.descendant_elements(set));
+    agent.charge(all.len() as u64)?;
+    concern.asked.extend(all.into_iter().filter(|node| agent.host.customs.hearers.contains_key(node)));
+    Ok(())
+}
+
+/// Tells an element of the form that it has now and of whether it is disabled, if it was told otherwise last (HTML §4.10.17.3, §4.10.18.5).
+#[unconfined]
+fn tell(agent: &mut Agent<Window>, node: NodeId) -> Completion<()> {
+    let dom = &agent.host.nodes.dom;
+    if !forms::is_custom(dom, node) {
+        // It is gone, and another has its number.
+        agent.host.customs.hearers.remove(&node);
+        agent.host.customs.named.remove(&node);
+        return Ok(());
+    }
+    let now = Told { form: forms::owner_of(dom, node), disabled: input::is_disabled(&agent.host, node) };
+    if forms::has(dom, node, b"form") {
+        agent.host.customs.named.insert(node);
+    } else {
+        agent.host.customs.named.remove(&node);
+    }
+    change(agent, node, now)
+}
+
+/// What an element hears as it is taken out of its place.
+#[unconfined]
+fn leave(agent: &mut Agent<Window>, node: NodeId, removed: &HashSet<NodeId>) -> Completion<()> {
+    let Some(&told) = agent.host.customs.hearers.get(&node) else { return Ok(()) };
+    let dom = &agent.host.nodes.dom;
+    let mut now = told;
+    if told.form.map_or(false, |form| !removed.contains(&form)) {
+        now.form = None;
+    }
+    if told.disabled && !forms::has(dom, node, b"disabled") {
+        // What was taken out with it is around it still.
+        let mut at = dom.parent(node).unwrap_or(None);
+        let mut is_off = false;
+        for _ in 0..nest::node::MAX_DEPTH {
+            let Some(around) = at.filter(|around| removed.contains(around)) else { break };
+            is_off = is_off || (is_html(&agent.host, around, b"fieldset") && forms::has(dom, around, b"disabled"));
+            at = dom.parent(around).unwrap_or(None);
+        }
+        now.disabled = is_off;
+    }
+    change(agent, node, now)
+}
+
+#[unconfined]
+fn change(agent: &mut Agent<Window>, node: NodeId, now: Told) -> Completion<()> {
+    let Some(&told) = agent.host.customs.hearers.get(&node) else { return Ok(()) };
+    agent.host.customs.hearers.insert(node, now);
+    if now.form != told.form {
+        let form = match now.form {
+            Some(form) => object(agent, form)?,
+            None => Value::Null,
+        };
+        call_later(&mut agent.host, node, Callback::FormAssociated, vec![Given::Plain(form)]);
+    }
+    if now.disabled != told.disabled {
+        call_later(&mut agent.host, node, Callback::FormDisabled, vec![Given::Plain(Value::Boolean(now.disabled))]);
+    }
+    Ok(())
+}
+
+/// A form's reset tells the custom elements among these, once its other controls are as they were (HTML §4.10.22.5).
+#[unconfined]
+pub fn reset(agent: &mut Agent<Window>, elements: &[NodeId], later: bool, budget: u32) -> Completion<()> {
+    let under_way = begin(&mut agent.host);
+    for &element in elements {
+        if agent.host.customs.state(element) == State::Custom {
+            call_later(&mut agent.host, element, Callback::FormReset, Vec::new());
+        }
+    }
+    let concerned = end(&mut agent.host, under_way);
+    react(agent, concerned, later, budget)
 }
 
 /// A move within the document: an element without a callback for it hears that it was taken out and put in.
@@ -522,7 +708,7 @@ fn call(agent: &mut Agent<Window>, node: NodeId, callback: Callback, given: &[Gi
     let base = agent.roots.len();
     agent.roots.push(function);
     for one in given {
-        if let Given::Object(value) = one {
+        if let Given::Plain(value) = one {
             agent.roots.push(*value);
         }
     }
@@ -540,7 +726,7 @@ fn call_steps(agent: &mut Agent<Window>, node: NodeId, function: Value, given: &
         let value = match one {
             Given::Text(Some(units)) => agent.string(units)?,
             Given::Text(None) => Value::Null,
-            Given::Object(value) => *value,
+            Given::Plain(value) => *value,
         };
         agent.roots.push(value);
         arguments.push(value);
@@ -622,6 +808,11 @@ fn upgrade(agent: &mut Agent<Window>, node: NodeId, place: Place, budget: u32) -
     }
     if ended.is_ok() {
         done!(agent, become_custom(&mut agent.host, node));
+        // It hears of its form next, in its own queue.
+        agent.host.customs.stack.push(Vec::new());
+        let told = tell(agent, node);
+        agent.host.customs.stack.pop();
+        told?;
     }
     ended
 }
@@ -802,13 +993,13 @@ fn strings_of(agent: &mut Agent<Window>, constructor: Value, name: &[u8], budget
 
 /// What `define` reads of a constructor, which its getters may make throw: its callbacks, which are rooted, and the attributes it observes.
 #[unconfined]
-fn read(agent: &mut Agent<Window>, constructor: Value, budget: u32) -> Completion<([Value; 5], Vec<Vec<u16>>, Traits)> {
+fn read(agent: &mut Agent<Window>, constructor: Value, budget: u32) -> Completion<([Value; 8], Vec<Vec<u16>>, Traits)> {
     let prototype = member_value(agent, constructor, b"prototype", budget)?;
     if !prototype.is_object() {
         return Err(agent.type_error(b"The custom element constructor's prototype is no object"));
     }
     agent.roots.push(prototype);
-    let mut callbacks = [Value::Undefined; 5];
+    let mut callbacks = [Value::Undefined; 8];
     for (slot, name) in callbacks.iter_mut().zip(CALLBACKS) {
         let callback = callback_of(agent, prototype, name, budget)?;
         agent.roots.push(callback);
@@ -820,8 +1011,14 @@ fn read(agent: &mut Agent<Window>, constructor: Value, budget: u32) -> Completio
     let without = |wanted: &[u8]| disabled.iter().any(|feature| name::is(feature, wanted));
     let form_associated = member_flag(agent, constructor, b"formAssociated", budget)? == Some(true);
     if form_associated {
+        let mut at = CALLBACKS.len();
         for name in FORM_CALLBACKS {
-            callback_of(agent, prototype, name, budget)?;
+            let callback = callback_of(agent, prototype, name, budget)?;
+            agent.roots.push(callback);
+            if let Some(slot) = callbacks.get_mut(at) {
+                *slot = callback;
+            }
+            at = at.saturating_add(1);
         }
     }
     Ok((callbacks, observed, Traits { no_shadow: without(b"shadow"), no_internals: without(b"internals"), form_associated }))
