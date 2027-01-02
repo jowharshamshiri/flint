@@ -28,7 +28,8 @@
 // it has, and the launcher then closes its own ends and removes the names. A worker also has the other ends of five
 // lines that no other has, as its descriptors 3 to 6 and, with --view alone, 8: the answer to its spawn says which, and it finds them
 // empty. They are pipes and not FIFOs since the worker reads and writes them without waiting (RWF_NOWAIT), which Linux does for pipes alone. As its
-// descriptor 7 it has the packaged file of languages and time zones, which it reads at places that the file's index names. The supervisor asks the launcher to
+// descriptor 7 it has the packaged file of languages and time zones, which it reads at places that the file's index names, in an opening that no
+// other process has. The supervisor asks the launcher to
 // terminate a generation when it retires it, or when the child breaks the protocol.
 //
 // Each child has no_new_privs, resource limits, no descriptor but its own three (a worker's eight, or nine with --view), and a seccomp filter. A worker
@@ -604,13 +605,15 @@ static int worker_program = -1;
 static int network_program = -1;
 static int codec_program = -1;
 static int devnull = -1;
-static int intl = -1;     // the packaged file of languages and time zones, for reading
 static int folder = -1;   // the private folder
 static int replies = -1;  // the write end of the supervisor's descriptor 3
 // The lines of each page's worker: the read and the write end of each pipe, its requests to the network helper, their answers, its jobs for the
 // codec helper, theirs, and its pictures. The launcher keeps the workers' ends for the workers to come.
 enum { LINES = 5 };
 static int lines[MAX_PAGES][LINES][2];
+// The packaged file of languages and time zones, opened for reading once for each set of lines: an opening has a place in the file, which whoever
+// has it can move and ask for, and so two workers with one between them could tell each other things.
+static int intl[MAX_PAGES];
 // Whether flint was started with a view: without one no worker gets the line for pictures.
 static bool views = false;
 
@@ -705,6 +708,7 @@ static const char *spawn_child(uint64_t generation, enum role role, uint64_t of_
       if (!taken[i] && i != page) size_lines(i, IDLE_LINE);
     }
     size_lines(page, LENT_LINE);
+    if (lseek(intl[page], 0, SEEK_SET) != 0) return "going to the start of the languages and time zones";
   }
   char in[32], out[32];
   fifo_name(in, sizeof in, generation, "in");
@@ -731,7 +735,7 @@ static const char *spawn_child(uint64_t generation, enum role role, uint64_t of_
   } else {
     int(*own)[2] = lines[page];
     // The last is there with a view alone.
-    int fds[4 + LINES] = {child_in, child_out, devnull, own[0][1], own[1][0], own[2][1], own[3][0], intl, own[4][1]};
+    int fds[4 + LINES] = {child_in, child_out, devnull, own[0][1], own[1][0], own[2][1], own[3][0], intl[page], own[4][1]};
     static char worker_name[] = "flint_worker", network_name[] = "flint_network", codec_name[] = "flint_codec",
                 fonts_inside[] = "/fonts";
     char *worker_argv[] = {worker_name, NULL}, *network_argv[] = {network_name, NULL},
@@ -1142,7 +1146,6 @@ int main(int argc, char **argv) {
   }
   // Descriptor 6 is the packaged CA bundle, which the supervisor reads if the configuration names none.
   int bundle = open_own(own, "resources/ca-bundle.pem");
-  intl = open_own(own, "resources/intl.dat");
   int fds[7 + MAX_PAGES * LINES + 3] = {0, 1, 2, to_supervisor[0], to_launcher[1], folder, bundle};
   int count = 7;
   for (int page = 0; page < MAX_PAGES; page++) {
@@ -1153,8 +1156,11 @@ int main(int argc, char **argv) {
       fds[count++] = lines[page][i][answers];
     }
     size_lines(page, IDLE_LINE);
+    intl[page] = open_own(own, "resources/intl.dat");
   }
-  fds[count++] = intl;
+  // The supervisor's own opening of the languages and time zones.
+  int languages = open_own(own, "resources/intl.dat");
+  fds[count++] = languages;
   if (views) {
     fds[count++] = 3;
     fds[count++] = 4;
@@ -1163,6 +1169,7 @@ int main(int argc, char **argv) {
   if (supervisor < 0) sandbox_failed("starting the supervisor");
   close(supervisor_program);
   close(bundle);
+  close(languages);
   if (views) {
     close(3);
     close(4);
