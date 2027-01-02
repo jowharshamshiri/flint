@@ -130,6 +130,27 @@ swap. The scope adds nothing where flint works as it should; it is a second fenc
 Keep flint's folder on a disk, and not on a tmpfs such as `/dev/shm` and, on some systems, `/tmp`: there each page takes 5.2 MiB more, since it has to
 read the texts and orders of all languages as it opens, and not one when a script first asks for it.
 
+### Large sites
+
+Most pages load within the limits that a session has if you say nothing. For large sites, give it these:
+
+```json
+"timeoutMs": 60000,
+"limits": {"memoryMiB": 1024, "scriptMiB": 32, "requests": 1024, "styleSheets": 400, "timers": 1024, "taskSteps": 40000000}
+```
+
+Tried with recordings of 24 pages, one at a time: 5 of them pass a limit without this, and none does with it.
+
+| Member | What asked for it | What it costs |
+|---|---|---|
+| `memoryMiB`, `scriptMiB`, `styleSheets` | One page, which does not load unless all three are raised. It took 489 MiB, which is over what a session of 512 MiB lets its pages have | The memory, where a page takes it. A page that takes little has no more than before |
+| `requests` | The same page: without this some of its requests fail | Little |
+| `timers` | Three pages with more than 256 timers pending at once. They load without this, and a script of theirs gets a QuotaExceededError | Little |
+| `taskSteps` | One page, a script of which takes between 20 and 30 million steps. It loads without this, and lacks what that script would have done | Time: 40,000,000 steps of a plain loop take 5 to 11 seconds, in which the page answers nothing |
+| `timeoutMs` | One page that takes about half a minute to load | A command that gets no answer takes longer to say so |
+
+Raise `heapMiB` and `decodedMiB` only if the console names them: none of these pages came to them. A page that passes a limit says which in the console.
+
 ## Keep sessions running
 
 | What happens | What flint does | What you do |
