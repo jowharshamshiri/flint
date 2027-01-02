@@ -189,7 +189,8 @@ def calls(crate, others):
     edges = {}
     for name, f in crate.functions.items():
         found, uses = [], crate.uses[f.module]
-        local = set(re.findall(r"\blet (?:mut )?(\w+)\b", f.body)) | set(f.names)
+        # What a call by its name alone may be besides a function: a closure, or a parameter.
+        local = set(re.findall(r"\blet (?:mut )?(\w+)(?:\s*:[^=;]*)?\s*=\s*(?:move\s*)?\|", f.body)) | set(f.names)
         for m in re.finditer(r"(?:(?<![\w.:])((?:\w+::)*)|\b(\w+)\s*\.\s*)(\w+)(?:::<[^()]*?>)?\(", f.body):
             arguments = pieces(f.body[m.end():closing(f.body, m.end() - 1)])
             if m[2]:
@@ -205,7 +206,8 @@ def calls(crate, others):
                     targets = methods.get((uses.get(path[-1], [path[-1]])[-1], m[3]), [])
                 else:
                     whole = path + [m[3]]
-                    whole = uses[whole[0]] + whole[1:] if whole[0] in uses else whole if path else list(f.module) + whole
+                    # A module may have the name of a function of this one, which is what is called.
+                    whole = list(f.module) + whole if not path and f.module + (m[3],) in free else uses[whole[0]] + whole[1:] if whole[0] in uses else whole if path else list(f.module) + whole
                     whole = tuple(whole[1:] if whole[0] == "crate" else whole)
                     targets = [free[whole]] if whole in free and (path or m[3] not in local) else []
             found += [(t, arguments) for t in targets if t != name or arguments]
