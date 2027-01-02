@@ -230,6 +230,22 @@ def commands(flint, origin):
     flint.ask("click", node=button)
     title = flint.ask("evaluate", source="() => document.title")
     check(title == {"value": "clicked 7true"}, "a click reaches a button in a shadow tree", title)
+    # What is under the pointer is in the host's shadow tree, or is what a slot of the element shows, and so in both.
+    flint.ask("evaluate", source="() => { const h = document.body.appendChild(document.createElement('div')); h.id = 'whole'; h.style = 'position:absolute;left:600px;top:0;width:100px;height:100px'; h.textContent = ''; "
+                        "const light = h.appendChild(document.createElement('b')); light.id = 'light'; light.style = 'display:block;height:50px'; "
+                        "const root = h.attachShadow({ mode: 'open' }); root.innerHTML = '<div id=around><slot></slot></div><div id=rest style=\"height:50px\"></div>'; window.heard = []; "
+                        "for (const e of [h, root.firstChild]) e.addEventListener('click', e => heard.push(e.currentTarget.id)); }")
+    whole = flint.ask("query", selector="#whole")["node"]
+    around = flint.ask("query", selector="#around", within=whole)["node"]
+    for node, what in [(whole, "a host is clicked where its shadow tree has something"), (around, "an element is clicked where a slot in it shows something")]:
+        done = flint.ask("click", node=node)
+        check(done == {}, what, done)
+    heard = flint.ask("evaluate", source="() => heard.join()")
+    check(heard == {"value": "whole,around,whole"}, "each click is heard where it was", heard)
+    points = flint.ask("evaluate", source="() => { const h = document.querySelector('#whole'), r = h.shadowRoot, n = e => e && (e.id || e.localName), all = (of, y) => of.elementsFromPoint(650, y).map(n).join(); "
+                       "return [n(document.elementFromPoint(650, 20)), n(r.elementFromPoint(650, 20)), n(document.elementFromPoint(650, 80)), n(r.elementFromPoint(650, 80)), all(document, 20), all(r, 20), "
+                       "r.elementFromPoint(-1, 1), document.createElement('div').attachShadow({ mode: 'open' }).elementFromPoint(650, 20)]; }")
+    check(points == {"value": ["light", "light", "whole", "rest", "light,whole,open,body,html", "light,around,whole,open,body,html", None, None]}, "a shadow root says what is at a point as its tree sees it", points)
 
     flint.ask("navigate", url=origin + "/many")
     check(flint.ask("queryAll", selector="i") == "RESOURCE_LIMIT", "queryAll of 1001 nodes is RESOURCE_LIMIT")
