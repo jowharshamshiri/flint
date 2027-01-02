@@ -35,14 +35,16 @@ def used(pid):
 
 def main():
     worker = os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), "flint_worker")
+    languages = os.path.join(os.path.dirname(worker), "resources", "intl.dat")
     prctl = ctypes.CDLL(None).prctl
-    # The lines in the order of their descriptors, 3 to 7: the worker reads the second and the fourth, and writes the others.
+    # The lines in the order of their descriptors, 3 to 6 and 8: the worker reads the second and the fourth, and writes the others. Its 7 is the file
+    # of languages.
     for what, gone in [("with every line there", []), ("when the network's replies hang up", [1]), ("when every line hangs up", range(LINES))]:
         requests, answers = os.pipe(), os.pipe()
         pipes = [os.pipe() for _ in range(LINES)]
         own = [pipe[i not in (1, 3)] for i, pipe in enumerate(pipes)]
         far = [pipe[i in (1, 3)] for i, pipe in enumerate(pipes)]
-        given = [requests[0], answers[1], os.open(os.devnull, os.O_WRONLY), *own]
+        given = [requests[0], answers[1], os.open(os.devnull, os.O_WRONLY), *own[:4], os.open(languages, os.O_RDONLY), own[4]]
 
         def place():
             prctl(PR_SET_PDEATHSIG, signal.SIGKILL)

@@ -90,6 +90,15 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
   for (int i = 0; i < SETS; i++) own = own && hears(sets[i], 50) == 0;
   check(own, "once");
 
+  // Each has the file of languages opened for it alone: where one is in it, no other can tell.
+  tells(sets[0], 'm');
+  int moved = hears(sets[0], 2000) == 'm';
+  for (int i = 0; i < SETS; i++) {
+    tells(sets[i], 'w');
+    moved = moved && hears(sets[i], 2000) == (i == 0 ? '!' : '0');
+  }
+  check(moved, "one that moves in the file of languages moves no other");
+
   // What a worker wrote, and what was written to it, is for no other: it is ended with both on its lines.
   tells(sets[1], 'x');
   struct {
@@ -114,5 +123,7 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
   tells(sets[0], 'p');
   check(hears(sets[0], 2000) == 'p' && hears(sets[1], 50) == 0, "and the others go on as they were");
   check(ends('1') && ends('3') && starts('8') == (sets[0] < sets[2] ? sets[0] : sets[2]), "of two that are free it is the first");
+  tells(sets[0], 'w');
+  check(hears(sets[0], 2000) == '0', "and the next is at the start of the file of languages, wherever the one before was");
   quit(failures > 0);
 }
