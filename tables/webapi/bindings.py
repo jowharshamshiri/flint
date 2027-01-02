@@ -5,7 +5,8 @@ applied to the WPT snapshot's interface definitions (idl.py parses them).
 
 The profile names the IDL files it reads and the interfaces and namespaces Flint exposes to a Window: each with the
 members it keeps ("members", the constructor among them as "constructor"), or with all of them but those it leaves
-out ("except"). F07: APIs outside the profile are absent, so a member not kept does not exist at all. It also names
+out ("except"), and with members of another that Flint gives it beside ("also", by that interface's name), where browsers have them on both and
+the IDL files on one. F07: APIs outside the profile are absent, so a member not kept does not exist at all. It also names
 types it drops from unions ("drop"), types it reads as others ("aliases"), and dictionary fields it leaves out
 ("dictionaries"). The
 model merges each definition's partials and the mixins its `includes` statements name, resolves typedefs, and checks
@@ -191,6 +192,13 @@ def model(definitions, profile):
         for kept in entry.get("members", []):
             if kept not in names:
                 errors.append(f"the profile keeps {name}.{kept}, which {name} does not have")
+        for other, given in entry.get("also", {}).items():
+            there = {m.get("name") for m in by_name.get(other, {}).get("members", [])}
+            for member in given:
+                if member not in there:
+                    errors.append(f"the profile gives {name} also {other}.{member}, which {other} does not have")
+                if member in names:
+                    errors.append(f"the profile gives {name} also {other}.{member}, which {name} has itself")
     if errors:
         raise ModelError("\n".join(errors))
 
@@ -218,11 +226,11 @@ def model(definitions, profile):
         allowed = set(entry["members"]) if "members" in entry else None
         members = []
         operations = {}
-        for m in d.get("members", []):
+        also = [m for other, given in entry.get("also", {}).items() for m in by_name[other]["members"] if m.get("name") in given]
+        # An allow-list keeps the members it names, and the constructor only if it names "constructor".
+        own = [m for m in d.get("members", []) if allowed is None or (m.get("name") or m["kind"]) in allowed]
+        for m in own + also:
             if m.get("name") in left_out:
-                continue
-            # An allow-list keeps the members it names, and the constructor only if it names "constructor".
-            if allowed is not None and (m.get("name") or m["kind"]) not in allowed:
                 continue
             exposed = m.get("exposed")
             if exposed is not None and not ({"Window", "*"} & exposed):
