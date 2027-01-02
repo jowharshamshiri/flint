@@ -51,6 +51,9 @@ impl Property {
 /// its properties do.
 pub const DENSE_LIMIT: u32 = 1 << 24;
 
+/// What a property takes in its object's list, for the heap budget, with its part of the room that a list has to spare.
+pub const ENTRY_BYTES: usize = 40;
+
 /// The most entries that are searched one by one: an index of so few would take as much memory as they do.
 const UNINDEXED: usize = 16;
 
@@ -98,47 +101,82 @@ impl Entry {
     }
 }
 
+/// Where the entries of an object with many are, by their keys.
+#[derive(Drop)]
+struct Index {
+    places: HashMap<Key, usize>,
+    /// How many entries were deleted since it has this, to compact them when they are many.
+    deleted: usize,
+}
+
+/// No atom.
+const NONE: Atom = Atom::MAX;
+
+/// The "length" and the "name" that a function is made with, each with the atom of its key or `NONE`.
+#[derive(Clone, Copy)]
+struct Presets {
+    length: Atom,
+    count: u32,
+    name: Atom,
+    text: Ref,
+}
+
+impl Presets {
+    fn length(&self) -> Option<(Atom, u32)> {
+        if self.length == NONE { None } else { Some((self.length, self.count)) }
+    }
+
+    fn name(&self) -> Option<(Atom, Ref)> {
+        if self.name == NONE { None } else { Some((self.name, self.text)) }
+    }
+}
+
 /// An object's own properties. Index properties that are plain data properties stand in `dense` (a hole is
 /// `Value::Empty`); every other property stands in `entries`, in creation order (a deleted one stays as Gone). Where there are more
-/// than `UNINDEXED` entries, `index` maps each key to its entry; it is empty otherwise.
+/// than `UNINDEXED` entries, `index` has the place of each key's entry.
 #[derive(Drop)]
 pub struct Properties {
     pub dense: Vec<Value>,
     entries: Vec<Entry>,
-    index: HashMap<Key, usize>,
-    /// How many entries are deleted, to compact them when they are many.
-    deleted: usize,
-    /// The "length" and the "name" that a built-in function is made with, each with the atom of its key, while nothing has changed
-    /// them: a realm has thousands of such functions. They were created before every entry.
-    length: Option<(Atom, u32)>,
-    name: Option<(Atom, Ref)>,
+    index: Option<Box<Index>>,
+    /// The "length" and the "name" of a function, while nothing has changed them but for another name: a page has tens of thousands of functions. They
+    /// were created before every entry.
+    presets: Presets,
 }
 
-/// What a built-in function's "length" and "name" are (§10.3.4).
+/// What a function's "length" and "name" are (§10.2.9, §10.2.10, §10.3.4).
 fn preset(value: Value) -> Property {
     Property { slot: Slot::Data(value, false), enumerable: false, configurable: true }
 }
 
 impl Properties {
     pub fn new() -> Properties {
-        Properties { dense: Vec::new(), entries: Vec::new(), index: HashMap::new(), deleted: 0, length: None, name: None }
+        Properties { dense: Vec::new(), entries: Vec::new(), index: None, presets: Presets { length: NONE, count: 0, name: NONE, text: 0 } }
     }
 
-    /// Gives an object without properties the "length" and the "name" of a built-in function.
+    /// Gives an object without properties the "length" and the "name" of a function.
     pub fn name_function(&mut self, length: (Atom, u32), name: (Atom, Ref)) {
-        self.length = Some(length);
-        self.name = Some(name);
+        self.presets = Presets { length: length.0, count: length.1, name: name.0, text: name.1 };
+    }
+
+    /// The string that `property` gives a function for its preset name, if that is all it does: a function that is assigned to a variable gets its name so.
+    fn renamed(&self, key: Key, property: Property) -> Option<Ref> {
+        let (Key::String(atom), Some((known, _))) = (key, self.presets.name()) else { return None };
+        match property.slot {
+            Slot::Data(Value::String(text), _) => if known == atom && property == preset(Value::String(text)) { Some(text) } else { None },
+            _ => None,
+        }
     }
 
     /// The property of `key` that no entry stands for.
     fn preset_of(&self, key: Key) -> Option<Property> {
         let Key::String(atom) = key else { return None };
-        if let Some((known, length)) = self.length {
+        if let Some((known, length)) = self.presets.length() {
             if known == atom {
                 return Some(preset(Value::Number(from_u32(length))));
             }
         }
-        if let Some((known, name)) = self.name {
+        if let Some((known, name)) = self.presets.name() {
             if known == atom {
                 return Some(preset(Value::String(name)));
             }
@@ -148,13 +186,13 @@ impl Properties {
 
     /// The bytes that the entries of what no entry stands for would take.
     fn preset_bytes(&self) -> usize {
-        (if self.length.is_some() { 64 } else { 0 }) + (if self.name.is_some() { 64 } else { 0 })
+        (if self.presets.length().is_some() { ENTRY_BYTES } else { 0 }) + (if self.presets.name().is_some() { ENTRY_BYTES } else { 0 })
     }
 
     /// The place of the entry of `key`, if it has one.
     fn place(&self, key: Key) -> Option<usize> {
         if self.entries.len() > UNINDEXED {
-            return self.index.get(&key).copied();
+            return self.index.as_ref()?.places.get(&key).copied();
         }
         let mut at: usize = 0;
         for entry in &self.entries {
@@ -170,16 +208,22 @@ impl Properties {
     fn enter(&mut self, entry: Entry) {
         let at = self.entries.len();
         if at == UNINDEXED {
+            let mut places: HashMap<Key, usize> = HashMap::new();
             let mut place: usize = 0;
             for old in &self.entries {
                 if !old.is_gone() {
-                    self.index.insert(old.key, place);
+                    places.insert(old.key, place);
                 }
                 place += 1;
             }
+            self.index = Some(Box::new(Index { places, deleted: 0 }));
         }
-        if at >= UNINDEXED {
-            self.index.insert(entry.key, at);
+        if let Some(index) = &mut self.index {
+            index.places.insert(entry.key, at);
+        }
+        if at == self.entries.capacity() {
+            // Most objects have few properties: a list has room for one, for two and for four, where it would begin with four.
+            self.entries.reserve_exact(at.max(1));
         }
         self.entries.push(entry);
     }
@@ -187,10 +231,11 @@ impl Properties {
     /// Makes entries of them, before the others.
     fn enter_presets(&mut self) {
         let mut first: Vec<Entry> = Vec::new();
-        if let Some((atom, length)) = self.length.take() {
+        let presets = std::mem::replace(&mut self.presets, Presets { length: NONE, count: 0, name: NONE, text: 0 });
+        if let Some((atom, length)) = presets.length() {
             first.push(Entry::new(Key::String(atom), preset(Value::Number(from_u32(length)))));
         }
-        if let Some((atom, name)) = self.name.take() {
+        if let Some((atom, name)) = presets.name() {
             first.push(Entry::new(Key::String(atom), preset(Value::String(name))));
         }
         for entry in std::mem::replace(&mut self.entries, Vec::new()) {
@@ -233,10 +278,13 @@ impl Properties {
                 }
             }
         }
+        if self.renamed(key, property).is_some() {
+            return 0;
+        }
         if self.preset_of(key).is_some() {
             return self.preset_bytes();
         }
-        if self.place(key).is_some() { 0 } else { 64 }
+        if self.place(key).is_some() { 0 } else { ENTRY_BYTES }
     }
 
     /// Sets the property of `key` to `property`, adding it if the object has none (whose validity the caller has
@@ -267,6 +315,10 @@ impl Properties {
                 }
             }
         }
+        if let Some(text) = self.renamed(key, property) {
+            self.presets.text = text;
+            return 0;
+        }
         let mut grown: usize = 0;
         if self.preset_of(key).is_some() {
             grown = self.preset_bytes();
@@ -279,7 +331,7 @@ impl Properties {
             return grown;
         }
         self.enter(Entry::new(key, property));
-        64
+        ENTRY_BYTES
     }
 
     /// Removes the property of `key`, if any. True if there was one.
@@ -297,20 +349,21 @@ impl Properties {
             }
         }
         if self.preset_of(key).is_some() {
-            if self.length.map(|(atom, _)| Key::String(atom)) == Some(key) {
-                self.length = None;
+            if Key::String(self.presets.length) == key {
+                self.presets.length = NONE;
             } else {
-                self.name = None;
+                self.presets.name = NONE;
             }
             return true;
         }
         let Some(at) = self.place(key) else { return false };
-        self.index.remove(&key);
         if let Some(entry) = self.entries.get_mut(at) {
             entry.held = Held::Gone;
         }
-        self.deleted = self.deleted.saturating_add(1);
-        if self.deleted > 32 && self.deleted.saturating_mul(2) > self.entries.len() {
+        let Some(index) = &mut self.index else { return true };
+        index.places.remove(&key);
+        index.deleted = index.deleted.saturating_add(1);
+        if index.deleted > 32 && index.deleted.saturating_mul(2) > self.entries.len() {
             self.compact();
         }
         true
@@ -329,8 +382,7 @@ impl Properties {
     /// Rebuilds the entries without the deleted ones, keeping their order.
     fn compact(&mut self) {
         let old = std::mem::replace(&mut self.entries, Vec::new());
-        self.index = HashMap::new();
-        self.deleted = 0;
+        self.index = None;
         for entry in old {
             if !entry.is_gone() {
                 self.enter(entry);
@@ -354,10 +406,10 @@ impl Properties {
         }
         let mut strings: Vec<Key> = Vec::new();
         let mut symbols: Vec<Key> = Vec::new();
-        if let Some((atom, _)) = self.length {
+        if let Some((atom, _)) = self.presets.length() {
             strings.push(Key::String(atom));
         }
-        if let Some((atom, _)) = self.name {
+        if let Some((atom, _)) = self.presets.name() {
             strings.push(Key::String(atom));
         }
         for entry in &self.entries {
@@ -382,7 +434,7 @@ impl Properties {
 
     /// Every value the properties hold, for the collector: data values, getters and setters, and symbol keys.
     pub fn trace(&self, out: &mut Vec<Value>) {
-        if let Some((_, name)) = self.name {
+        if let Some((_, name)) = self.presets.name() {
             out.push(Value::String(name));
         }
         for &value in &self.dense {
@@ -407,7 +459,7 @@ impl Properties {
 
     /// The bytes the properties take, for the heap budget.
     pub fn bytes(&self) -> usize {
-        self.dense.len().saturating_mul(16).saturating_add(self.entries.len().saturating_mul(64))
+        self.dense.len().saturating_mul(16).saturating_add(self.entries.len().saturating_mul(ENTRY_BYTES))
     }
 }
 
