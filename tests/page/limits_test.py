@@ -492,18 +492,25 @@ def named(launcher, origin):
 
 
 def many(launcher, origin):
-    """512 requests of a document."""
-    told = "A request was not made: with it the document's would be more than 512, the most they may"
-    ask = "async n => { let made = 0, failed = 0; for (let i = 0; i < n; i++) await fetch('/?' + i, {cache: 'no-store'}).then(() => made++, () => failed++); return [made, failed]; }"
+    """512 requests of a document at a stretch, of which one comes back every quarter of a second."""
+    told = "A request was not made: the document has made 512 in a short time, the most it may"
+    # All at once, and how long the page took to ask, in which some may have come back.
+    ask = "async n => { const began = performance.now(); const all = []; for (let i = 0; i < n; i++) all.push(fetch('/?' + i, {cache: 'no-store'}).then(() => 1, () => 0)); const asking = performance.now() - began; return [(await Promise.all(all)).reduce((a, b) => a + b, 0), asking]; }"
+    poll = "async seconds => { let made = 0; for (let s = 0; s < seconds; s++) { await new Promise(done => setTimeout(done, 1000)); made += (await Promise.all([1, 2, 3, 4].map(i => fetch('/?' + s + i, {cache: 'no-store'}).then(() => 1, () => 0)))).reduce((a, b) => a + b, 0); } return made; }"
     with tempfile.TemporaryDirectory() as folder:
-        flint = made(launcher, origin, folder)
+        flint = made(launcher, origin, folder, 60000)
         Handler.fresh()
-        answer = flint.ask("evaluate", source=ask, args=[512])
-        check(answer == {"value": [512, 0]} and errors(flint) == [] and Handler.seen == 512, "a page may make 512 requests", (answer, Handler.seen))
-        answer = flint.ask("evaluate", source=ask, args=[3])
-        check(answer == {"value": [0, 3]} and errors(flint) == [told] and Handler.seen == 512, "more fail and are not sent, and the console says why once", (answer, errors(flint), Handler.seen))
+        count, asking = flint.ask("evaluate", source=ask, args=[600])["value"]
+        check(512 <= count <= 513 + asking / 250 and errors(flint) == [told] and Handler.seen == count, "a page may make 512 requests at a stretch, and the console says once why more fail", (count, asking, errors(flint), Handler.seen))
+        # The answers took a while, and the page may have made none since.
+        flint.ask("evaluate", source=ask, args=[600])
+        Handler.fresh()
+        answer = flint.ask("evaluate", source=poll, args=[6])
+        check(answer == {"value": 24} and Handler.seen == 24, "one that has made them all may go on with four each second", (answer, Handler.seen))
+        check(errors(flint) == [told], "  and the console is told nothing more", errors(flint))
         flint.ask("navigate", url=origin + "/")
-        check(flint.ask("evaluate", source=ask, args=[1]) == {"value": [1, 0]} and flint.close() == 0, "the next page has as many anew")
+        count, asking = flint.ask("evaluate", source=ask, args=[600])["value"]
+        check(512 <= count <= 513 + asking / 250 and flint.close() == 0, "the next page has as many anew", (count, asking))
 
 
 def raised(launcher, origin):
@@ -511,7 +518,8 @@ def raised(launcher, origin):
     refused again, by words that have the value in force."""
     script = "sizes => sizes.reduce((after, size) => after.then(() => new Promise(done => { const s = document.createElement('script'); s.onload = done; s.src = `/script?${size}&${Math.random()}`; document.head.append(s); })), Promise.resolve()).then(() => 'loaded')"
     fetched = "async sizes => { let failed = 0; for (const [n, size] of sizes.entries()) await fetch(`/bytes?${size}&${n}`, {cache: 'no-store'}).then(r => r.arrayBuffer()).catch(() => failed++); return failed; }"
-    asked = "async n => { let failed = 0; for (let i = 0; i < n; i++) await fetch('/?' + i, {cache: 'no-store'}).catch(() => failed++); return failed; }"
+    # Some may have come back while it asks.
+    asked = "async n => { const all = []; for (let i = 0; i < n; i++) all.push(fetch('/?' + i, {cache: 'no-store'}).then(() => 0, () => 1)); return (await Promise.all(all)).includes(1); }"
     waiting = "n => { for (let i = 0; i < n; i++) try { setTimeout(() => {}, 1e8); } catch (e) { return e.message; } return 'set'; }"
     styled = "n => { for (let i = 0; i < n; i++) document.head.append(document.createElement('style')); return getComputedStyle(document.body).display; }"
     heaped = "n => { globalThis.held = []; for (let i = 0; i < n; i++) held.push(new Uint8Array(1048576)); return held.length; }"
@@ -526,7 +534,7 @@ def raised(launcher, origin):
         ("decodedMiB", 64, 128, fetched, [13 * MIB] * 5, [13 * MIB] * 10, lambda n: 0, lambda n: 1, over),
         ("timers", 256, 300, waiting, 257, 301, lambda n: "set", None, None),
         ("taskSteps", 10_000_000, 30_000_000, counted, 12_000_000, 35_000_000, lambda n: True, lambda n: ended, "Script that a command waits for ran past the {} steps that it may take"),
-        ("requests", 512, 600, asked, 513, 601, lambda n: 0, lambda n: 1, "A request was not made: with it the document's would be more than {}, the most they may"),
+        ("requests", 512, 600, asked, 560, 700, lambda n: False, lambda n: True, "A request was not made: the document has made {} in a short time, the most it may"),
         ("styleSheets", 100, 200, styled, 101, 201, lambda n: "block", lambda n: ended, "More than {} style sheets apply to the document, or more than 1000 that differ to its shadow trees"),
     ]
     with tempfile.TemporaryDirectory() as folder:
