@@ -767,7 +767,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,945 cases: 2,447 included (1,718 at `webapi`, 729 at `page`), 4,498 excluded; 181 included cases are partial.
+6,945 cases: 2,444 included (1,718 at `webapi`, 726 at `page`), 4,501 excluded; 179 included cases are partial.
 
 ### Properties that only a script names
 
