@@ -198,7 +198,7 @@ passes does not fail the gate, since the limit depends on the machine: the gate 
 
 ## WPT: HTML parsing and DOM core
 
-Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-insertion/` and the `dataset` tests of
+Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappapis/dynamic-markup-insertion/`, `shadow-dom/` and the `dataset` tests of
 `html/dom/elements/global-attributes/` (F03, F04).
 
 ### Where a case runs
@@ -222,10 +222,9 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `cross-origin-documents` | §2 Excluded; F14: no cross-origin frame embedding | Documents of another origin |
 | `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. A session has one page |
 | `range` | F04, F07: APIs outside profile absent | Range, StaticRange, Selection |
-| `shadow-dom` | the same | ShadowRoot, slots, declarative shadow roots |
+| `shadow-dom` | the same | `::part()` with `part` and `exportparts`, `:host-context()`, `:has-slotted` |
 | `custom-elements` | the same | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, and `:state()` |
-| `parser-constructors` | F04: one that the document's parser makes is upgraded as soon as it is in the tree | Cases and subtests that ask for the constructor of an element of the document's markup to run before it has attributes, children and a parent, and after a microtask checkpoint |
-| `members-outside-profile` | F04, F07: APIs outside profile absent | The reactions to members that the profile leaves out: attributes that reflect a number, the URL of an `embed`, ARIA, `contentEditable`, `draggable`, `popover`, `outerText`, `-webkit-filter` and `document.anchors`; and the groups of `details` that a `name` makes |
+| `members-outside-profile` | F04, F07: APIs outside profile absent | The reactions to members that the profile leaves out: attributes that reflect a number, the URL of an `embed`, ARIA, `contentEditable`, `draggable`, `popover`, `outerText`, `-webkit-filter`, and of a document `anchors`, `all`, `embeds` and `plugins`; `show()` of a dialog, `list` of an input, `form` of an `object`, `appendHTMLUnsafe`, `prependHTMLUnsafe` and `CSS.highlights`; and the groups of `details` that a `name` makes |
 | `xpath-xslt` | the same | XPath and XSLT |
 | `domparser-xmlserializer` | the same | XMLSerializer |
 | `sanitizer` | the same | The Sanitizer API and the safe HTML methods that sanitize |
@@ -235,10 +234,15 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `layout-outside-profile` | F07, F10 | CSS scroll snapping, VisualViewport |
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases, each named by a `contradicts_frozen` rule, and subtests whose expectation a frozen standard's normative text contradicts: below |
 | `either-outcome` | §14: correcting objectively erroneous inclusion | `Node-appendChild-script-and-default-style-meta-from-fragment.html`: an alternate style sheet blocks no script, so the standard does not say whether it has loaded when the case looks |
-| `over-budget` | §11: 10 million steps a task | The six `NodeList-static-length-getter-tampered` cases: 50 calls of 50,000 rounds in one task, over up to 51 entries |
+| `over-budget` | §11: 10 million steps a task; DOM depth 256 | The six `NodeList-static-length-getter-tampered` cases: 50 calls of 50,000 rounds in one task, over up to 51 entries. `many-slots-crash.html` and `build-deep-detached-shadow-then-append-text.html`, which nest hosts without end or 999 deep: the page ends with RESOURCE_LIMIT. `declarative/gethtml.html`: its 6,908 subtests hold, in some four seconds, but testharness.js has not written them down when the time of the page is up |
 | `structured-clone` | F07: APIs outside profile absent | postMessage, MessageChannel, MessageEvent, and pages that hear of their frames by messages |
 | `web-animations` | the same | `Element.animate` and `getAnimations`, also as WPT's helper for scrolling uses them |
-| `navigation-api` | the same | `window.navigation` |
+| `waits-for-postmessage` | F07: APIs outside profile absent | `declarative-shadow-dom-opt-in.html`: two of its 119 subtests wait for a message of a frame until the time of the page is up, which takes the page with them. Of the others 113 hold, and four write into a document with no active parser |
+| `image-maps` | §9: the profile is finite, and names no image map | `moveBefore-image-map.html` |
+| `pointer-events-extended` | the same as `structured-clone` | By subtest: coalesced and predicted events, and `pointerrawupdate` |
+| `printing` | §2 Excluded: printing | Print reftests |
+| `recorded-choice` | §3 D09 | `wheel-event-related-target.html`, which expects a wheel event to name the element under the pointer as its related target, as Pointer Events say. DOM's "dispatch" ends an event at the host where its related target is its target too: no `wheel` in a shadow tree would leave that, and a page could not hear or cancel it. Flint has null there, as browsers do |
+| `navigation-api` | F07: APIs outside profile absent | `window.navigation` |
 | `resource-timing` | F06: performance.now with its marks, measures, navigation entry and observers | The entries of resources |
 | `pseudo-elements-in-script` | F07: APIs outside profile absent | `Event.pseudoTarget`, a CSSPseudoElement |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
@@ -258,7 +262,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `at-rules-outside-profile`, by subtest | F09's at-rules; F07: APIs outside profile absent | Four cases of `attr()`, of which a part rests on a registered custom property: `/css/css-values/attr-all-types.html` and `attr-css-wide-keywords.html` set aside five subtests that expect the initial value of an `@property` rule, and `attr-security.html` and `attr-cycle.html` end where they call `CSS.registerProperty()` (`ends_in`), after the subtests that they require. What the first asks after that, `style_test`'s part `routes` asks of Flint |
 | `values-outside-profile`, by subtest | F10, F11 | Keywords of later levels, or that the frozen level itself leaves out, set aside in 15 cases: `x-start` to `y-end` in `background-position-x` and `-y`; `border-area` in `background`; `spelling-error` and `grammar-error` in `text-decoration-line`; `keep-hangul`, `manual` and `auto-phrase` in `word-break` (CSS Text 4); two keywords at once in `object-fit`; `run-in`, `ruby`, `math` and `grid-lanes` in `display`; and the values of CSS Inline 3 in `vertical-align`: `first` and `last`, more baselines, and a baseline beside a shift |
 | `properties-outside-profile`, by subtest | F10: 2D transforms; F11: no 3D filters/compositing requirement | In ten cases of `css-transforms/` the subtests of 3D are set aside: a `rotate` about an axis, a third value of `scale` or `translate` that leaves the plane, `rotateX()`, `rotateY()`, `scale3d()`, `matrix3d()`, `translateZ()` and `perspective()`, and the properties of 3D |
-| interfaces, by id | F07: APIs outside profile absent; §2 Excluded: accessibility platform bridges | Six cases that a script's call puts out: `canvas-outside-profile` (`getContextAttributes`), `typed-om` (`computedStyleMap`), `resource-timing` (`performance.getEntriesByType`), `shadow-dom` (`attachShadow`), `range` (`createRange`) and `test-harness-actions` (an element's computed role) |
+| interfaces, by id | F07: APIs outside profile absent; §2 Excluded: accessibility platform bridges | Five cases that a script's call puts out: `canvas-outside-profile` (`getContextAttributes`), `typed-om` (`computedStyleMap`), `resource-timing` (`performance.getEntriesByType`), `range` (`createRange`) and `test-harness-actions` (an element's computed role) |
 | `svg-outside-profile`, by id | F11: SVG basic shapes, path, fill and stroke; F07: APIs outside profile absent | 31 cases of `svg/path/`, each of whose subtests asks one of SVG's path interfaces: `getTotalLength`, `getPointAtLength`, `getPathData`, `setPathData` or `getPathSegmentAtLength` |
 | `svg-outside-profile`, markers | F11: SVG basic shapes, path, fill and stroke; F07 | `/svg/painting/scripted/SVGMarkerElement-orientType-synchronization.html`, whose every subtest asks a marker element through `SVGMarkerElement` |
 | `svg-outside-profile`, by script | F11: SVG basic shapes, path, fill and stroke; F07 | `/svg/painting/scripted/marker-element-added.html`, whose script makes a `marker` element, and `/css/css-transforms/css-transforms-transformlist.html`, whose script reads `SVGGraphicsElement.transform.baseVal` |
@@ -269,7 +273,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `svg-outside-profile` | F11: SVG basic shapes | `relList` of the `a` element of SVG and of MathML |
 | `selectors-outside-profile` | F09's list of selectors | `:lang()`, `:invalid`, `::first-line`, `::first-letter` |
 | `at-rules-outside-profile` | F09's list of features | @container |
-| `properties-outside-profile` | F10, F11 | `content-visibility` |
+| `properties-outside-profile` | F10, F11 | `content-visibility`; `reading-flow` and `reading-order`, 27 cases of `shadow-dom/focus-navigation/` |
 | `test-harness-actions` | §2 Excluded: accessibility platform bridges | A subtest that asks its driver for an element's computed role |
 
 The cases and subtests that `contradicts-frozen-standard` takes out:
@@ -286,11 +290,14 @@ The cases and subtests that `contradicts-frozen-standard` takes out:
 | `/dom/nodes/moveBefore/select-option-optgroup.html`, 1 subtest | HTML, "The select element", the selectedness setting algorithm keeps the last selected option | the first of two that are selected to stay so | the last does |
 | `/dom/nodes/processing-instruction-attributes.html`, 96 subtests | DOM, `setAttribute`: "If name is not a valid attribute local name, then throw an InvalidCharacterError". It asks nothing of the value | an error for a value with a control character, and for names such as `$`, `-` or `0` | those are valid names, and any value is taken |
 | that case's two of U+0000, and three of `/html/syntax/parsing/processing-instruction-parsing.html` | HTML, "Processing instruction data state": "Anything else: Append the current input character to the current processing instruction token's data" | U+FFFD in the place of U+0000 | U+0000 |
+| `/dom/events/relatedTarget.window.html`, 3 subtests | DOM, "dispatch": the targets are set and cleared only "If target is not relatedTarget or target is event's relatedTarget", and cleared where one of them "is a node whose root is a shadow root" | the event to have its target, or to have lost its related one, after a dispatch to the host of its related target; and a click to have lost both before the checkbox hears `input`, though the host is in no shadow tree | the event is left as it was; a related target that is a host outside stays |
+| `/shadow-dom/MouseEvent-prototype-offsetX-offsetY.html`, 2 subtests | CSSOM View, `offsetX`: "relative to the origin of the padding edge of the target node" | the distance from the block around a target that is inline | that from the target's own edge |
+| `/shadow-dom/imperative-slot-api-cross-shadow-root.html`, 1 subtest | DOM, "find slottables": none of another host's children; "signal a slot change" where what is assigned differs | `slotchange` at a slot that was given the child of another host | nothing was assigned to it, and it hears nothing |
 
 ## WPT: CSS parsing, selectors and cascade
 
 Scope: `css/css-cascade/`, `css/css-conditional/`, `css/css-syntax/`, `css/css-variables/`, `css/cssom/`,
-the cases of `matchMedia` and MediaQueryList of `css/cssom-view/`, `css/mediaqueries/` and `css/selectors/` (F09: the syntax, selectors, the cascade and its layers, custom
+`css/css-shadow/`, the cases of `matchMedia` and MediaQueryList of `css/cssom-view/`, `css/mediaqueries/` and `css/selectors/` (F09: the syntax, selectors, the cascade and its layers, custom
 properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 
 ### Where a case runs
@@ -322,7 +329,7 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `image-formats` | §2: "PNG and JPEG resources, SVG files shown by `img` or as a mask within F11's shapes [...] are rendered" | SVG files shown as an image of CSS: 4 cases, each with a background beside its `img`, which Flint does not draw |
 | `svg-outside-profile` | §9 F11: SVG basic shapes, path, fill and stroke in HTML | Cases whose pages use SVG beyond F11: text, tspan, textPath, marker, foreignObject, filter or filter primitive (`fe…`) elements inside an svg element |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes |
-| `shadow-dom` | F04, F07, F09: APIs outside profile absent | ShadowRoot, slots, `::slotted`, `::part`, `:host` |
+| `shadow-dom` | F04, F07, F09: APIs outside profile absent | `::part()` with `part` and `exportparts`, `:host-context()`, `:has-slotted` |
 | `custom-elements` | the same | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, and `:state()` |
 | `selectors-outside-profile` | F09's list of selectors | Pseudo-classes and pseudo-elements that F09 does not name |
 | `media-features-outside-profile` | F09: @media width/height/orientation/prefers-color-scheme | Other media features, in `@media` and `matchMedia` |
@@ -345,7 +352,8 @@ properties, @import, @media, @supports, CSSOM style and getComputedStyle).
 | `structured-clone` | the same | postMessage |
 | `font-loading` | the same | `document.fonts` |
 | `layout-outside-profile` | F10 | A `meta` element of the name `viewport` |
-| `over-budget` | §11: 100,000 CSS rules | `css-cascade/tons-of-declarations-crash`, which makes 131,072 rules; the page ends with RESOURCE_LIMIT |
+| `over-budget` | §11: 100,000 CSS rules; DOM depth 256 | `css-cascade/tons-of-declarations-crash`, which makes 131,072 rules, and two cases of `css-shadow/` that nest 200 hosts, each two levels deep; the page ends with RESOURCE_LIMIT |
+| `resource-timing` | F06 | One subtest of `cssom/CSSStyleSheet-constructable.html` that looks for the entry of a style sheet |
 
 The cases and subtests that `contradicts-frozen-standard` takes out:
 
@@ -361,6 +369,7 @@ The cases and subtests that `contradicts-frozen-standard` takes out:
 | `/css/selectors/parsing/parse-is-where.html`, `:is(,,,)` and `:where(,,,)` | Selectors 4, forgiving selector lists: "Remove all failure items from selector list" | the commas serialized | nothing is left between the brackets |
 | `/css/css-variables/variable-reference-name-substitution-attr-taint.html`, 1 subtest | CSS Images 4, "Serialization": "omitting components when possible without changing the meaning"; 1x is the default | `1dppx` in an `image-set()` | none |
 | `/css/css-variables/variable-presentation-attribute.html`, `fill`, `stroke`, `stop-color` and `pointer-events` | CSS Color 4 serializes a color that is computed as `rgb()`; SVG 2: `stroke` is `none` and `stop-color` black at first, `pointer-events` is `auto` | `black`, nothing, nothing and `visiblePainted` | `rgb(0, 0, 0)`, `none`, `rgb(0, 0, 0)` and `auto` |
+| `/css/selectors/scope-selector.html`, 2 subtests | Selectors 4, "virtual scoping root": "`df.querySelectorAll(":scope > .foo")` matches all the .foo elements that are "top-level" in the document fragment" | `:scope > div` to find nothing below a shadow root or a fragment | it finds what is right below |
 
 The profile's selectors are those F09 names: type, class, id, attribute, the combinators, `:is`, `:not`, `:where`,
 `:has`, the tree-structural pseudo-classes of Selectors 4 §14 (`:root`, `:empty`, `:first-child`, `:nth-child` with
@@ -437,7 +446,7 @@ with block boxes and text.
 
 ### Exclusions
 
-The exclusions are css.json's, with the same contract text and the same `content` rules (selectors, media features, at-rules, nesting, shadow DOM and the other features outside F09), applied to these folders.
+The exclusions are css.json's, with the same contract text and the same `content` rules (selectors, media features, at-rules, nesting and the other features outside F09), applied to these folders.
 
 | Name | Contract | Cases it removes |
 |---|---|---|
@@ -456,7 +465,7 @@ The exclusions are css.json's, with the same contract text and the same `content
 | `platform-fonts`, by subtest | The same | `/css/CSS2/visudet/inline-block-baseline-with-block-in-inline-001.html` sets aside the subtest that measures text in Ahem as the page is parsed, before the page's own can have come. With Ahem loaded it finds the 20px that it expects |
 | `default-font-metrics` | §2, §5: bundled sans/serif/monospace fonts | Cases that pass only with a default font whose metrics differ from the bundled face's, each named by a `default_font_metrics` rule (below) |
 | `vertical-writing` | §2: vertical writing excluded | Vertical and orthogonal writing modes, text-orientation and text-combine-upright |
-| `shadow-dom` | F04, F07, F09: APIs outside profile absent | Declarative shadow roots, slots, `::slotted`, `::part` |
+| `shadow-dom` | F04, F07, F09: APIs outside profile absent | `::part()` with `part` and `exportparts`, `:host-context()`, `:has-slotted` |
 | `properties-outside-profile` | F10, F11: no 3D filters/compositing requirement; unsupported declarations follow fallback | 3D transforms and perspective (with a three-value `scale` or `translate` and a `rotate` about an axis), filters, blend modes and isolation, `mask-border`, `mask-type`, `clip` and clip-path (the `clip-path` attribute of an SVG element too, a `source` rule), multi-column, ruby, scroll snapping and scroll-driven animation, anchor positioning, containment, view transitions, text emphasis and stroke, the Compatibility Standard's `-webkit-text-fill-color`, initial-letter, line-clamp, zoom, color fonts and font palettes; and any case that declares a property the flint_css crate does not support (a `declares` rule), F11's SVG fill and stroke properties excepted; and a case whose pages set font-variant-ligatures to a value other than none (a `source` rule), on which its result rests, as font-feature-resolution-001 and -002's precedence does; and text-spacing-trim-end-span-001, which rests on text-spacing-trim's initial value trimming a fullwidth closing bracket at a line's end, where Flint applies no text-spacing-trim behaviour; and anchor positioning's `anchor-center` value of `justify-self` and `align-self` (a `values` rule) |
 | `values-outside-profile` | F10: px/em/rem/vw/vh units, calc/min/max/clamp; grid as explicit/implicit tracks, auto placement, minmax/fr | `calc-size()`, units the flint_css crate does not hold, and CSS Grid 2 and 3's layout keywords that F10's grid does not name and the flint_css crate does not parse: `subgrid` and `masonry` tracks and `display: grid-lanes`; and the `display` keyword `math`, which only MathML Core defines (frozen CSS Display 3's `<display-inside>` is flow, flow-root, table, flex, grid or ruby): `/css/css-display/display-math-on-non-mathml-elements.html`, `display-math-on-pseudo-elements-001.html` and `-002.html` (a `values` rule) |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
@@ -758,7 +767,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,654 cases: 2,105 included (1,588 at `webapi`, 517 at `page`), 4,549 excluded; 169 included cases are partial.
+6,654 cases: 2,119 included (1,595 at `webapi`, 524 at `page`), 4,535 excluded; 170 included cases are partial.
 
 ### Properties that only a script names
 
@@ -951,17 +960,16 @@ page's scripts. It keeps 204 interfaces:
   `attachInternals`, and what `:state()` asks for: that selector is read and matches nothing. `define` reads `formAssociated` and the callbacks that go with it,
   which nothing calls yet, and of `disabledFeatures` only `shadow` names something that an element has.
 - Shadow trees (DOM, HTML, CSS Shadow): `attachShadow`, of every option but `customElementRegistry`, and `shadowRoot`; of `ShadowRoot` `mode`, `delegatesFocus`, `serializable`, `slotAssignment`,
-  `clonable`, `host`, `onslotchange`, `innerHTML`, `getHTML`, `setHTMLUnsafe`, `activeElement`, `styleSheets` and `adoptedStyleSheets`; `slot`, `assignedSlot`, and of `HTMLSlotElement` `name`,
+  `clonable`, `host`, `onslotchange`, `innerHTML`, `getHTML`, `setHTMLUnsafe`, `activeElement`, `styleSheets`, `adoptedStyleSheets`, `elementFromPoint` and `elementsFromPoint`, which browsers have there and the standard has of documents alone; `slot`, `assignedSlot`, and of `HTMLSlotElement` `name`,
   `assignedNodes`, `assignedElements` and `assign`. Events go through slots and roots, each listener sees the target and related target of its own tree, and `slotchange` comes after the
   mutation observers. A node that a slot was given by hand is the slot's as it comes to the host, which the DOM Standard puts off until the next assignment and browsers do not. Styles and
-  boxes follow the flat tree; `:host`, `:host()` and `::slotted()` match, in `querySelector` and `matches` too. `:host()` takes no selector with a combinator in a list within it.
+  boxes follow the flat tree; `:host`, `:host()` and `::slotted()` match, in `querySelector` and `matches` too. Within these two `:is()`, `:where()` and `:not()` take compounds alone, and only a pseudo-element may follow `::slotted()`, where Selectors 4 has `:is()` and `:where()` too.
   A style sheet in a shadow tree that has the same text as another one there, or is the same object, counts once among the 1,000 that may apply to shadow trees,
   and so do its rules. The Tab key goes through a host's tree and a slot's content where these are, each in its own order; a slot without a box is no stop itself.
   A host that delegates the focus gives it to what has it in its tree already, else to the first there with `autofocus`, else to the first that can have it, for
   `focus()` and for a press of the pointer. A `template` with `shadowrootmode` declares a root in a
   document's markup and in what `setHTMLUnsafe` and `parseHTMLUnsafe` read, with `shadowrootdelegatesfocus`, `shadowrootclonable`, `shadowrootserializable` and `shadowrootslotassignment`, which a template's IDL attributes reflect; in `innerHTML` and for
-  `DOMParser` it is a template. Not covered: `::part()` and `exportparts`; `:host-context()` and `:has-slotted`; `@font-face` of a shadow tree's sheet, which gives no font;
-  `elementFromPoint` of a shadow root, which the standard has of documents alone.
+  `DOMParser` it is a template. Not covered: `::part()` and `exportparts`; `:host-context()` and `:has-slotted`; `@font-face` of a shadow tree's sheet, which gives no font.
 - `DOMParser` (HTML): `parseFromString` for `text/html` and for the four types of XML. The document has no window, and its scripts do not run. A string that is no
   well-formed XML gives a document whose root is a `parsererror`. A CDATA section is a part of the text around it, and the markup of an XML document cannot be read
   back (`outerHTML`, XMLSerializer).
@@ -1048,7 +1056,6 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `transports-outside-profile` | F07: APIs outside profile absent | WebSocket, EventSource, WebTransport, sendBeacon |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `web-assembly` | §2 Excluded | WebAssembly |
-| `shadow-dom` | F04, F07: APIs outside profile absent | ShadowRoot, attachShadow, declarative shadow roots, slots |
 | `custom-elements` | F04, F07: APIs outside profile absent | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, `:defined` and `:state()`; and one subtest that sees an element of the document's markup before its `nonce` is hidden |
 | `domparser-xmlserializer` | F04, F07: APIs outside profile absent | XMLSerializer |
 | `trusted-types` | F04, F07, F08: APIs outside profile absent | Trusted Types, and the CSP directives and keyword that turn them on |
@@ -1092,6 +1099,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `svg-outside-profile` | F11: SVG basic shapes | Three cases of `/intersection-observer/`: an `image` element within an `svg` element, and a shape's place in `vh` |
 | `image-decode` | F04, F07: APIs outside profile absent | `HTMLImageElement.decode()` |
 | `canvas-outside-profile` | F11's Canvas 2D | `toBlob` and `toDataURL` of a canvas |
+| `open-fault` | §14: a fault, and no limit of the profile | `template-for-namespace-customized-builtin.html`. A `template` with `for` whose `is` names a defined customized built-in element is not to patch: HTML, "prepare content patching", returns false for one. Flint makes the element where the document's parser comes to it, and patches with it all the same. The case comes in when that is mended; its two other subtests write into a document with no active parser |
 
 Of Resize Observer, Flint has one behaviour that the text does not give, as a frozen case and the browsers have it: `observe` of an element that the
 observer has already, for the same box, changes nothing. The text observes it anew, so that the observer is told of it again; `notify.html` expects no error of
@@ -1183,6 +1191,10 @@ It leaves out two cases of `/html/semantics/scripting-1/the-template-element/tem
 - `template-for-move-cross-document.html` expects the node before `#after` to be the text "A". The page's own `script`
   element stands between them.
 
+It sets aside six subtests of `template-for-shadowrootmode-not-attached.html` there, which expect a `template` with `shadowrootmode` and `for` to patch where it
+declares no root. HTML, "in head", has such a one inserted as it is: "insert an element at the adjusted insertion location with template, insertionLocation, and
+true, and return", before `for` is looked at.
+
 It sets aside, where the pinned text says otherwise:
 
 - `/fetch/api/redirect/redirect-origin.any.html`, two subtests that expect no `Origin` on a same-origin POST. Fetch's "append a
@@ -1245,7 +1257,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 550 included, all at `page`, and 930 excluded; 64 included cases are partial.
+1,480 cases: 562 included, all at `page`, and 918 excluded; 60 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 
@@ -1264,13 +1276,12 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `pointer-capture` | F07: the same | `setPointerCapture`, `releasePointerCapture`, `hasPointerCapture` | 42 |
 | `pointer-events-extended` | F07: the same | Coalesced and predicted events, `pointerrawupdate`, `altitudeAngle` and `azimuthAngle` | 18 |
 | `pointer-lock` | F07: the same | `requestPointerLock` | 8 |
-| `shadow-dom` | F04, F07: the same | Shadow trees and `delegatesFocus` | 14 |
 | `custom-elements` | F04, F07: the same | `ElementInternals` and form-associated custom elements | 1 |
 | `cross-origin-documents` | §2 Excluded; F14 | Frames and windows of another origin | 19 |
 | `window-open` | F07: the same | Cases that lie in a window that they open. A session has one page | 30 |
 | `structured-clone` | F07: the same | Cases that are told by `postMessage` | 6 |
 | `top-layer` | F07, F12 | Modal dialogs | 2 |
-| `range` | F04, F07: the same | `getSelection`, ranges, `execCommand`, and what is pasted (§8.2: no clipboard) | 22 |
+| `range` | F04, F07: the same | `getSelection`, ranges, `execCommand`, and what is pasted (§8.2: no clipboard) | 23 |
 | `editing` | F12's list of controls | By subtest: elements that are `contenteditable` | 0 |
 | `file-reading` | F07: Blob | Cases whose set-up makes a `File` | 4 |
 | `selectors-outside-profile` | F09's list of selectors | `:invalid`, `:valid`, `:read-only`, `:open`; `:active` of what a key or a label presses, in two cases; two subtests of `form-requestsubmit.html` and two of `select-placeholder-label-option.html` too; `textarea::placeholder`, by which three cases color a hint. That a text area's hint keeps its lines, `tests/page/forms_test.py` asks | 14 |
@@ -1281,6 +1292,8 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `invoker-commands` | F07: the same | By subtest: a button's `command` property | 0 |
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock | Two reftests, two submissions and `email-value-idn.html`, and by subtest: below | 5 |
 | `over-budget` | §11: 100,000 live DOM nodes | `options-length-too-large.html`, whose select has 100,000 options; the page ends with RESOURCE_LIMIT | 1 |
+| `scrollable-focus` | F12's lists of controls | `focus-delegatesFocus-scroller-already-focused-no-scroll.html`. In HTML the scrollable region of an element is a focusable area. In Flint an element has the focus as a control, a link or by its `tabindex` | 1 |
+| `unspecified` | §3 D09 | By subtest: four of `pointerevent_after_target_removed_from_slot.html`, which expect the events of the pointer at a slot that has no box, once what it showed is gone. Pointer Events say what becomes of a target that is captured or disconnected, and nothing of one that no slot shows any more | 0 |
 
 A case that was read and leaves by what its own page runs has a `needs` rule, which quotes the place.
 
@@ -1297,6 +1310,10 @@ It sets aside four of `/html/semantics/forms/the-label-element/forward-focus-to-
 have the focus to give it to the label's control. In the HTML Standard `focus()` runs the focusing steps for the element, which take the result of
 "get the focusable area" for one that is no focusable area: that has steps for an `area`, a scrollable region, the document element, a navigable, its
 container and a shadow host, none for a label, and "Otherwise, return null". The subtests of a label with a `tabindex` stay in.
+
+It sets aside one of `/html/semantics/forms/form-submission-0/SubmitEvent.window.html`, which expects `submit` to be composed. HTML, "form submission algorithm", fires it
+with "the submitter attribute initialized to submitterButton, the bubbles attribute initialized to true, and the cancelable attribute initialized to true", and no other. The
+submitter that the subtest asks for too is there.
 
 It takes out `/focus/focus-visible-element-in-overflow-hidden-container.html` and `/focus/focus-large-element-in-overflow-hidden-container.html`, whose
 references show that `focus()` does not scroll a box in which the element is seen already. The HTML Standard's last step of `focus()` is to "scroll a target
