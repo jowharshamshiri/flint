@@ -85,6 +85,8 @@ class Launcher:
             # Opened both ways, so that neither waits for the supervisor.
             descriptors = [os.open(end, os.O_RDWR) for end in ends] + [os.open(os.devnull, os.O_WRONLY)]
             role = payload["role"]
+            # The launcher goes back to the start of the file for each worker, which reads on from where the opening stands.
+            os.lseek(self.languages, 0, os.SEEK_SET)
             own = [*self.theirs[self.workers % SETS][: LINES - 1], self.languages] if role == "worker" else []
             arguments = [os.path.join(self.folder, "flint_" + role)] + ([os.path.join(self.folder, "resources/fonts")] if role == "codec" else [])
             self.children[generation] = start(arguments, descriptors + own)
