@@ -1,7 +1,7 @@
 # A window with a page in it
 
 `host.c` is a small application for Linux desktops, X11 and Wayland, that embeds flint: a window of GTK 4's with a button, an address and, below them, a
-page that its user reads and fills in. [Embedding flint](../../crates/flint/docs/embedding.md) explains how it works.
+page that its user reads and fills in. A page that this one opens, as a sign-in by another service does, has a window of its own. [Embedding flint](../../crates/flint/docs/embedding.md) explains how it works.
 
 ## Build it
 

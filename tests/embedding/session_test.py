@@ -18,6 +18,10 @@ PAGES = {
 <input id=i style="top: 10px"><select style="top: 60px"><option>one<option>two</select><button style="top: 110px" onclick="const sure = confirm('sure?'); document.title = `Hello ${i.value} ${sure}`">go</button>""",
     "/heavy": "<!doctype html><title>Heavy</title><body onclick='let all = []; for (;;) all.push(new Array(1e6).fill(1))' style='height: 300px'>",
     "/moves": "<!doctype html><title>Moves</title><body style='margin: 0'><div id=d style='position: absolute; top: 50px; width: 40px; height: 40px'></div><script>let n = 0; (function step() { d.style.background = `rgb(${++n % 256}, 0, 0)`; d.style.left = n % 90 + 'px'; requestAnimationFrame(step); })()</script>",
+    "/opener": """<!doctype html><title>Opener</title><body style="margin: 0; height: 200px"><script>let w = null;
+onmessage = e => { document.title = e.data; };
+onclick = () => { if (w) { w.focus(); return; } w = open('/opened', 'o', 'width=200,height=120'); if (!w) { document.title = 'none'; return; } setInterval(() => { if (w.closed) document.title = 'closed'; }, 20); };</script>""",
+    "/opened": "<!doctype html><title>Opened</title><body style='margin: 0; height: 120px; background: #b00' onclick='opener.postMessage(\"told\", \"*\")'>",
     "/next": "<!doctype html><title>Next</title><body style='background: #00b'>",
 }
 

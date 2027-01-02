@@ -45,11 +45,11 @@ static void put_words(struct stream *stream, const char *words) {
   put(stream, words, strlen(words));
 }
 
-static void put_picture(struct stream *stream, uint64_t generation, int layer, bool last, uint64_t input, const int sizes[6], uint8_t color) {
+static void put_picture_of(struct stream *stream, uint64_t page, uint64_t generation, int layer, bool last, uint64_t input, const int sizes[6], uint8_t color) {
   size_t length = (size_t)sizes[4] * (size_t)sizes[5] * 4;
   put_number(stream, 1 + 54 + length, 4);
   put_number(stream, 2, 1);
-  put_number(stream, 0, 4);
+  put_number(stream, page, 4);
   put_number(stream, generation, 8);
   put_number(stream, (uint64_t)layer, 1);
   put_number(stream, last, 1);
@@ -63,8 +63,13 @@ static void put_picture(struct stream *stream, uint64_t generation, int layer, b
   free(pixels);
 }
 
-#define PAGE(generation, path, loaded, failed) \
-  "{\"page\":{\"page\":0,\"generation\":\"" generation "\",\"url\":\"https://a.example/" path "\",\"origin\":\"https://a.example\",\"secure\":true,\"loaded\":" loaded \
+static void put_picture(struct stream *stream, uint64_t generation, int layer, bool last, uint64_t input, const int sizes[6], uint8_t color) {
+  put_picture_of(stream, 0, generation, layer, last, input, sizes, color);
+}
+
+#define PAGE(generation, path, loaded, failed) PAGE_OF("0", generation, path, loaded, failed)
+#define PAGE_OF(number, generation, path, loaded, failed) \
+  "{\"page\":{\"page\":" number ",\"generation\":\"" generation "\",\"url\":\"https://a.example/" path "\",\"origin\":\"https://a.example\",\"secure\":true,\"loaded\":" loaded \
   ",\"title\":\"T \\u00e9 \\ud83d\\ude00\",\"failed\":" failed "}}"
 
 // A session's stream that has one of everything.
@@ -86,6 +91,11 @@ static struct stream session(void) {
   put_words(&stream, "{\"unused\":{\"page\":0,\"number\":\"12\",\"event\":0}}");
   put_words(&stream, "{\"leave\":{\"page\":0,\"back\":true}}");
   put_words(&stream, "{\"holder\":{\"page\":0,\"host\":true}}");
+  put_words(&stream, "{\"opens\":{\"page\":1,\"by\":0,\"popup\":true,\"width\":480,\"height\":null}}");
+  put_words(&stream, PAGE_OF("1", "5", "in", "true", "null"));
+  put_picture_of(&stream, 1, 5, 0, true, 1, (const int[6]){2, 2, 0, 0, 2, 2}, 70);
+  put_words(&stream, "{\"raise\":{\"page\":1}}");
+  put_words(&stream, "{\"closes\":{\"page\":1}}");
   put_words(&stream, " { \"later\" : { \"page\" : 0, \"is\" : [1.5e3, -0.1, true, {\"deep\": []}] } } ");
   put_words(&stream, PAGE("2", "two", "false", "null"));
   return stream;
@@ -113,11 +123,13 @@ static flint_view *view_of(const uint8_t *data, size_t length, bool ends, int *w
 }
 
 // Reads all that a view tells, and every byte of it, so that a sanitizer sees what is not there.
-static unsigned look_at(flint_view *view, int *events) {
+static unsigned look_at(flint_view *of, int *events) {
   unsigned sum = 0;
   struct flint_view_event event;
-  while (flint_view_next(view, &event)) {
+  while (flint_view_next(of, &event)) {
     (*events)++;
+    flint_view *view = event.view;
+    if (event.opener != NULL) sum += (unsigned)flint_view_scale(event.opener);
     for (size_t i = 0; i < event.length; i++) sum += (unsigned char)event.text[i];
     if (event.dialog != NULL) sum += (unsigned)(strlen(event.dialog->text) + strlen(event.dialog->origin) + strlen(event.dialog->offered));
     for (int layer = 0; layer < 2; layer++) {
@@ -161,7 +173,14 @@ static void whole(void) {
   check(flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_UNUSED && event.number == 12, "a key that was not used");
   check(flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_LEAVE && event.back, "Tab past the page's start");
   check(flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_HOLDER && flint_view_is_held(view), "who has the page");
-  check(flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_PAGE && !flint_view_next(view, &event), "nothing of words that it does not know, and then the next page");
+  check(flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_OPENED && event.opener == view && event.view != view && event.popup && event.width == 480 && event.height == 0, "a page that the page opened");
+  flint_view *opened = event.view;
+  check(flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_PAGE && event.view == opened && strcmp(flint_view_told_page(opened)->url, "https://a.example/in") == 0, "which has a view of its own");
+  check(flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_PICTURE && event.view == opened && flint_view_picture_of(opened, FLINT_VIEW_LAYER_PAGE)->pixels[0] == 70 && flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE)->pixels[0] == 10, "and a picture beside the page's");
+  check(flint_view_next(opened, &event) && event.type == FLINT_VIEW_EVENT_PAGE && flint_view_shown_page(opened) != NULL, "  which either tells of");
+  check(flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_RAISE && event.view == opened, "it is to be brought to the front");
+  check(flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_CLOSED && event.view == opened && flint_view_told_page(opened) != NULL, "and is closed, with what was told of it still there");
+  check(flint_view_next(view, &event) && event.type == FLINT_VIEW_EVENT_PAGE && event.view == view && !flint_view_next(view, &event), "nothing of words that it does not know, and then the next page");
   check(strcmp(flint_view_told_page(view)->url, "https://a.example/two") == 0 && strcmp(flint_view_shown_page(view)->url, "https://a.example/one") == 0, "the page that is shown is the last one, until the next has a picture");
   check(strcmp(flint_view_shown_page(view)->title, "T \xc3\xa9 \xf0\x9f\x98\x80") == 0, "with its title");
 
@@ -309,7 +328,7 @@ static void hidden(void) {
   put_picture(&stream, 1, 1, true, 1, (const int[6]){3, 2, 1, 1, 1, 1}, 51);
   check(more(view, writes, &stream) == FLINT_VIEW_OK && flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) == NULL && flint_view_picture_of(view, FLINT_VIEW_LAYER_FLOAT) == NULL && flint_view_shown_page(view) == NULL,
         "what was painted before is nothing, a part or whole");
-  check(flint_view_show(view, 8, 6, 1, false), "and is shown again");
+  check(flint_view_show(view, 8, 6, 1, false, false), "and is shown again");
   // Those of before go on until flint has read both, its last word on what floated among them.
   put_picture(&stream, 1, 0, true, 1, (const int[6]){8, 6, 0, 0, 8, 2}, 20);
   put_picture(&stream, 1, 0, false, 1, (const int[6]){8, 6, 0, 0, 8, 2}, 20);
@@ -478,9 +497,9 @@ static void said(void) {
   int writes = -1, heard = -1;
   flint_view *view = view_of(NULL, 0, false, &writes, &heard);
   check(flint_view_move(view, 1, 2, 0) == 0 && flint_view_text(view, "a") == 0 && !flint_view_wants_write(view), "without a picture there is nothing to do anything to");
-  check(flint_view_show(view, 400, 300, 1.25, true) && flint_view_scale(view) == 1.25 && !flint_view_show(view, 0, 1, 1, false) && !flint_view_show(view, 10, 10, 0, false) && !flint_view_show(view, 10, 10, 0.0 / 0.0, false), "a place has a size and a scale");
-  check(flint_view_show(view, 5000, 1080, 2, false) && flint_view_scale(view) == 1 && flint_view_show(view, 1600, 1000, 3, false) && flint_view_scale(view) == 259.0 / 120 && flint_view_show(view, 10, 10, 9, false) && flint_view_scale(view) == 4 &&
-            flint_view_show(view, 10, 10, 0.5, false) && flint_view_scale(view) == 1, "and where no picture is that large, the largest that there is");
+  check(flint_view_show(view, 400, 300, 1.25, true, false) && flint_view_scale(view) == 1.25 && !flint_view_show(view, 0, 1, 1, false, false) && !flint_view_show(view, 10, 10, 0, false, false) && !flint_view_show(view, 10, 10, 0.0 / 0.0, false, false), "a place has a size and a scale");
+  check(flint_view_show(view, 5000, 1080, 2, false, false) && flint_view_scale(view) == 1 && flint_view_show(view, 1600, 1000, 3, false, false) && flint_view_scale(view) == 259.0 / 120 && flint_view_show(view, 10, 10, 9, false, false) && flint_view_scale(view) == 4 &&
+            flint_view_show(view, 10, 10, 0.5, false, false) && flint_view_scale(view) == 1, "and where no picture is that large, the largest that there is");
   put_words(&stream, PAGE("18446744073709551615", "", "true", "null"));
   put_picture(&stream, UINT64_MAX, 0, true, 0, (const int[6]){1, 1, 0, 0, 1, 1}, 1);
   if (write(writes, stream.data, stream.length) != (ssize_t)stream.length) abort();
@@ -495,8 +514,8 @@ static void said(void) {
   check(flint_view_focus(view, true, FLINT_VIEW_FROM_END) && flint_view_answer(view, 7, true, "me\t") && flint_view_done(view), "the rest");
   check(flint_view_send(view) == FLINT_VIEW_OK && !flint_view_wants_write(view), "all of it is written");
   static const char wanted[] =
-      "{\"show\":{\"page\":0,\"width\":400,\"height\":300,\"scale\":1.250000,\"dialogs\":true}}\n"
-#define SHOW(width, height, scale) "{\"show\":{\"page\":0,\"width\":" width ",\"height\":" height ",\"scale\":" scale ",\"dialogs\":false}}\n"
+      "{\"show\":{\"page\":0,\"width\":400,\"height\":300,\"scale\":1.250000,\"dialogs\":true,\"pages\":false}}\n"
+#define SHOW(width, height, scale) "{\"show\":{\"page\":0,\"width\":" width ",\"height\":" height ",\"scale\":" scale ",\"dialogs\":false,\"pages\":false}}\n"
       SHOW("3840", "1080", "1.000000") SHOW("1600", "1000", "2.158333") SHOW("10", "10", "4.000000") SHOW("10", "10", "1.000000")
 #define INPUT(number, event) "{\"input\":{\"page\":0,\"number\":\"" number "\",\"generation\":\"18446744073709551615\",\"events\":[" event "]}}\n"
       INPUT("2", "{\"type\":\"move\",\"x\":2.500000,\"y\":-3.015625,\"modifiers\":[\"Shift\",\"NumLock\"]}")
@@ -541,6 +560,69 @@ static void said(void) {
   check(flint_view_take(view) == FLINT_VIEW_OK, "one that reads no more ends neither the application nor what it still says");
   close(writes);
   check(flint_view_take(view) == FLINT_VIEW_ENDED, "but its own end does");
+  flint_view_free(view);
+  free(stream.data);
+}
+
+// Two pages at once: whom each word is for, and what becomes of one that is closed.
+static void pages(void) {
+  struct stream stream = {0};
+  int writes = -1, heard = -1;
+  flint_view *view = view_of(NULL, 0, false, &writes, &heard);
+  check(flint_view_show(view, 40, 30, 1, true, true) && !flint_view_close(view), "a page is shown with those that it opens, and is itself not closed");
+  put_words(&stream, PAGE("1", "", "true", "null"));
+  put_picture(&stream, 1, 0, true, 0, (const int[6]){1, 1, 0, 0, 1, 1}, 1);
+  put_words(&stream, "{\"opens\":{\"page\":3,\"by\":9,\"popup\":false,\"width\":null,\"height\":null}}");
+  put_words(&stream, PAGE_OF("3", "8", "", "true", "null"));
+  put_picture_of(&stream, 3, 8, 0, true, 0, (const int[6]){1, 1, 0, 0, 1, 1}, 1);
+  // Of a page that there is not nothing is told.
+  put_words(&stream, "{\"raise\":{\"page\":4}}");
+  put_picture_of(&stream, 4, 8, 0, true, 0, (const int[6]){1, 1, 0, 0, 1, 1}, 1);
+  if (write(writes, stream.data, stream.length) != (ssize_t)stream.length) abort();
+  check(flint_view_take(view) == FLINT_VIEW_OK, "pages that are not there end nothing");
+  flint_view *opened = NULL;
+  struct flint_view_event event;
+  int others = 0;
+  while (flint_view_next(view, &event)) {
+    if (event.type == FLINT_VIEW_EVENT_OPENED) {
+      opened = event.view;
+      check(event.opener == NULL && !event.popup && event.width == 0, "one whose opener is gone");
+    } else {
+      others += event.type == FLINT_VIEW_EVENT_RAISE;
+    }
+  }
+  if (opened == NULL || others != 0) {
+    check(false, "a page is opened, and no other raised");
+    return;
+  }
+  flint_view_free(opened);
+  check(flint_view_show(opened, 20, 10, 2, true, false) && flint_view_scale(opened) == 2 && flint_view_scale(view) == 1, "each has a scale");
+  check(flint_view_move(view, 1, 1, 0) == 1 && flint_view_move(opened, 2, 2, 0) == 1 && flint_view_move(opened, 3, 3, 0) == 2, "each counts its inputs");
+  check(flint_view_focus(opened, true, FLINT_VIEW_FROM_NOWHERE) && flint_view_answer(opened, 1, false, NULL) && flint_view_hide(opened) && flint_view_close(opened), "and is spoken to");
+  check(flint_view_send(opened) == FLINT_VIEW_OK, "by either");
+  const char *came = heard_of(heard);
+  static const char wanted[] =
+      "{\"show\":{\"page\":0,\"width\":40,\"height\":30,\"scale\":1.000000,\"dialogs\":true,\"pages\":true}}\n"
+      "{\"show\":{\"page\":3,\"width\":20,\"height\":10,\"scale\":2.000000,\"dialogs\":true,\"pages\":false}}\n"
+      "{\"input\":{\"page\":0,\"number\":\"1\",\"generation\":\"1\",\"events\":[{\"type\":\"move\",\"x\":1.000000,\"y\":1.000000,\"modifiers\":[]}]}}\n"
+      "{\"input\":{\"page\":3,\"number\":\"2\",\"generation\":\"8\",\"events\":[{\"type\":\"move\",\"x\":3.000000,\"y\":3.000000,\"modifiers\":[]}]}}\n"
+      "{\"focus\":{\"page\":3,\"has\":true}}\n{\"answer\":{\"page\":3,\"dialog\":\"1\",\"accept\":false,\"text\":\"\"}}\n{\"hide\":{\"page\":3}}\n{\"end\":{\"page\":3}}\n";
+  check(came != NULL && strcmp(came, wanted) == 0, "by its number, and a move of one is not over with a move of the other");
+  if (came != NULL && strcmp(came, wanted) != 0) printf("%s", came);
+  stream.length = 0;
+  put_words(&stream, "{\"closes\":{\"page\":3}}");
+  // What comes of it behind that is for nobody, and its number may be another's.
+  put_words(&stream, "{\"raise\":{\"page\":3}}");
+  put_words(&stream, "{\"closes\":{\"page\":3}}");
+  put_words(&stream, "{\"opens\":{\"page\":5,\"by\":0,\"popup\":false,\"width\":1,\"height\":1}}");
+  put_words(&stream, "{\"opens\":{\"page\":5,\"by\":0,\"popup\":false,\"width\":1,\"height\":1}}");
+  if (write(writes, stream.data, stream.length) != (ssize_t)stream.length) abort();
+  check(flint_view_take(view) == FLINT_VIEW_BROKEN, "one that is opened twice is none of the view's");
+  int events = 0;
+  look_at(view, &events);
+  check(events == 2, "what came before is told");
+  close(writes);
+  close(heard);
   flint_view_free(view);
   free(stream.data);
 }
@@ -591,6 +673,7 @@ int main(int argc, char **argv) {
   cut();
   damaged(argc > 1 ? strtoull(argv[1], NULL, 10) : 20270101);
   said();
+  pages();
   keys();
   starting();
   int after = dup(0);
