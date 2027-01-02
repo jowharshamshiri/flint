@@ -68,7 +68,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def answer(self, url):
         self.send_response(200)
-        kind = {"/picture": "image/png", "/noise": "image/png", "/bytes": "text/plain", "/script": "text/javascript", "/module": "text/javascript"}.get(url.path)
+        kind = {"/picture": "image/png", "/noise": "image/png", "/bytes": "text/plain", "/script": "text/javascript", "/module": "text/javascript", "/functions": "text/javascript", "/exports": "text/javascript"}.get(url.path)
         self.send_header("Content-Type", kind or "text/html; charset=utf-8")
         if url.path == "/cookies":
             low, high = (int(n) for n in url.query.split("-"))
@@ -88,7 +88,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "/right-to-left": "<!doctype html><p style='display: inline; white-space: pre'>" + "\u05d0" * 1100000,
                 # Each element is asked for 10,000 classes, and there are 30,000.
                 "/long-selector": f"<!doctype html><style>{LONG_SELECTOR} {{ top: 0 }}</style>" + "<p hidden></p>" * 30000,
-                "/boxes": "<!doctype html>" + "<div style='display: table-cell'><span style='display: inline-block'>" * 122 + "x"}.get(url.path, PLAIN).encode()
+                "/boxes": "<!doctype html>" + "<div style='display: table-cell'><span style='display: inline-block'>" * 122 + "x",
+                "/functions": FUNCTIONS, "/exports": "export const n = 1;", "/renewed": "<!doctype html>" + RENEWED.get(urllib.parse.unquote(url.query.split("&")[0]), "")}.get(url.path, PLAIN).encode()
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         if url.path == "/slow":
@@ -257,6 +258,26 @@ def let_go(launcher, origin):
             flint = made(launcher, origin, folder, 60000)
             answer = flint.ask("evaluate", source=source, args=[24])
             check(answer == {"value": "all"} and errors(flint) == [], f"24 resources {what}, 192 MiB and more, are all there", (answer, errors(flint)))
+            check(flint.close() == 0, "  and close ends flint with 0")
+
+
+# What a document in a frame brings, each with 40 KB of functions: a template object and a module are of its realm, and hold all of it.
+RENEWED = {
+    "a template": "<script src='/functions'></script><script>const tag = s => s; parent.came(tag`came`[0] + f1())</script>",
+    "a module": "<script src='/functions'></script><script type=module>import {n} from '/exports'; parent.came('came' + n)</script>",
+}
+FUNCTIONS = "".join(f"function f{i}() {{ return {i}; }}\n" for i in range(1200))
+
+
+def renewed(launcher, origin):
+    """A page that shows one document after another in its frame goes on: what each brought goes with it."""
+    renew = """async ([path, n]) => { let e; for (let i = 0; i < n; i++) { e?.remove(); const said = await new Promise(done => { window.came = said => setTimeout(() => done(said), 0);
+        e = document.createElement('iframe'); e.src = path + '&' + i; document.body.append(e); }); if (said !== 'came1') return said; } return n; }"""
+    with tempfile.TemporaryDirectory() as folder:
+        for what in RENEWED:
+            flint = made(launcher, origin, folder, 60000)
+            answer = flint.ask("evaluate", source=renew, args=[["/renewed?" + urllib.parse.quote(what), 120]])
+            check(answer == {"value": 120} and errors(flint) == [], f"a frame is renewed 120 times whose document has {what}", answer)
             check(flint.close() == 0, "  and close ends flint with 0")
 
 
@@ -629,7 +650,7 @@ def console(launcher, origin):
         check(flint.close() == 0, "close ends flint with 0")
 
 
-PARTS = [console, last_words, named, files, lines, requests, cookies, nodes, decoded, let_go, sources, sheets, depth, boxes, layers, stack, heap, canvases, many, raised]
+PARTS = [console, last_words, named, files, lines, requests, cookies, nodes, decoded, let_go, renewed, sources, sheets, depth, boxes, layers, stack, heap, canvases, many, raised]
 PICTURE = picture(1900)
 NOISE = picture(1900, noise=True)
 
