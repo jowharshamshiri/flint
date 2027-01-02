@@ -92,6 +92,28 @@ static unsigned long value_of(const char *digits) {
   return value;
 }
 
+// Says what the page has of its resources, to the supervisor itself.
+static void hold(const char *generation, const char *words) {
+  char out[512];
+  size_t at = 0;
+  put(out, &at, "{\"v\":1,\"kind\":\"window\",\"id\":\"0\",\"generation\":\"");
+  put(out, &at, generation);
+  put(out, &at, "\",\"payload\":{\"holds\":{");
+  put(out, &at, words);
+  put(out, &at, "}}}");
+  send_frame(out);
+}
+
+static void weigh(const char *source, const char *generation) {
+  if (has(source, "case: that it has nothing")) hold(generation, "\"bytes\":\"0\",\"given\":\"0\"");
+  if (has(source, "case: that it was given more")) hold(generation, "\"bytes\":\"0\",\"given\":\"4294967296\"");
+  if (has(source, "case: that it has more than it was given")) hold(generation, "\"bytes\":\"1\",\"given\":\"0\"");
+  if (has(source, "case: that it was given less than it said before")) {
+    hold(generation, "\"bytes\":\"0\",\"given\":\"1\"");
+    hold(generation, "\"bytes\":\"0\",\"given\":\"0\"");
+  }
+}
+
 static void forge(const char *source, unsigned long generation) {
   static const unsigned char huge[5] = {0xff, 0xff, 0xff, 0xff, 2}, nothing[5] = {0, 0, 0, 0, 2}, third[6] = {0, 0, 0, 2, 3, 0};
   if (has(source, "case: picture")) picture(source, generation);
@@ -121,6 +143,7 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     }
     int evaluates = has(body, "\"method\":\"evaluate\"");
     if (evaluates) forge(body, value_of(generation));
+    if (evaluates) weigh(body, generation);
     answer(id, generation, evaluates ? "{\"value\":null}" : "{}");
   }
   quit(0);

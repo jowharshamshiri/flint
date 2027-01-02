@@ -407,7 +407,7 @@ flint enforces each of these. Where a row names a member, the configuration's `l
 | Requests of a document, but those for `data:` and `blob:` URLs, which send nothing | 512 at a stretch, or `requests`. One comes back every quarter of a second, so four a second go on without an end | The request fails, and the console says so once, until all have come back |
 | Requests at once | 8, or `maxParallelRequests` | The request waits |
 | A document or resource, decoded | 16 MiB | A document: `RESOURCE_LIMIT` alone, without a line in the console. A resource fails |
-| All resources of a document, decoded, with the pixels of pictures | 64 MiB, or `decodedMiB` | The resource fails, and the console says so |
+| All resources that a page with its frames has at one time, decoded, with the pixels of pictures | 64 MiB, or `decodedMiB`. What the page let go of counts until it measures again, at the latest after half of this has come | The resource fails, and the console says so |
 | Headers of a response | 64 KiB | As for a resource |
 | A canvas; all canvases | 32 MiB; 64 MiB | The canvas has no bitmap, and the console says so |
 | Memory cache: the responses that may be used again, and the decoded pictures that the page no longer shows | 16 MiB | The pictures go first, then the responses, the oldest of each first |

@@ -18,7 +18,8 @@ from view_test import Handler, Host  # noqa: E402
 
 # What ends the page: nothing of it comes to the host.
 REFUSED = ["picture, another generation", "picture, past the edge", "picture, too few pixels", "picture, a third layer", "picture, something later", "a frame of 4 GiB", "a frame of nothing",
-           "a frame of a third kind", "no JSON", "a holder", "two words", "a cursor"]
+           "a frame of a third kind", "no JSON", "a holder", "two words", "a cursor",
+           "that it was given more", "that it has more than it was given", "that it was given less than it said before"]
 
 
 def main():
@@ -39,6 +40,9 @@ def main():
         answer = forge("nothing")
         host.quiet()
         check(answer["ok"] and host.page["failed"] is None, "which goes on where it forges nothing", (answer, host.page))
+        answer = forge("that it has nothing")
+        host.quiet()
+        check(answer["ok"] and host.page["failed"] is None, "and where it says that it has nothing of what it was given", (answer, host.page))
         whose = {name: host.page[name] for name in ("url", "origin", "secure", "generation")}
         forge("picture")
         check(host.until(lambda: host.picture) and host.at_pixel(3, 3) == (0x7F,) * 3 and host.seen == 5, "a sound picture comes to the host", host.picture and host.picture[:2])

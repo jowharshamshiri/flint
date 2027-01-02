@@ -1,0 +1,93 @@
+//! What a page has of the resources that it was given (docs/specification.md §11: 64 MiB decoded, or what the session's configuration says).
+//! The supervisor counts what it gives, and refuses what would be too much. It can't see what the page lets go of, so the page measures what it
+//! has, now and then, and says so. Two things are left out, for which the bound is the wider: what fonts take, of which the codec helper has
+//! 64 MiB at the most, and blobs.
+
+use crate::nodes;
+use crate::window::Window;
+use flint_js::agent::{Agent, Completion};
+use flint_wire::window::FromPage;
+
+/// How long after one measure a refusal leads to the next, in microseconds.
+const AGAIN: u64 = 1_000_000;
+
+/// The last measure of a page.
+#[derive(Drop)]
+pub struct Held {
+    /// What the page had then, and what it had been given by then, in bytes.
+    bytes: u64,
+    given: u64,
+    /// When that was, by the page's clock in microseconds. None before the first.
+    at: Option<u64>,
+}
+
+impl Held {
+    pub fn new() -> Held {
+        Held { bytes: 0, given: 0, at: None }
+    }
+
+    /// Whether the page is to measure, which was given `given` bytes by now and may have `most`: once half of that came since it last did, or an
+    /// eighth if it may have three quarters by now; and where something was refused, as it may have let go of what was in the way.
+    pub fn is_due(&self, given: u64, most: u64, refused: bool, now: u64) -> bool {
+        let since = given.saturating_sub(self.given);
+        let might = self.bytes.saturating_add(since);
+        since >= most / 2 || (since >= most / 8 && might >= most / 4 * 3) || (refused && self.at.map_or(true, |at| now.saturating_sub(at) >= AGAIN))
+    }
+
+    /// The page has measured: what it has is no more than it was given, though it may have it more than once.
+    pub fn measured(&mut self, bytes: u64, given: u64, now: u64) -> u64 {
+        self.bytes = bytes.min(given);
+        self.given = given;
+        self.at = Some(now);
+        self.bytes
+    }
+}
+
+/// The bytes that the page was given by now: of its document, of what it asked for, and of its pictures, decoded.
+fn given(host: &Window) -> u64 {
+    let asked = host.line.as_ref().map_or(0, |line| line.given());
+    let drawn = host.fonts.as_ref().map_or(0, |fonts| fonts.given());
+    host.fed.saturating_add(asked).saturating_add(drawn)
+}
+
+/// What the page has of it, added up over its tables.
+fn held(agent: &Agent<Window>) -> u64 {
+    let host = &agent.host;
+    let mut sum = host.line.as_ref().map_or(0, |line| line.held());
+    sum = sum.saturating_add(host.things.bodies()).saturating_add(host.page.held());
+    for (_, local) in host.frames.others() {
+        sum = sum.saturating_add(local.held());
+    }
+    // An eval's text is the page's own making, and is bounded as its memory is.
+    for loaded in &agent.units {
+        if loaded.referrer.is_some() {
+            sum = sum.saturating_add(loaded.source.len() as u64);
+        }
+    }
+    sum
+}
+
+/// Measures what the page has and tells the supervisor, if it is time to. No script is running.
+#[unconfined]
+pub fn measure(agent: &mut Agent<Window>) -> Completion<()> {
+    let now = agent.host.elapsed()?;
+    let given = given(&agent.host);
+    let refused = agent.host.line.as_ref().map_or(false, |line| line.was_refused()) || agent.host.fonts.as_ref().map_or(false, |fonts| fonts.was_refused());
+    if !agent.host.held.is_due(given, agent.host.limits.decoded, refused, now) {
+        return Ok(());
+    }
+    // What script let go of is there until a collection finds it.
+    let roots = agent.trace_roots();
+    agent.heap.collect(&roots);
+    nodes::forget_freed(agent)?;
+    let bytes = held(agent);
+    let bytes = agent.host.held.measured(bytes, given, now);
+    if let Some(line) = &mut agent.host.line {
+        line.forget_refusal();
+    }
+    if let Some(fonts) = &mut agent.host.fonts {
+        fonts.forget_refusal();
+    }
+    agent.host.pages.say(FromPage::Holds { bytes, given });
+    Ok(())
+}
