@@ -399,7 +399,7 @@ flint enforces each of these. Where a row names a member, the configuration's `l
 | Custom properties of `style` attributes, and values that `var()` puts together | The memory of the session. A value that `var()` makes longer than 1,048,576 characters is invalid | As for memory |
 | Steps to find what one selector of a style sheet matches in the document | 268,435,456, some seconds: with 100,000 elements 2,684 for each, which a selector of thousands of parts passes | Ends the page |
 | JavaScript heap | 128 MiB, or `heapMiB` | Ends the page |
-| Scripts and modules together | 16 MiB, or `scriptMiB` | Ends the page |
+| Scripts and modules that a page with its frames has at one time. Those of a frame's document go with it, once the page keeps nothing of it | 16 MiB, or `scriptMiB` | Ends the page |
 | Steps of one task | 10,000,000, or `taskSteps` | Stops the task, and says so in the console; ends the page if a command waits for it |
 | Nested calls | 1024 | The script gets a RangeError |
 | Pending timers | 256, or `timers` | The script gets a QuotaExceededError |
@@ -466,7 +466,8 @@ counts.
 the 100,000,000 that `taskSteps` may allow. Other steps may take longer. The page answers nothing in that time, and a command that waits for it ends at its
 `timeoutMs`, 30 seconds if you say nothing.
 
-What a page compiles with `eval` counts toward its steps, its heap and its memory, not toward the limit of scripts.
+What a page compiles with `eval` counts toward its steps, its heap and its memory, not toward the limit of scripts. It stays as long as the document that
+compiled it, so a page that stays open and compiles new source without an end uses up its memory. In a frame that it renews it does not.
 
 ## Snapshots
 
