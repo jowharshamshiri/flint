@@ -388,7 +388,7 @@ def watchdog(launcher, origin):
     time.sleep(0.1)
     in_time(session, "wait beside a timer that has no end", ["TIMEOUT"], "wait", limit=500, then="Ready", selector="#none", state="attached", timeoutMs=500)
     told = [e["message"] for e in session.flint.ask("console")["entries"] if e["severity"] == "error"]
-    check(isinstance(arrived, dict) and told == [f"A {what} ran past the page's limit of steps and was stopped" for what in ("script", "task")], "a page's script and timer without an end are stopped, and told", (arrived, told))
+    check(isinstance(arrived, dict) and told == [f"A {what} ran past the 10000000 steps that it may take and was stopped" for what in ("script", "task")], "a page's script and timer without an end are stopped, and told", (arrived, told))
     session.end()
 
 
