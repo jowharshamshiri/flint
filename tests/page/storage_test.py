@@ -6,12 +6,10 @@ Storage and cookies that scripts write outlive their document, stay within their
 importState unchanged, lone surrogates too. The pages are served by this driver on two loopback ports: two origins of one host.
 """
 
-import fcntl
 import http.server
 import json
 import os
 import signal
-import stat
 import sys
 import tempfile
 import threading
@@ -109,15 +107,6 @@ def beside_a_slow_network(launcher, origins, folder, one):
     flint = Flint(launcher, origins, folder)
     flint.ask("navigate", url=one + "/")
     ours = processes(flint.process.pid)
-    # One read of the supervisor's takes all that a page's line holds (child.rt, LINE_BYTES): what was written there before an answer is heard before it.
-    sizes = set()
-    for descriptor in os.listdir(f"/proc/{flint.process.pid}/fd"):
-        path = f"/proc/{flint.process.pid}/fd/{descriptor}"
-        if int(descriptor) >= 7 and stat.S_ISFIFO(os.stat(path).st_mode):
-            held = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-            sizes.add(fcntl.fcntl(held, fcntl.F_GETPIPE_SZ))
-            os.close(held)
-    check(sizes and max(sizes) == 65536, "a page's line holds what one read takes", sizes)
     helpers = [pid for pid, name in ours.items() if name == "flint_network"]
     for pid in helpers:
         os.kill(pid, signal.SIGSTOP)

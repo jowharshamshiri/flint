@@ -77,6 +77,15 @@ static char hears(int set, long wait) {
   return sys(SYS_READ, entry.fd, (long)&got, 1, 0, 0, 0) == 1 ? got : 0;
 }
 
+// How many bytes a line of the set has room for that its worker never reads, the codec helper's answers: the launcher gives all lines of a set the
+// same. It is full then.
+static long room(int set) {
+  static char block[4096];
+  long room = 0, put;
+  while (room < 1 << 24 && (put = sys(SYS_WRITE, line_of(set, 3), (long)block, sizeof block, 0, 0, 0)) > 0) room += put;
+  return room;
+}
+
 static void tells(int set, char word) { write_to(line_of(set, 1), &word, 1); }
 
 __attribute__((force_align_arg_pointer)) void _start(void) {
@@ -96,6 +105,8 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
   check(own, "each has its own words back, and nobody else's");
   for (int i = 0; i < SETS; i++) own = own && hears(sets[i], 50) == 0;
   check(own, "once");
+  // One read of the supervisor's takes all that a page's line holds (child.rt, LINE_BYTES): what was written there before an answer is heard before it.
+  check(room(sets[0]) == 65536, "a page's line holds what one read takes");
 
   // Each has the file of languages opened for it alone: where one is in it, no other can tell.
   tells(sets[0], 'm');
