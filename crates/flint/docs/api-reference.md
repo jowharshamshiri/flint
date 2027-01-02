@@ -402,6 +402,7 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | Nested calls | 1024 | The script gets a RangeError |
 | Pending timers | 256 | The script gets a QuotaExceededError |
 | Messages of a page and its frames that nobody has heard yet, with a value that is being copied (`structuredClone`, `history.pushState`) | 64 MiB | The script gets a DataCloneError |
+| Open `BroadcastChannel`s of a page and its frames | 1024 | The script gets a QuotaExceededError |
 | Requests of a document, but those for `data:` and `blob:` URLs, which send nothing | 512 | The request fails, and the console says so |
 | Requests at once | 8, or `maxParallelRequests` | The request waits |
 | A document or resource, decoded | 16 MiB | A document: `RESOURCE_LIMIT` alone, without a line in the console. A resource fails |

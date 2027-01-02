@@ -786,7 +786,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,947 cases: 2,470 included (1,719 at `webapi`, 751 at `page`), 4,477 excluded; 190 included cases are partial.
+6,947 cases: 2,478 included (1,722 at `webapi`, 756 at `page`), 4,469 excluded; 193 included cases are partial.
 
 ### Cases that open a window
 
@@ -798,7 +798,6 @@ others need, by what each was seen to stop at:
   of them, those among them that call a function of `opener`;
 - a window that has the sandbox of the frame which opens it, or a frame of another origin in it;
 - a `javascript:` URL, or the navigation API;
-- `BroadcastChannel`, which flint does not have yet;
 - testdriver.js within an opened window: the runner serves the session's own page.
 
 ### Properties that only a script names
@@ -982,7 +981,7 @@ page's scripts. It keeps 206 interfaces:
 - `AbortController` and `AbortSignal` (DOM, Fetch): `abort`, `timeout`, `any`, `aborted`, `reason`, `throwIfAborted` and `onabort`; the `signal` of `fetch`, of a
   `Request` and of `addEventListener`. A signal that is aborted ends the fetch and its connection, and rejects its promise or the reading of its body, one
   that came whole and was not read among them. The timers of `AbortSignal.timeout` count among the page's 256.
-- Messages (HTML): `postMessage` of a window, to a page's own documents, `MessageChannel`, `MessagePort` and `MessageEvent`, and `structuredClone`. An
+- Messages (HTML): `postMessage` of a window, to a page's own documents, `MessageChannel`, `MessagePort`, `BroadcastChannel` and `MessageEvent`, and `structuredClone`. An
   `ArrayBuffer` and a port may be transferred. A page and its frames share one heap, and a message is copied all the same.
 - `window.open` (HTML), where a host shows opened pages (docs/specification.md §8.4). The other window is in another process, so its opener gets what any
   origin may use of it, of the same origin too: `w.document` is a SecurityError, and a page that opens an empty window and writes into it fails there. Its
@@ -1117,7 +1116,6 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `content-codings` | F02: chunked/gzip responses | Bodies in br or zstd: one in a coding that is not supported is given as it came |
 | `over-budget` | §11: JS heap 128 MiB, decoded resource 16 MiB each, 10 million steps a task | An array of ten million elements, a body of 27 MB once decoded, and a test of 1.7 million assertions in one task |
 | `origin-interface` | F07: APIs outside profile absent | The Origin interface, and `originAgentCluster` of a window |
-| `broadcast-channel` | F07: APIs outside profile absent | BroadcastChannel |
 | `top-layer` | F07, F12 | Cases of `/html/user-activation/` that ask for the activation by `requestFullscreen()` |
 | `web-animations` | F07: APIs outside profile absent | `Element.animate` and `DocumentTimeline` |
 | `cross-origin-isolation` | F07: APIs outside profile absent | A page that asserts `self.crossOriginIsolated` |
@@ -1308,7 +1306,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 569 included, all at `page`, and 911 excluded; 59 included cases are partial.
+1,480 cases: 574 included, all at `page`, and 906 excluded; 59 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 

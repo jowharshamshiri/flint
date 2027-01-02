@@ -27,7 +27,7 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | `performance`: `now`, `mark`, `measure`, `timing`, `getEntries` and its like, and `PerformanceObserver`, for marks, measures and the entry of the navigation | Entries of resources, paints, long tasks and input. What was before the response came, such as the connection: it is 0 |
 | `fetch`, XMLHttpRequest, FormData, Blob, FileReader, URL, TextEncoder and TextDecoder. `AbortController` and `AbortSignal`, with `timeout` and `any`, for `fetch`, `Request` and listeners | Streams: the `body` of a request or a response. WebRTC, push, notifications |
 | `localStorage`, `sessionStorage`, `document.cookie`, history | IndexedDB |
-| `postMessage` between a page and its frames, `MessageChannel`, `MessagePort`, `structuredClone`, with `ArrayBuffer`s and ports transferred | `BroadcastChannel` |
+| `postMessage` between a page and its frames, `MessageChannel`, `MessagePort`, `structuredClone`, with `ArrayBuffer`s and ports transferred; `BroadcastChannel`, among all pages of the session | |
 | `navigator.userActivation` | |
 | `window.open`, `opener`, and links and forms that name a new window, where a host shows [opened pages](api-reference.md#opened-pages): `postMessage`, `closed`, `close`, `focus`, `location`, and `Cross-Origin-Opener-Policy` | The document of another window, of the same origin too; ports sent there; `sessionStorage` of its own for each window |
 | `crypto.getRandomValues`, `crypto.randomUUID` | Web Crypto's other operations, passkeys |

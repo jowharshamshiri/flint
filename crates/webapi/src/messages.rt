@@ -4,6 +4,7 @@
 //! A port that goes with a message is another object where it arrives. What stays is its end of the channel, which has the messages that
 //! nobody has had yet: an object shows an end, or none any more once it was sent away.
 
+use crate::broadcast;
 use crate::clone::{self, MAX_PARTS_BYTES, Parts};
 use crate::collections::platform;
 use crate::cssom;
@@ -36,7 +37,7 @@ use std::vec::Vec;
 pub const MESSAGE_TASK: u64 = (1 << 63) + 12;
 
 /// What is counted for a message beside its parts, and for a port that goes with one.
-const MESSAGE: usize = 256;
+pub const MESSAGE: usize = 256;
 
 /// A message on its way: the value, and the ends of the ports that go with it.
 #[derive(Drop)]
@@ -76,6 +77,8 @@ pub enum Due {
     Window { message: Message, wanted: Option<Origin>, origin: Vec<u8>, source: u32 },
     /// The next message of an end.
     Port(u64),
+    /// For a BroadcastChannel, by its number: None where the bytes were those of no value.
+    Broadcast { channel: u64, parts: Option<Parts>, origin: Vec<u8>, is_foreign: bool },
 }
 
 /// The channels of a page and its frames, and the messages that wait for a task: by the realm that each is for.
@@ -90,6 +93,14 @@ pub struct Ports {
     held: usize,
     /// How many messages of other pages were done with that the supervisor has not been told of.
     heard: u32,
+}
+
+/// How many bytes are counted for a value that waits.
+fn bytes_of(parts: &Option<Parts>) -> usize {
+    match parts {
+        Some(parts) => parts.bytes,
+        None => 0,
+    }
 }
 
 impl Ports {
@@ -172,12 +183,19 @@ impl Ports {
         self.heard = self.heard.saturating_add(1);
     }
 
+    /// Another page's message is done with, which no window had.
+    pub fn note_heard(&mut self) {
+        self.heard = self.heard.saturating_add(1);
+    }
+
     pub fn take_heard(&mut self) -> u32 {
         std::mem::replace(&mut self.heard, 0)
     }
 
-    /// Discards the tasks of a document that goes (§8.1.7.3), with the messages for its window.
-    pub fn discard(&mut self, realm: u32) {
+    /// Discards the tasks of a document that goes (§8.1.7.3), with the messages for its window: those for its BroadcastChannels are given back, each as its
+    /// channel, how many bytes are counted for it, and whether another page sent it.
+    pub fn discard(&mut self, realm: u32) -> Vec<(u64, usize, bool)> {
+        let mut out: Vec<(u64, usize, bool)> = Vec::new();
         for due in self.due.remove(&realm).unwrap_or(VecDeque::new()) {
             match due {
                 Due::Window { message, .. } => self.lose(message),
@@ -185,8 +203,10 @@ impl Ports {
                 Due::Port(end) => if let Some(end) = self.ends.get_mut(&end) {
                     end.due = None;
                 },
+                Due::Broadcast { channel, parts, origin: _, is_foreign } => out.push((channel, bytes_of(&parts), is_foreign)),
             }
         }
+        out
     }
 
     /// The collector's roots: a port that has messages to give lives until it gave them, and the two of a channel live as long as one
@@ -261,7 +281,7 @@ fn port_of(agent: &Agent<Window>, value: Value) -> Option<u64> {
 // ---- Sending
 
 #[unconfined]
-fn refused(agent: &mut Agent<Window>, why: &[u8]) -> Abrupt {
+pub fn refused(agent: &mut Agent<Window>, why: &[u8]) -> Abrupt {
     exception::throw(agent, b"DataCloneError", why)
 }
 
@@ -374,6 +394,7 @@ pub fn queue(agent: &mut Agent<Window>, realm: u32, due: Due) -> Completion<()> 
             Due::Window { message, .. } => agent.host.ports.lose(message),
             Due::Foreign { parts, .. } => agent.host.ports.end_foreign(parts),
             Due::Port(_) => {}
+            Due::Broadcast { channel, parts, origin: _, is_foreign } => broadcast::done(&mut agent.host, channel, bytes_of(&parts), is_foreign),
         }
         return Ok(());
     }
@@ -452,16 +473,22 @@ fn packed_for_others_steps(agent: &mut Agent<Window>, value: Value, transfer: Va
     }
     let parts = clone::serialize(agent, value, &places, budget)?;
     agent.host.ports.give_back(parts.bytes);
-    let bytes = match packed::pack(&parts) {
-        Ok(bytes) => bytes,
-        Err(Unsendable::Port) => return Err(refused(agent, b"A port cannot go to a window of another page")),
-        Err(Unsendable::Long) => return Err(refused(agent, b"A message to a window of another page has 1 MiB, and an integer in it 54,000 bits, the most they may")),
-    };
+    let bytes = packed_parts(agent, &parts)?;
     let _ = going(agent, &[], &buffers)?;
     for &buffer in &buffers {
         agent.detach_array_buffer(buffer)?;
     }
     Ok(bytes)
+}
+
+/// A serialized value as bytes, for a document of another page.
+#[unconfined]
+pub fn packed_parts(agent: &mut Agent<Window>, parts: &Parts) -> Completion<Vec<u8>> {
+    match packed::pack(parts) {
+        Ok(bytes) => Ok(bytes),
+        Err(Unsendable::Port) => Err(refused(agent, b"A port cannot go to a window of another page")),
+        Err(Unsendable::Long) => Err(refused(agent, b"A message to a window of another page has 1 MiB, and an integer in it 54,000 bits, the most they may")),
+    }
 }
 
 /// `postMessage` of the entered document's window (§9.3.3, "window post message steps").
@@ -566,6 +593,7 @@ pub fn run_task(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
             agent.roots.truncate(base);
             heard
         }
+        Due::Broadcast { channel, parts, origin, is_foreign } => broadcast::hear(agent, channel, parts, &origin, is_foreign, budget),
         Due::Port(number) => {
             let Some(end) = agent.host.ports.ends.get_mut(&number) else { return Ok(()) };
             if end.due == Some(own) {
@@ -627,7 +655,7 @@ fn hear_steps(agent: &mut Agent<Window>, target: Target, message: Message, origi
 
 /// Fires the event of a message whose value is `given`, or could not be made. What it roots its caller lets go.
 #[unconfined]
-fn tell(agent: &mut Agent<Window>, target: Target, given: Option<Value>, ports: &[Value], origin: &[u8], source: Value, budget: u32) -> Completion<()> {
+pub fn tell(agent: &mut Agent<Window>, target: Target, given: Option<Value>, ports: &[Value], origin: &[u8], source: Value, budget: u32) -> Completion<()> {
     let data = given.unwrap_or(Value::Null);
     agent.roots.push(data);
     let origin = agent.string(&units::units(origin))?;

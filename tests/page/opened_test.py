@@ -64,6 +64,12 @@ PAGES = {
         const all = () => Object.entries(sessionStorage).sort(); document.querySelector('button').onclick = () => { localStorage.seen = JSON.stringify(all()); };
         onmessage = e => { if (e.data === 'read') e.source.postMessage([all(), events], '*'); else if (e.data === 'size') e.source.postMessage(all().join('').replaceAll(',', '').length, '*');
             else if (typeof e.data === 'number') { let got; try { sessionStorage.b = 'y'.repeat(e.data); got = sessionStorage.b.length; } catch (x) { got = x.name; } e.source.postMessage(got, '*'); } else if (Array.isArray(e.data) && opener) sessionStorage[e.data[0]] = e.data[1]; };</script>""",
+    ("app", "/says"): STYLE + """<title>Says</title><button>x</button><script>const room = new BroadcastChannel('room'), back = new BroadcastChannel('back'), me = location.search.slice(1);
+        var heard = []; back.onmessage = e => heard.push(e.data);
+        room.onmessage = e => { back.postMessage([me, e.data, e.origin, e.source, localStorage.said ?? null]); }; </script>""",
+    ("service", "/says"): STYLE + """<title>Says</title><button>x</button><script>const room = new BroadcastChannel('room'), back = new BroadcastChannel('back'), me = location.search.slice(1);
+        var heard = []; back.onmessage = e => heard.push(e.data);
+        room.onmessage = e => { back.postMessage([me, e.data, e.origin, e.source, localStorage.said ?? null]); }; </script>""",
     ("app", "/room"): STYLE + "<title>Room</title><button>x</button><script>window.write = (k, n) => { try { localStorage.setItem(k, 'x'.repeat(n)); return true; } catch (e) { return e.name; } }; onmessage = e => { const [k, n] = e.data; e.source.postMessage([write(k, n), localStorage.length], '*'); }</script>",
     ("app", "/frame"): STYLE + """<title>Frame</title><style>iframe{display:block;border:0;width:200px;height:120px}</style><script>
         const f = document.createElement('iframe'); f.sandbox = 'allow-same-origin allow-scripts ' + decodeURIComponent(location.search.slice(1));
@@ -669,6 +675,42 @@ def apart(host, app, service):
     check(got == ["QuotaExceededError", 1000000, 5 * 1048576 - 1], "where it may still write what there is room for", got)
 
 
+def broadcasts(host, app, service):
+    """BroadcastChannel among the session's pages."""
+    host.ask("navigate", url=app + "/says?0")
+    host.at(0, "Says")
+
+    def opens(how):
+        count = len(host.told("opens"))
+        host.run("() => { document.querySelector('button').onclick = () => { " + how + " }; }")
+        host.click(0, 20, 20)
+        page = host.until(lambda: host.newest() if len(host.told("opens")) > count else None)
+        return page if page and host.at(page, "Says") else None
+
+    first = [pid for pid, name in host.processes() if name == "flint_worker"]
+    known, apart, other = opens("window.w = open('/says?known');"), opens("open('/says?apart', '_blank', 'noopener');"), opens(f"open('{service}/says?other');")
+    host.run("() => { localStorage.said = 'before'; room.postMessage({ n: [1, 2] }); }")
+    got = host.until(lambda: host.run("() => heard.length >= 2 ? heard : null"))
+    host.until(lambda: False, 0.5)
+    got = host.run("() => heard.sort()")
+    check(known and apart and other and got == [[me, {"n": [1, 2]}, app, None, "before"] for me in ("apart", "known")], "every page of the origin hears, also one that does not know the other, and none of another", got)
+    # As many as may wait: what comes after is refused, until they were handed on.
+    got = host.run("""async () => { heard = []; let sent = 0, refused; try { for (; sent < 1000; sent++) room.postMessage(sent); } catch (e) { refused = e.name; }
+        while (heard.length < 2 * sent) await new Promise(r => setTimeout(r, 10)); const order = ['known', 'apart'].map(me => heard.filter(h => h[0] === me).map(h => h[1])); heard = [];
+        room.postMessage('more'); while (heard.length < 2) await new Promise(r => setTimeout(r, 10)); return [sent, refused, order.every(o => o.length === sent && o.every((n, i) => n === i)), heard.length]; }""")
+    check(got == [256, "DataCloneError", True, 2], "each hears all in their order, and a page sends no more than may wait", got)
+    workers = [pid for pid, name in host.processes() if name == "flint_worker" and pid not in first]
+    # One that does not read keeps what it is to hear, within the sender's bound, and nobody from the others.
+    os.kill(workers[0], signal.SIGSTOP)
+    got = host.run("""async () => { heard = []; let sent = 0, refused; const big = 'x'.repeat(500000); for (let i = 0; i < 400 && !refused; i++) { try { room.postMessage([i, big]); sent++; } catch (e) { refused = e.name; } await new Promise(r => setTimeout(r)); }
+        await new Promise(r => setTimeout(r, 500)); return [sent < 10, refused, heard.length > 0 && heard.every(h => h[0] === 'apart'), heard.length <= sent]; }""")
+    check(got == [True, "DataCloneError", True, True], "one that does not read has no more waiting for it than a page may send", got)
+    host.say({"end": {"page": known}})
+    host.until(lambda: known not in host.pages)
+    got = host.run("async () => { await new Promise(r => setTimeout(r, 300)); heard = []; room.postMessage('on'); const ends = performance.now() + 5000; while (heard.length < 1 && performance.now() < ends) await new Promise(r => setTimeout(r, 10)); return heard.map(h => h.slice(0, 2)); }")
+    check(got == [["apart", "on"]], "and once it is gone the page speaks on", got)
+
+
 def busy(host, app, service):
     """A page that does not read keeps nobody from the others, nor from its end."""
     host.ask("navigate", url=app + "/")
@@ -703,7 +745,7 @@ def unseen(host, app, service):
     check(workers() == 1 and host.run("() => opened.closed") is True, "the opened page ends, and its memory with it", host.memory())
 
 
-PARTS = [signs_in, reaches, blocks, links, posts, policies, outlives, deeds, sandboxes, shares, apart, busy, unseen]
+PARTS = [signs_in, reaches, blocks, links, posts, policies, outlives, deeds, sandboxes, shares, apart, broadcasts, busy, unseen]
 
 
 def main():
