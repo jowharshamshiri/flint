@@ -8,13 +8,14 @@ use crate::frames::{self, FrameTask};
 use crate::interfaces::*;
 use crate::text as units;
 use crate::window::{Window, text};
-use crumbs::Context;
+use crumbs::{Context, Jar};
 use flint_js::agent::{Abrupt, Agent, Clock, Completion};
 use flint_js::value::{Value, from_u64};
 use flint_js::number::to_uint32;
 use nest::events::Target;
 use flint_session::cookie as cookies;
 use flint_session::storage::Area;
+use slither::Url;
 use std::vec::Vec;
 
 /// How a script sees cookies: that of a document which is the top level's own.
@@ -30,7 +31,145 @@ pub enum Write {
     Cookie(Vec<u8>),
 }
 
+/// What a page did to its copies lately, which what it is told of other pages' changes may not have yet (docs/specification.md §8.4): that is counted by
+/// the writes of the page that the session had heard of, and by the responses to it that set cookies.
+#[derive(Drop)]
+pub struct Lately {
+    /// Another page of the session may change what this one has: only then anything is kept in mind.
+    pub is_shared: bool,
+    writes: u64,
+    responses: u64,
+    /// In the order in which the page did it.
+    done: Vec<Done>,
+}
+
+/// One of the page's own changes, with its number among its writes or its responses.
+#[derive(Drop)]
+enum Done {
+    Item(u64, Area, Vec<u8>),
+    Clear(u64, Area),
+    Cookie { number: u64, by_response: bool, url: Url, header: Vec<u8>, time: u64, context: Context },
+}
+
+impl Lately {
+    pub fn new() -> Lately {
+        Lately { is_shared: false, writes: 0, responses: 0, done: Vec::new() }
+    }
+
+    /// How many changes are kept in mind.
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.done.len()
+    }
+
+    /// Forgets the writes up to `writes`, and if it is given the responses up to there, which the session has by now.
+    fn heard(&mut self, writes: u64, responses: Option<u64>) {
+        self.done.retain(|done| match done {
+            Done::Item(number, _, _) | Done::Clear(number, _) => *number > writes,
+            Done::Cookie { number, by_response: false, .. } => *number > writes,
+            Done::Cookie { number, by_response: true, .. } => responses.map_or(true, |responses| *number > responses),
+        });
+    }
+
+    /// Whether the page itself changed this key later than the session has heard, or all of the area.
+    fn has_changed(&self, area: Area, key: &[u8]) -> bool {
+        self.done.iter().any(|done| match done {
+            Done::Item(_, of, known) => *of == area && known.as_slice() == key,
+            Done::Clear(_, of) => *of == area,
+            Done::Cookie { .. } => false,
+        })
+    }
+}
+
+/// A response to the page sets these cookies, which its copy has by now, the last of them with `time` in seconds.
+pub fn answered(host: &mut Window, url: &Url, headers: Vec<Vec<u8>>, time: u64, context: Context) {
+    host.lately.responses = host.lately.responses.saturating_add(1);
+    if !host.lately.is_shared {
+        return;
+    }
+    let number = host.lately.responses;
+    for header in headers {
+        host.lately.done.push(Done::Cookie { number, by_response: true, url: url.clone(), header, time, context });
+    }
+}
+
+/// What the page is told of its copies, by the session.
+#[derive(Drop)]
+pub enum Shared {
+    /// The cookies as the session has them for the page, with `writes` and `responses` of its own in them.
+    Cookies { writes: u64, responses: u64, jar: Jar },
+    /// Another page changed an item, None for all of an area, or the session had no room for the page's own, of which script is not told.
+    Stored { writes: u64, area: Area, key: Option<Vec<u8>>, value: Option<Vec<u8>>, old: Option<Vec<u8>>, url: Vec<u8>, is_told: bool },
+    Kept { writes: u64 },
+}
+
+/// Takes a change that the session tells of, under what the page did since.
+#[unconfined]
+pub fn shared(agent: &mut Agent<Window>, told: Shared) -> Completion<()> {
+    match told {
+        Shared::Kept { writes } => {
+            agent.host.lately.heard(writes, None);
+            Ok(())
+        }
+        Shared::Cookies { writes, responses, jar } => {
+            let host = &mut agent.host;
+            host.lately.heard(writes, Some(responses));
+            host.jar = jar;
+            for done in &host.lately.done {
+                if let Done::Cookie { url, header, time, context, .. } = done {
+                    let _ = cookies::set(&mut host.jar, url, header, *time, *context);
+                }
+            }
+            Ok(())
+        }
+        Shared::Stored { writes, area, key, value, old, url, is_told } => {
+            let origin = agent.host.origin();
+            let host = &mut agent.host;
+            host.lately.heard(writes, None);
+            match &key {
+                Some(key) => if !host.lately.has_changed(area, key) {
+                    match &value {
+                        Some(value) => host.storage.put(&origin, area, key, value),
+                        None => host.storage.remove(&origin, area, key),
+                    }
+                },
+                None => {
+                    let mut gone: Vec<Vec<u8>> = Vec::new();
+                    for index in 0..host.storage.length(&origin, area) {
+                        if let Some(key) = host.storage.key(&origin, area, index).filter(|key| !host.lately.has_changed(area, key)) {
+                            gone.push(key);
+                        }
+                    }
+                    for key in &gone {
+                        host.storage.remove(&origin, area, key);
+                    }
+                }
+            }
+            if !is_told {
+                return Ok(());
+            }
+            let whole = |given: Option<Vec<u8>>| given.map(|bytes| units::units_of_whole(&bytes));
+            broadcast(agent, None, Told { area, key: whole(key), old: whole(old), new: whole(value), url })
+        }
+    }
+}
+
 impl Window {
+    /// The page writes something, which its copy has by now.
+    fn wrote(&mut self, write: Write, time: u64) {
+        let number = self.lately.writes.saturating_add(1);
+        self.lately.writes = number;
+        if self.lately.is_shared {
+            let done = match &write {
+                Write::Set(area, key, _) | Write::Remove(area, key) => Done::Item(number, *area, key.clone()),
+                Write::Clear(area) => Done::Clear(number, *area),
+                Write::Cookie(header) => Done::Cookie { number, by_response: false, url: self.page.source().clone(), header: header.clone(), time, context: SCRIPT },
+            };
+            self.lately.done.push(done);
+        }
+        self.writes.push(write);
+    }
+
     /// The writes that the page's host has not taken, oldest first: it passes them to the session.
     pub fn take_writes(&mut self) -> Vec<Write> {
         std::mem::replace(&mut self.writes, Vec::new())
@@ -57,7 +196,7 @@ impl Window {
         let origin = self.origin();
         let key = units::whole(key);
         self.storage.remove(&origin, area, &key);
-        self.writes.push(Write::Remove(area, key));
+        self.wrote(Write::Remove(area, key), 0);
     }
 }
 
@@ -70,7 +209,7 @@ pub fn set(agent: &mut Agent<Window>, area: Area, key: &[u16], value: &[u16]) ->
     match agent.host.storage.set(&origin, area, &key, &value) {
         Ok(()) => {
             tell(agent, area, Some(&key), old.as_deref(), Some(&value))?;
-            agent.host.writes.push(Write::Set(area, key, value));
+            agent.host.wrote(Write::Set(area, key, value), 0);
             Ok(())
         }
         Err(_) => Err(exception::quota_exceeded(agent, b"The storage area has no room for the value")),
@@ -105,10 +244,17 @@ fn tell(agent: &mut Agent<Window>, area: Area, key: Option<&[u8]>, old: Option<&
         return Ok(());
     }
     let own = agent.host.page.realm;
-    let origin = agent.host.page.origin.clone();
     let told = Told { area, key: key.map(units::units_of_whole), old: old.map(units::units_of_whole), new: new.map(units::units_of_whole), url: agent.host.page.url.to_string().into_bytes() };
+    broadcast(agent, Some(own), told)
+}
+
+/// Has the shown documents of the origin hear of a change, but the one that made it, in a task of each.
+#[unconfined]
+fn broadcast(agent: &mut Agent<Window>, by: Option<u32>, told: Told) -> Completion<()> {
+    // The storage here is of the origin of the page's own document.
+    let Some(origin) = agent.host.local(by.unwrap_or(0)).map(|local| local.origin.clone()) else { return Ok(()) };
     for realm in agent.host.shown_realms() {
-        if realm != own && agent.host.local(realm).map_or(false, |local| local.origin.same(&origin)) {
+        if Some(realm) != by && origin.tuple().is_some() && agent.host.local(realm).map_or(false, |local| local.origin.same(&origin)) {
             frames::later(agent, realm, FrameTask::Storage(told.clone()))?;
         }
     }
@@ -195,7 +341,7 @@ pub fn member(agent: &mut Agent<Window>, id: u32, area: Area, first: Value, seco
                 tell(agent, area, None, None, None)?;
             }
             agent.host.storage.clear(&origin, area);
-            agent.host.writes.push(Write::Clear(area));
+            agent.host.wrote(Write::Clear(area), 0);
             Ok(Value::Undefined)
         }
         _ => Err(Abrupt::Defect),
@@ -241,7 +387,7 @@ pub fn cookie(agent: &mut Agent<Window>, document: usize, new: Option<Value>, bu
         Some(header) => {
             // A cookie that is refused is ignored (§3.1.4), and the console says so if a limit of the session's refused it.
             match cookies::set(&mut agent.host.jar, &url, &header, now, SCRIPT) {
-                Ok(()) => agent.host.writes.push(Write::Cookie(header)),
+                Ok(()) => agent.host.wrote(Write::Cookie(header), now),
                 Err(error) => {
                     if let Some(told) = cookies::told(error, &flint_policy::url::origin(&url).unwrap_or(Vec::new())) {
                         agent.host.log_error(&told);

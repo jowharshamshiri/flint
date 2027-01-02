@@ -1,0 +1,251 @@
+//! What a page is told of the cookies and the localStorage that others of the session changed (docs/specification.md §8.4, "Opened pages"). Each page
+//! works on a copy, which it got with its document and writes to itself. A page whose write is on its way here knows by the counts that it is told
+//! with a change which of its own are in that, and keeps the later ones (`flint_webapi::storage`).
+
+use crumbs::Jar;
+use flint_session::snapshot;
+use flint_session::storage::Area;
+use flint_transport::base64;
+use flint_wire::text::Text;
+use slither::Url;
+use std::vec::Vec;
+
+/// After how many writes a page is told that they are heard, so that it need not keep them in mind.
+const HEARD: u64 = 64;
+
+/// A change of a page's copy of the storage of its origin.
+#[derive(Clone, Drop)]
+pub struct Change {
+    pub area: Area,
+    /// None where all of it was cleared.
+    pub key: Option<Vec<u8>>,
+    /// What the key has from now on, and what it had; None for nothing.
+    pub value: Option<Vec<u8>>,
+    pub old: Option<Vec<u8>>,
+    /// The address of the page that made the change.
+    pub url: Vec<u8>,
+    /// Script hears of it. It does not of a write of its own that there was no room for, which is taken back.
+    pub is_told: bool,
+}
+
+/// What a page has been told, and what it is yet to be.
+#[derive(Drop)]
+pub struct Shared {
+    /// How many writes of the page were heard, and how many it was told of; and how many responses to it had cookies.
+    written: u64,
+    told: u64,
+    responses: u64,
+    /// The cookies that script of the page can read, as it has them; and whether another changed the jar since.
+    cookies: Vec<u8>,
+    is_due: bool,
+    changes: Vec<Change>,
+}
+
+impl Shared {
+    /// Of a page that is about to get its copies, at `url`.
+    pub fn new(jar: &Jar, url: Option<&Url>) -> Shared {
+        Shared { written: 0, told: 0, responses: 0, cookies: readable(jar, url), is_due: false, changes: Vec::new() }
+    }
+
+    /// The page wrote something, which is heard now.
+    pub fn wrote(&mut self) {
+        self.written = self.written.saturating_add(1);
+    }
+
+    /// A response to the page set cookies.
+    pub fn answered(&mut self) {
+        self.responses = self.responses.saturating_add(1);
+    }
+
+    /// The jar changed: by the page itself, which has that, or by another.
+    pub fn jar_changed(&mut self, by_itself: bool, jar: &Jar, url: Option<&Url>) {
+        if !by_itself {
+            self.is_due = true;
+        } else if !self.is_due {
+            self.cookies = readable(jar, url);
+        }
+    }
+
+    /// Another page changed the storage. Of changes of one key that the page has not read, it is told as of one: what waits is then no more than
+    /// the storage has.
+    pub fn changed(&mut self, change: Change) {
+        if change.key.is_none() {
+            self.changes.retain(|known| known.area != change.area);
+        } else if let Some(known) = self.changes.iter_mut().find(|known| known.key == change.key && known.area == change.area) {
+            // What the key had before all of them is told, if script is told of any.
+            if !known.is_told {
+                known.old = change.old;
+                known.is_told = change.is_told;
+            }
+            known.value = change.value;
+            known.url = change.url;
+            return;
+        }
+        self.changes.push(change);
+    }
+
+    /// Whether there is anything to tell.
+    pub fn waits(&self) -> bool {
+        self.is_due || self.changes.len() > 0 || self.written.saturating_sub(self.told) >= HEARD
+    }
+
+    /// What the page is to be told, each a frame's payload.
+    pub fn take(&mut self, jar: &Jar, url: Option<&Url>) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        if std::mem::replace(&mut self.is_due, false) {
+            let now = readable(jar, url);
+            if now != self.cookies {
+                self.cookies = now;
+                let mut words = self.begin(b"cookies");
+                words.raw(b",\"responses\":");
+                words.counter(self.responses);
+                words.raw(b",\"list\":[");
+                if let Some(url) = url {
+                    snapshot::push_page_cookies(&mut words, jar, url);
+                }
+                words.raw(b"]}}");
+                out.push(words.bytes);
+            }
+        }
+        for change in std::mem::replace(&mut self.changes, Vec::new()) {
+            let mut words = self.begin(b"stored");
+            words.raw(if change.area == Area::Local { b",\"area\":\"local\"" } else { b",\"area\":\"session\"" });
+            for (name, given) in [(b",\"key\":".as_slice(), &change.key), (b",\"value\":", &change.value), (b",\"old\":", &change.old)] {
+                words.raw(name);
+                match given {
+                    Some(bytes) => {
+                        let mut written: Vec<u8> = Vec::new();
+                        base64::push(&mut written, bytes);
+                        words.string(&written);
+                    }
+                    None => words.raw(b"null"),
+                }
+            }
+            words.raw(b",\"url\":");
+            words.string(&change.url);
+            words.raw(b",\"told\":");
+            words.boolean(change.is_told);
+            words.raw(b"}}");
+            out.push(words.bytes);
+        }
+        if out.len() == 0 && self.written.saturating_sub(self.told) >= HEARD {
+            let mut words = self.begin(b"kept");
+            words.raw(b"}}");
+            out.push(words.bytes);
+        }
+        if out.len() > 0 {
+            self.told = self.written;
+        }
+        out
+    }
+
+    fn begin(&self, name: &[u8]) -> Text {
+        let mut out = Text::new();
+        out.raw(b"{\"");
+        out.raw(name);
+        out.raw(b"\":{\"after\":");
+        out.counter(self.written);
+        out
+    }
+}
+
+/// The cookies of a page at `url` that a script there may read, or in a frame of its, which may be at another path.
+fn readable(jar: &Jar, url: Option<&Url>) -> Vec<u8> {
+    let mut out = Text::new();
+    if let Some(url) = url {
+        snapshot::push_read_cookies(&mut out, jar, url);
+    }
+    out.bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::shared::{Change, HEARD, Shared};
+    use crumbs::{Context, Jar};
+    use flint_policy::url;
+    use flint_session::cookie;
+    use flint_session::storage::Area;
+    use slither::Url;
+    use std::vec::Vec;
+
+    #[partial]
+    fn at(text: &str) -> Url {
+        let Ok(url) = url::parse(text.as_bytes(), None) else { panic!("a URL") };
+        url
+    }
+
+    #[partial]
+    fn sets(jar: &mut Jar, url: &Url, header: &[u8]) {
+        assert!(cookie::set(jar, url, header, 1000, Context::SameSite).is_ok());
+    }
+
+    fn change(key: &[u8], value: Option<&[u8]>, old: Option<&[u8]>) -> Change {
+        Change { area: Area::Local, key: Some(key.to_vec()), value: value.map(|value| value.to_vec()), old: old.map(|old| old.to_vec()), url: b"u".to_vec(), is_told: true }
+    }
+
+    fn has(words: &[u8], part: &[u8]) -> bool {
+        words.windows(part.len()).any(|window| window == part)
+    }
+
+    #[test]
+    #[partial]
+    fn a_page_is_told_of_cookies_that_it_can_read_and_of_no_others() {
+        let (app, other) = (at("https://app.example/dir/"), at("https://id.example/"));
+        let mut jar = cookie::jar();
+        let mut shared = Shared::new(&jar, Some(&app));
+        // Of another host, and one that script cannot read.
+        for (url, header) in [(&other, b"a=1".as_slice()), (&app, b"h=1; HttpOnly"), (&app, b"h=2; HttpOnly")] {
+            sets(&mut jar, url, header);
+            shared.jar_changed(false, &jar, Some(&app));
+            assert!(shared.take(&jar, Some(&app)).len() == 0);
+        }
+        // Many changes are one view, which is the newest.
+        for header in [b"k=1".as_slice(), b"k=2", b"k=3; Path=/elsewhere", b"k=4"] {
+            sets(&mut jar, &app, header);
+            shared.jar_changed(false, &jar, Some(&app));
+        }
+        shared.wrote();
+        shared.answered();
+        let told = shared.take(&jar, Some(&app));
+        assert!(told.len() == 1 && has(&told[0], b"{\"cookies\":{\"after\":\"1\",\"responses\":\"1\",\"list\":[") && has(&told[0], b"\"value\":\"4\"") && !has(&told[0], b"\"value\":\"2\""));
+        assert!(!has(&told[0], b"id.example") && shared.take(&jar, Some(&app)).len() == 0);
+        // What the page set itself it is not told, nor does that make another's change that it cannot read seen.
+        sets(&mut jar, &app, b"own=1");
+        shared.jar_changed(true, &jar, Some(&app));
+        sets(&mut jar, &other, b"a=2");
+        shared.jar_changed(false, &jar, Some(&app));
+        assert!(shared.take(&jar, Some(&app)).len() == 0);
+    }
+
+    #[test]
+    #[partial]
+    fn changes_of_a_key_that_nobody_read_are_one() {
+        let jar = cookie::jar();
+        let mut shared = Shared::new(&jar, None);
+        for i in 0..1000u32 {
+            shared.changed(change(b"k", Some(if i % 2 == 0 { b"even" } else { b"odd" }), if i == 0 { None } else { Some(if i % 2 == 0 { b"odd" } else { b"even" }) }));
+        }
+        shared.changed(change(b"other", Some(b"1"), None));
+        let told = shared.take(&jar, None);
+        // "b2Rk" is odd, and what the key had before all of them is nothing.
+        assert!(told.len() == 2 && has(&told[0], b"\"key\":\"aw==\",\"value\":\"b2Rk\",\"old\":null,\"url\":\"u\",\"told\":true"));
+        shared.changed(change(b"k", Some(b"1"), None));
+        shared.changed(Change { area: Area::Local, key: None, value: None, old: None, url: b"u".to_vec(), is_told: true });
+        shared.changed(change(b"k", Some(b"2"), None));
+        let told = shared.take(&jar, None);
+        assert!(told.len() == 2 && has(&told[0], b"\"key\":null") && has(&told[1], b"\"value\":\"Mg==\""));
+    }
+
+    #[test]
+    #[partial]
+    fn a_page_that_writes_on_is_told_what_was_heard() {
+        let jar = cookie::jar();
+        let mut shared = Shared::new(&jar, None);
+        for _ in 0..HEARD - 1 {
+            shared.wrote();
+        }
+        assert!(!shared.waits() && shared.take(&jar, None).len() == 0);
+        shared.wrote();
+        assert!(shared.waits() && shared.take(&jar, None) == [b"{\"kept\":{\"after\":\"64\"}}".to_vec()] && !shared.waits());
+    }
+}
