@@ -452,6 +452,27 @@ def posts(host, app, service):
         took = bool(host.at(page, "Took", 20 if goes else 3))
         check(took == goes and len(arrived("/took")) == goes and asked() == ["/hop"], "once the sender is gone, " + ("and had none, it goes on" if goes else "its form-action lets no redirect through"), (sender.posted, receiver.posted))
         ends(page)
+    # One byte more than a navigation may have goes nowhere, not into the page itself either; and one that has all of it arrives whole.
+    most = 10 * 1024 * 1024 - len("application/x-www-form-urlencoded") - len(service + "/took")
+    page = starts()
+    told = lambda: sum("10 MiB" in str(entry) for entry in host.ask("console")["entries"])
+    for length, goes in ((most + 1, False), (most, True)):
+        for target in ("w", "_blank", "_self"):
+            receiver.posted.clear()
+            count, before = len(host.told("opens")), told()
+            host.run("""() => { const f = document.createElement('form'); f.method = 'post'; f.action = TO; f.target = TARGET; f.innerHTML = '<input type=hidden name=a>'; f.firstChild.value = 'x'.repeat(SIZE);
+                document.body.innerHTML = '<button>y</button>'; document.body.append(f); document.querySelector('button').onclick = () => { f.submit(); }; }""".replace("TO", json.dumps(service + "/took")).replace("TARGET", json.dumps(target)).replace("SIZE", str(length - 2)))
+            host.click(0, 20, 20)
+            host.until(lambda: arrived("/took"), 20 if goes else 1)
+            new = len(host.told("opens")) - count
+            body = arrived("/took")[0][1] if arrived("/took") else None
+            there = host.ask("info")
+            where = {"w": "a window that is there", "_blank": "a new one", "_self": "the page itself"}[target]
+            if goes:
+                check(body == b"a=" + b"x" * (length - 2), f"a form with the most that it may have arrives whole in {where}", body and len(body))
+            else:
+                said = told() - before
+                check(body is None and new == 0 and there["url"] == app + "/" and there["state"] == "Ready" and said == 1, f"one byte more goes nowhere, and the console says so: {where}", (body and len(body), new, there, said))
     del sender.more["/"]
 
 

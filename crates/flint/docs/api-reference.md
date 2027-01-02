@@ -409,6 +409,8 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | Headers of a response | 64 KiB | As for a resource |
 | A canvas; all canvases | 32 MiB; 64 MiB | The canvas has no bitmap, and the console says so |
 | Memory cache: the responses that may be used again, and the decoded pictures that the page no longer shows | 16 MiB | The pictures go first, then the responses, the oldest of each first |
+| The URL of a navigation and what a form posts, together, here or in another window | 10 MiB | Nothing is sent, the page stays, and the console says so |
+| The URL and the state of an entry of the history, the state as JSON in which a quote or a backslash counts twice | 10 MiB | `pushState` and `replaceState` throw a DataCloneError |
 | `localStorage` and `sessionStorage` | 5 MiB each for an origin, 16 MiB in all | The script gets a QuotaExceededError |
 | Cookies | 300, each of 4096 bytes of name and value and 1024 of path | The cookie is not kept, and the console says so |
 | Redirects of a navigation | 10 | `NETWORK_ERROR` |
