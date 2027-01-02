@@ -1,8 +1,8 @@
 """The memory of a session: its processes have at most 512 MiB in use together (docs/specification.md §11).
 
-    memory_test.py FLINT GREEDY_WORKER GREEDY_SUPERVISOR TRAPPED_WORKER [PART...]
+    memory_test.py FLINT GREEDY_WORKER GREEDY_SUPERVISOR TRAPPED_WORKER SWAPPING_WORKER [PART...]
 
-`ceiling` has a worker take memory as fast as the host gives it, and adds up what the processes have in use meanwhile. `natively` has a
+`ceiling` has a worker take memory as fast as the host gives it, and adds up what the processes have in use meanwhile. `swapped` has a worker whose memory is over the session's only with what it gave to swap. `natively` has a
 page use up memory that is neither the JavaScript heap nor anything that a limit of its own counts. Each page ends with
 RESOURCE_LIMIT, and the same session goes on. `evaluated` has a page compile new source without an end, which no limit of its own counts (eval is none
 of a page's scripts). `elements` has a page of 20,000 nodes shown within the memory. `values` has long values
@@ -116,7 +116,8 @@ class Meter:
 def ceiling(launchers, origin):
     with tempfile.TemporaryDirectory() as folder:
         for round_ in range(5):
-            flint = Flint(launchers[1], [origin], folder)
+            # A machine that is short of memory gives it slowly.
+            flint = Flint(launchers[1], [origin], folder, 30000)
             named = processes(flint)
             meter = Meter(named.values())
             answer = flint.ask("viewport", width=800, height=600)
@@ -124,6 +125,18 @@ def ceiling(launchers, origin):
             check(answer == "RESOURCE_LIMIT" and flint.ask("info")["state"] == "Failed", "a page that takes memory without an end is RESOURCE_LIMIT", answer)
             check(300 * MIB < most <= MOST, f"at most 512 MiB were in use: {most / MIB:.0f}, by {meter.looks} looks", most)
             check(processes(flint).get("flint_superviso") == named["flint_superviso"] and flint.close() == 0, "and the supervisor went on until its close")
+
+
+def swapped(launchers, origin):
+    with open("/proc/meminfo", encoding="ascii") as file:
+        free = next(int(line.split()[1]) * 1024 for line in file if line.startswith("SwapFree:"))
+    if free < 300 * MIB:
+        print(f"note this machine has {free // MIB} MiB of free swap: the worker's memory stays resident, and this says nothing of swap", flush=True)
+    with tempfile.TemporaryDirectory() as folder:
+        flint = Flint(launchers[4], [origin], folder, 60000)
+        answer = flint.ask("viewport", width=800, height=600)
+        check(answer == "RESOURCE_LIMIT" and flint.last["error"]["message"] == MESSAGE, "a page is ended for what it has in swap too", flint.last)
+        check(flint.close() == 0, "close ends flint with 0")
 
 
 def natively(launchers, origin):
@@ -250,12 +263,12 @@ def crash(launchers, origin):
 
 
 def main():
-    launchers = [launcher_of(given) for given in sys.argv[1:5]]
+    launchers = [launcher_of(given) for given in sys.argv[1:6]]
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [ceiling, natively, evaluated, elements, values, long_values, article, spaces, without_a_page, crash]:
-        if len(sys.argv) < 6 or part.__name__ in sys.argv[5:]:
+    for part in [ceiling, swapped, natively, evaluated, elements, values, long_values, article, spaces, without_a_page, crash]:
+        if len(sys.argv) < 7 or part.__name__ in sys.argv[6:]:
             part(launchers, origin)
     server.shutdown()
     print(f"{len(FAILURES)} failures")

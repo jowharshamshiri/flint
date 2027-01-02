@@ -922,19 +922,33 @@ static enum served serve_control(int from) {
 // ---------------------------------------------------------------------------------------------------------------
 // The session's memory.
 
-// The memory that a process has in use, in KiB; 0 for one that is gone.
+// The memory that a process has taken of the machine, in KiB: what it has resident and what the kernel has moved to swap. 0 for one that is gone.
 static long in_use(pid_t pid) {
-  char path[32], text[64];
-  snprintf(path, sizeof path, "/proc/%d/statm", (int)pid);
+  char path[32], text[8192];
+  snprintf(path, sizeof path, "/proc/%d/status", (int)pid);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return 0;
-  ssize_t got = read(fd, text, sizeof text - 1);
+  long sum = 0;
+  size_t have = 0;
+  for (bool whole = false; !whole;) {
+    ssize_t got = read(fd, text + have, sizeof text - 1 - have);
+    if (got <= 0) break;
+    have += (size_t)got;
+    text[have] = '\0';
+    char *line = text;
+    for (char *end; (end = strchr(line, '\n')) != NULL; line = end + 1) {
+      *end = '\0';
+      // The last that is wanted is VmSwap.
+      whole = whole || strncmp(line, "VmSwap:", 7) == 0;
+      if (strncmp(line, "VmRSS:", 6) == 0 || strncmp(line, "VmSwap:", 7) == 0) sum += strtol(strchr(line, ':') + 1, NULL, 10);
+    }
+    have -= (size_t)(line - text);
+    memmove(text, line, have);
+    // A line that fills all of the room is that of the user's groups: none of it is wanted.
+    if (have == sizeof text - 1) have = 0;
+  }
   close(fd);
-  if (got <= 0) return 0;
-  text[got] = '\0';
-  long size, resident;
-  if (sscanf(text, "%ld %ld", &size, &resident) != 2) return 0;
-  return resident * (sysconf(_SC_PAGESIZE) / 1024);
+  return sum;
 }
 
 // What all of the session's processes have in use together.
