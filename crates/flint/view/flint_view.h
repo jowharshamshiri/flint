@@ -9,7 +9,10 @@
 //   poll `flint_view_read_fd` for reading, and `flint_view_write_fd` for writing while `flint_view_wants_write`
 //   when either is ready: flint_view_take(view), flint_view_send(view), and then flint_view_next(view, &event) until it is false
 //
-// A view belongs to one thread at a time. What it gives points into it: text and pixels hold until the next flint_view_take, and what an
+// A page may open others, where the application says that it shows them. Each has a `flint_view` of its own, which comes with an event, and all of
+// them have the streams of the session's in common: what reads, writes and tells of events does so for all, whichever view it is given.
+//
+// A view belongs to one thread at a time, and with it those of the pages that it opened. What it gives points into it: text and pixels hold until the next flint_view_take, and what an
 // event points to until the next flint_view_next.
 #ifndef FLINT_VIEW_H
 #define FLINT_VIEW_H
@@ -43,7 +46,8 @@ flint_view *flint_view_start(const char *flint, const char *config, struct flint
 // at its 3. Both become the view's, which closes them, and are set to be read and written without waiting. NULL, with errno, if it cannot.
 flint_view *flint_view_new(int from, int to);
 
-// Ends the view, which ends nothing else of the session.
+// Ends the view of the session's page, and those of the pages that it opened, which ends nothing else of the session. For the view of an opened page
+// it does nothing: that is there until the event which says that the page is closed has been looked at.
 void flint_view_free(flint_view *view);
 
 // ---- The streams
@@ -135,6 +139,9 @@ enum flint_view_event_type {
   FLINT_VIEW_EVENT_DIALOG,  // `dialog` asks the user something, and flint_view_answer answers it; NULL: it is over without an answer, take it away
   FLINT_VIEW_EVENT_UNUSED,  // the page did nothing with the key of the input `number`: it may be a shortcut of the application's
   FLINT_VIEW_EVENT_LEAVE,   // Tab went past the page's end, or with `back` before its start: move the focus there, and call flint_view_focus
+  FLINT_VIEW_EVENT_OPENED,  // `view` is that of a page which `opener` opened: show it, or close it
+  FLINT_VIEW_EVENT_CLOSED,  // the page of `view` is no more: take its place away. The view goes with the next flint_view_next
+  FLINT_VIEW_EVENT_RAISE,   // a page asks that the one of `view` be brought to the front
 };
 
 enum flint_view_dialog_kind {
@@ -154,6 +161,7 @@ struct flint_view_dialog {
 
 struct flint_view_event {
   enum flint_view_event_type type;
+  flint_view *view;  // the page that it happened to
   enum flint_view_layer layer;
   struct flint_view_rect changed;
   const char *text;
@@ -161,6 +169,11 @@ struct flint_view_event {
   const struct flint_view_dialog *dialog;
   uint64_t number;
   bool back;
+  // Of a page that was opened: who did, NULL if that is closed by now; whether it asks for a window of its own, and not a tab; and the size of its place
+  // in CSS pixels that it asks for, 0 for none.
+  flint_view *opener;
+  bool popup;
+  int width, height;
 };
 
 // The next thing that happened, in order: false once there is none. Pictures of one layer that follow one another are one event.
@@ -174,12 +187,15 @@ bool flint_view_next(flint_view *view, struct flint_view_event *event);
 // Shows the page in a place of this size in CSS pixels, each of them `scale` of the screen's pixels wide; call it again as either changes. A
 // picture has at most 3840 by 2160 pixels, and a scale from 1 to 4: where that is too little the page is asked for at a smaller scale, which
 // flint_view_scale says, and a place that is larger still is filled from its corner. With `dialogs` the application shows the dialogs of the
-// page's script.
-bool flint_view_show(flint_view *view, int width, int height, double scale, bool dialogs);
+// page's script. With `pages`, said of the session's page, it shows those that pages open; without, none is opened.
+bool flint_view_show(flint_view *view, int width, int height, double scale, bool dialogs, bool pages);
 
 // Shows the page no more, until flint_view_show. From here to the first whole picture after that there is no picture, no page that is shown,
 // and nothing that takes input; what flint painted before it read this is thrown away.
 bool flint_view_hide(flint_view *view);
+
+// Closes a page that was opened, as its user does; FLINT_VIEW_EVENT_CLOSED follows. False for the session's own.
+bool flint_view_close(flint_view *view);
 
 enum flint_view_from { FLINT_VIEW_FROM_NOWHERE, FLINT_VIEW_FROM_START, FLINT_VIEW_FROM_END };
 

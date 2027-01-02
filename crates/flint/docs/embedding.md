@@ -42,7 +42,7 @@ Once `flint_view_take` gives anything but `FLINT_VIEW_OK` the view is over, and 
 ## Give the page a place
 
 ```c
-flint_view_show(view, width, height, scale, true);
+flint_view_show(view, width, height, scale, true, true);
 ```
 
 `width` and `height` are in CSS pixels, which are your toolkit's logical ones, and `scale` is how many of the screen's pixels there are to each, 1.25 for
@@ -52,6 +52,8 @@ window: flint paints nothing then, and there is no picture until you show the pa
 With each `FLINT_VIEW_EVENT_PICTURE` draw `flint_view_picture_of(view, event.layer)` again, which is always the whole picture; `event.changed` is the
 part that is another. To be sharp each of its pixels has to come on one of the screen's: draw it `width / flint_view_scale(view)` wide, from a place where a
 pixel of the screen begins. That scale is yours, unless no picture is large enough for it.
+
+The last two arguments say that your application shows the page's [dialogs](#ask-what-the-page-asks), and [the pages that it opens](#show-the-pages-that-a-page-opens).
 
 The layer `FLINT_VIEW_LAYER_FLOAT` has what lies over the page, such as an open list. `flint_view_float_at` says where. Give it a small window of
 its own, since a list may reach out of the page and out of your window.
@@ -98,6 +100,28 @@ page it is. Then call `flint_view_answer`. For `FLINT_VIEW_LEAVE_PAGE` the page 
 
 If `event.dialog` is null the dialog is over without an answer, and you take it away. If your application has no dialogs, give `flint_view_show` false
 for them: then each is dismissed at once.
+
+## Show the pages that a page opens
+
+A page may open another, as a sign-in by another service does: the user clicks, a window of the service asks who he is, and tells the page that opened it.
+With `FLINT_VIEW_EVENT_OPENED` there is such a page. `event.view` is its view, and every function of this guide takes it as it takes the first:
+
+1. Make a window or a tab for it, beside the one of `event.opener`. `event.popup` says that the page asks for a window, and `event.width` and `event.height` how
+   large a place it asks for, 0 for none.
+2. Show it there, by `flint_view_show(event.view, ...)`, and [whose page it is](#show-whose-page-it-is). That matters more here than anywhere: it is most likely
+   another's page than the one that the user came from, and about to ask for a password.
+3. Hand on what the user does there to its view, and not to the first.
+
+Each event says by `event.view` which page it happened to. The streams are the same for all: `flint_view_take`, `flint_view_next`, `flint_view_send` and the two
+descriptors need only the first view.
+
+When your user closes the window, call `flint_view_close(view)`. With `FLINT_VIEW_EVENT_CLOSED` the page is no more, because of that or by its own or its opener's
+doing. Take its window away then, and do not use its view after that event: the library frees it. With `FLINT_VIEW_EVENT_RAISE` a page asks for the window of
+`event.view` to come to the front.
+
+A session has four pages at the most, and one is opened only where the user just clicked or pressed a key. To have none, give `flint_view_show` false for the
+last argument: then `window.open` gives the page nothing, and a link to a new window goes to its own page. To refuse one page, close it as it is opened.
+The program that drives the session sees of an opened page [its address and no more](api-reference.md#opened-pages).
 
 ## Let a program not see what is typed
 
