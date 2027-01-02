@@ -266,6 +266,11 @@ def in_time(session, what, expected, method, limit=TIMEOUT, then="Failed", **par
           (str(answer)[:100], round(took), after))
 
 
+def goes_on(session, what):
+    answer = session.go("/")
+    check(isinstance(answer, dict) and answer["status"] == 200, what, answer)
+
+
 def watchdog(launcher, origin):
     def ready():
         return Session(launcher, origin, "Ready", TIMEOUT)
@@ -277,7 +282,7 @@ def watchdog(launcher, origin):
         params = requests(session)[method]
         os.kill(session.child("flint_worker"), signal.SIGSTOP)
         in_time(session, f"{method} of a page worker that is stopped", ["TIMEOUT"], method, **params)
-        check(session.go("/")["status"] == 200, "and a navigation goes on")
+        goes_on(session, "and a navigation goes on")
         session.end()
     session = ready()
     os.kill(session.child("flint_worker"), signal.SIGSTOP)
@@ -322,7 +327,7 @@ def watchdog(launcher, origin):
         session = Session(launcher, origin, state, TIMEOUT)
         os.kill(session.child("flint_network"), signal.SIGSTOP)
         in_time(session, f"{state}: navigate of a network helper that is stopped", ["TIMEOUT"], "navigate", url=origin + "/")
-        check(session.go("/")["status"] == 200, "and the next has a new one")
+        goes_on(session, "and the next has a new one")
         session.end()
 
     # After a time-out the network helper is started again, which is no matter of the command: it is TIMEOUT however late the new one is.
@@ -341,7 +346,8 @@ def watchdog(launcher, origin):
     holder.start()
     in_time(session, "navigate of which the next network helper is late", ["TIMEOUT"], "navigate", url=origin + "/part")
     holder.join()
-    check(held and session.go("/")["status"] == 200, "and the next navigation starts one that is in time", held)
+    check(held, "one was held")
+    goes_on(session, "and the next navigation starts one that is in time")
     session.end()
 
     # A server that does not answer, and scripts without an end.
