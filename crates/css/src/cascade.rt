@@ -13,7 +13,7 @@ use crate::around::{Around, Names, asked_above};
 use crate::alike::may_count_siblings;
 use crate::attr::{self, Asked, Attributes};
 use crate::decl::{Block, Declaration, Name};
-use crate::matched::Matched;
+use crate::matched::{Matched, finder_of};
 use crate::matching::{self, refusal};
 use crate::media::{Env, MediaList};
 use crate::memo::{Memo, Reads, Stands, Word};
@@ -24,7 +24,7 @@ use crate::sheet::{Origin, Rule, Sheet};
 use crate::text::{self, Text};
 use crate::token::Kind;
 use crate::ua;
-use forage::{Finder, List, ListKind, MAX_NESTING as MAX_SELECTOR_NESTING, PartKind, PseudoClass, PseudoElement, Selector, Selectors, State};
+use forage::{Combinator, List, ListKind, MAX_NESTING as MAX_SELECTOR_NESTING, PartKind, PseudoClass, PseudoElement, Selector, Selectors, State};
 use nest::name;
 use nest::node::{Dom, Exception, NodeId};
 use std::collections::HashMap;
@@ -231,6 +231,28 @@ pub struct Collected {
     styled: Vec<(usize, PseudoElement)>,
     /// By an entry's place, what each of its selectors asks of an element's ancestors (`around::asked_above`).
     asked: Vec<Vec<Vec<u16>>>,
+    /// The places of the entries with a selector of a host, and with one of what slots are assigned.
+    pub hosts: Vec<usize>,
+    pub slotted: Vec<usize>,
+}
+
+/// Rules that an element is asked of: those of one collection, as one tree's or the user agent's.
+#[derive(Clone, Copy)]
+pub struct Ruled<'a> {
+    pub collected: &'a Collected,
+    /// Tells the collections of a document apart.
+    pub set: usize,
+    /// The entries that may match the element, in order.
+    pub places: &'a [usize],
+    /// The names above the element, if the rules are of its own tree.
+    pub above: Option<&'a Names>,
+    /// The root of the shadow tree that the rules are of, and its host; None for the document's and the user agent's.
+    pub root: Option<NodeId>,
+    pub host: Option<NodeId>,
+    /// The place of the rules' tree among those that say something of the element: the outermost is 0, which is its own.
+    pub context: usize,
+    /// Whether the collection's author rules are of another tree, and count for nothing here.
+    pub is_foreign: bool,
 }
 
 impl Collected {
@@ -249,12 +271,14 @@ impl Collected {
             unkeyed: Vec::new(),
             styled: Vec::new(),
             asked: Vec::new(),
+            hosts: Vec::new(),
+            slotted: Vec::new(),
         }
     }
 
-    /// Whether an entry may style this pseudo-element of an element. One that none styles has no content.
-    pub fn may_style(&self, around: &Around, pseudo: PseudoElement) -> bool {
-        self.styled.iter().any(|&(place, which)| which == pseudo && around.places.binary_search(&place).is_ok())
+    /// Whether one of these entries, which are in order, may style this pseudo-element. One that none styles has no content.
+    pub fn may_style(&self, places: &[usize], pseudo: PseudoElement) -> bool {
+        self.styled.iter().any(|&(place, which)| which == pseudo && places.binary_search(&place).is_ok())
     }
 
     /// Whether the selector of this number of the entry at `place` may match an element with these names above it.
@@ -297,7 +321,7 @@ impl Collected {
         out.retain(|&place| self.asked.get(place).map_or(true, |asked| asked.iter().any(|asked| above.may_have(asked))));
         out.shrink_to_fit();
         let within = Around::within(&above, &names);
-        Ok(Around { above, within, places: Rc::new(out) })
+        Ok(Around { above, within, places: Rc::new(out), root: parent.and_then(|parent| parent.root), own: None })
     }
 
     /// `around` of an element whose ancestors nothing is known of.
@@ -349,6 +373,20 @@ fn keys_of(selector: Selector<'_>, depth: usize) -> Option<Vec<Text>> {
         }
     }
     found
+}
+
+/// Whether the last compound of a selector may be a host's in its shadow tree: `:host`, `:host()`, and `:is()` and `:where()` of them.
+fn asks_host(selector: Selector<'_>, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    let compounds = selector.compounds();
+    let Some(last) = compounds.last() else { return false };
+    last.parts().iter().any(|part| match part.kind() {
+        PartKind::PseudoClass(PseudoClass::Host) | PartKind::Selectors { kind: ListKind::Host, .. } => true,
+        PartKind::Selectors { kind: ListKind::Is | ListKind::Where, list } => list.selectors().into_iter().any(|selector| asks_host(selector, depth - 1)),
+        _ => false,
+    })
 }
 
 /// The keys of a list's selectors together; None if one of them asks for none. One that the list left out has no compounds and asks for none,
@@ -433,6 +471,22 @@ impl Styles {
             self.walk_sheet(Source::Author(i), 0, &mut author_layers, &mut out, &mut order, MAX_IMPORT_DEPTH);
         }
         out.ua_ranks = ua_layers.ranks();
+        self.finish(out, &author_layers)
+    }
+
+    /// The rules in effect of a shadow tree's own sheets, which are at these places in `sheets`.
+    pub fn collect_tree(&self, sheets: &[usize]) -> Collected {
+        let mut out = Collected::none();
+        let mut layers = Layers::new();
+        let mut order: usize = 0;
+        for &i in sheets {
+            self.walk_sheet(Source::Author(i), 0, &mut layers, &mut out, &mut order, MAX_IMPORT_DEPTH);
+        }
+        self.finish(out, &layers)
+    }
+
+    /// Ranks the author's layers of a collection, and notes what its entries ask for.
+    fn finish(&self, mut out: Collected, author_layers: &Layers) -> Collected {
         out.author_ranks = author_layers.ranks();
         out.author_outer = if out.author_ranks.len() > 0 { out.author_ranks[0] } else { 0 };
         out.keyframes = by_layer(&out.keyframes, &out.keyframe_layers, &out.author_ranks);
@@ -443,6 +497,12 @@ impl Styles {
             if let Some((selectors, _, _)) = self.rule_of(e) {
                 for selector in selectors.iter() {
                     asked.push(asked_above(selector));
+                    if asks_host(selector, MAX_SELECTOR_NESTING + 1) {
+                        out.hosts.push(place);
+                    }
+                    if selector.compounds().last().map_or(false, |compound| compound.combinator() == Combinator::Slotted) {
+                        out.slotted.push(place);
+                    }
                     if let Some(pseudo) = selector.pseudo_element() {
                         out.styled.push((place, pseudo));
                     }
@@ -457,6 +517,9 @@ impl Styles {
             out.asked.push(asked);
             place = place.saturating_add(1);
         }
+        // An entry comes once, though several of its selectors are such.
+        out.hosts.dedup();
+        out.slotted.dedup();
         out
     }
 
@@ -590,6 +653,9 @@ impl Styles {
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
     rank: u8,
+    /// Which of the element's rules it is from, and the context of their tree (`Ruled::context`).
+    source: usize,
+    context: usize,
     attached: bool,
     layer: usize,
     /// Ids; classes, attributes and pseudo-classes; types and pseudo-elements.
@@ -616,6 +682,10 @@ enum From {
 fn loses(a: &Candidate, b: &Candidate) -> bool {
     if a.rank != b.rank {
         return a.rank < b.rank;
+    }
+    if a.context != b.context {
+        // Normal: the outer tree wins; important: the inner (CSS Cascade 5 §6.1, "Context").
+        return if a.rank >= 3 { a.context < b.context } else { a.context > b.context };
     }
     if a.attached != b.attached {
         return !a.attached;
@@ -646,6 +716,8 @@ pub struct Cascaded {
     pub important_customs: Vec<Text>,
     /// The custom properties that an animation gives a value, None for the guaranteed-invalid one.
     pub animated: Vec<(Text, Option<Substituted>)>,
+    /// Which of the element's rules, as `Styles::cascade` had them, gave it `animation-name`, whose names are of their tree.
+    pub named: usize,
 }
 
 /// What a value rolls back to by `revert`, `revert-layer` and `revert-rule`, for one of which only its substitution may stand
@@ -715,14 +787,14 @@ fn rollback_word(value: &[u32]) -> Option<Wide> {
 struct Skipped {
     author: bool,
     all: bool,
-    layers: Vec<(u8, usize, bool)>,
-    entries: Vec<Option<usize>>,
+    layers: Vec<(u8, usize, usize, bool)>,
+    entries: Vec<(usize, Option<usize>)>,
 }
 
 impl Skipped {
     /// Rolls back past a candidate.
     fn past(&mut self, cand: &Candidate, keyword: Wide) {
-        let layer = (origin_key(cand), cand.layer, cand.attached);
+        let layer = (origin_key(cand), cand.context, cand.layer, cand.attached);
         match keyword {
             Wide::Revert => {
                 if cand.origin == Origin::UserAgent {
@@ -731,14 +803,14 @@ impl Skipped {
                     self.author = true;
                 }
             }
-            Wide::RevertRule if cand.from == From::Rule => self.entries.push(cand.entry),
+            Wide::RevertRule if cand.from == From::Rule => self.entries.push((cand.source, cand.entry)),
             _ => self.layers.push(layer),
         }
     }
 
     fn has(&self, cand: &Candidate) -> bool {
-        self.all || (self.author && cand.origin == Origin::Author) || self.layers.contains(&(origin_key(cand), cand.layer, cand.attached))
-            || (cand.from == From::Rule && self.entries.contains(&cand.entry))
+        self.all || (self.author && cand.origin == Origin::Author) || self.layers.contains(&(origin_key(cand), cand.context, cand.layer, cand.attached))
+            || (cand.from == From::Rule && self.entries.contains(&(cand.source, cand.entry)))
     }
 }
 
@@ -779,7 +851,7 @@ impl Styles {
             if let Some((selectors, _, _)) = self.rule_of(entry) {
                 for index in 0..selectors.len() {
                     let looked_up = around.places.contains(&place) && collected.may_match(place, index, &around.above);
-                    if !looked_up && Finder::new(selectors, dom).with_state(state).matches_one(index, element).map_err(refusal)? {
+                    if !looked_up && finder_of(selectors, dom, state, None).matches_one(index, element).map_err(refusal)? {
                         missed.push(place);
                     }
                 }
@@ -789,21 +861,27 @@ impl Styles {
         Ok((missed, around.places.len()))
     }
 
-    /// The cascaded values of an element (or of its pseudo-element).
-    pub fn cascade(&self, collected: &Collected, around: &Around, dom: &Dom, state: &State, el: &Element, matched: &mut Matched) -> Result<Cascaded, Exception> {
-        let mut candidates: Vec<Candidate> = Vec::new();
-        for &k in around.places.iter() {
+    /// Adds what the rules of one of an element's sources declare for it. `outer` is the layer of the presentational hints.
+    fn match_rules(&self, from: Ruled<'_>, source: usize, dom: &Dom, state: &State, el: &Element, matched: &mut Matched, outer: usize, candidates: &mut Vec<Candidate>) -> Result<(), Exception> {
+        let collected = from.collected;
+        for &k in from.places.iter() {
             let Some(&e) = collected.entries.get(k) else { continue };
+            if from.is_foreign && e.origin == Origin::Author && !e.hint {
+                continue;
+            }
             if (e.drop_down && !is_drop_down(dom, el.id)?) || (e.bordered && !table_bordered(dom, el.id)?) {
                 continue;
             }
             match self.rule_of(&e) {
                 Some((selectors, block, _)) => {
                     let mut best: Option<(u32, u32, u32)> = None;
-                    let mut finder = Finder::new(selectors, dom).with_state(state);
+                    let mut finder = finder_of(selectors, dom, state, from.host);
                     let mut index: usize = 0;
                     for selector in selectors.iter() {
-                        if selector.pseudo_element() == el.pseudo && collected.may_match(k, index, &around.above) && matched.matches(&mut finder, selectors, dom, state, (k, index), el.id)? {
+                        if selector.pseudo_element() == el.pseudo && match from.above {
+                            Some(above) => collected.may_match(k, index, above) && matched.matches(&mut finder, selectors, dom, state, from.host, (from.set, k, index), el.id)?,
+                            None => matched.matches_beyond(&mut finder, index, el.id)?,
+                        } {
                             let weight = selector.specificity();
                             best = best.max(Some((weight.ids(), weight.classes(), weight.types())));
                         }
@@ -812,13 +890,15 @@ impl Styles {
                     match best {
                         Some(found) => {
                             let ranks = if e.origin == Origin::UserAgent { &collected.ua_ranks } else { &collected.author_ranks };
-                            let layer = if e.hint { collected.author_outer } else if e.layer < ranks.len() { ranks[e.layer] } else { 0 };
+                            let layer = if e.hint { outer } else if e.layer < ranks.len() { ranks[e.layer] } else { 0 };
                             let spec = if e.hint { (0, 0, 0) } else { found };
                             let mut d: usize = 0;
                             while d < block.decls.len() {
                                 let imp = block.decls[d].important;
                                 candidates.push(Candidate {
                                     rank: origin_rank(e.origin, e.hint, imp),
+                                    source,
+                                    context: from.context,
                                     attached: false,
                                     layer,
                                     specificity: spec,
@@ -838,11 +918,25 @@ impl Styles {
                 None => {}
             }
         }
+        Ok(())
+    }
+
+    /// The cascaded values of an element (or of its pseudo-element) by these rules, of which the first are the user agent's.
+    pub fn cascade(&self, ruled: &[Ruled<'_>], dom: &Dom, state: &State, el: &Element, matched: &mut Matched) -> Result<Cascaded, Exception> {
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let Some(first) = ruled.first() else { return Err(Exception::Corrupt) };
+        let collected = first.collected;
+        // The element's own declarations are of its tree.
+        let own = ruled.iter().rposition(|one| one.context == 0).unwrap_or(0);
+        for source in 0..ruled.len() {
+            let Some(&from) = ruled.get(source) else { break };
+            self.match_rules(from, source, dom, state, el, matched, collected.author_outer, &mut candidates)?;
+        }
         if el.pseudo.is_none() {
             let mut x: usize = 0;
             while x < el.ua_extra.decls.len() {
                 candidates.push(Candidate {
-                    rank: origin_rank(Origin::UserAgent, false, el.ua_extra.decls[x].important),
+                    rank: origin_rank(Origin::UserAgent, false, el.ua_extra.decls[x].important), source: own, context: 0,
                     attached: false,
                     layer: if collected.ua_ranks.len() > 0 { collected.ua_ranks[0] } else { 0 },
                     specificity: (0, 0, 1),
@@ -857,7 +951,7 @@ impl Styles {
             }
             for index in 0..el.look.decls.len() {
                 candidates.push(Candidate {
-                    rank: origin_rank(Origin::UserAgent, false, false),
+                    rank: origin_rank(Origin::UserAgent, false, false), source: own, context: 0,
                     attached: false,
                     layer: if collected.ua_ranks.len() > 0 { collected.ua_ranks[0] } else { 0 },
                     specificity: (1, 0, 0),
@@ -872,7 +966,7 @@ impl Styles {
             let mut d: usize = 0;
             while d < el.hints.decls.len() {
                 candidates.push(Candidate {
-                    rank: origin_rank(Origin::Author, true, false),
+                    rank: origin_rank(Origin::Author, true, false), source: own, context: 0,
                     attached: false,
                     layer: collected.author_outer,
                     specificity: (0, 0, 0),
@@ -889,7 +983,7 @@ impl Styles {
             while d2 < el.attribute.decls.len() {
                 let imp = el.attribute.decls[d2].important;
                 candidates.push(Candidate {
-                    rank: origin_rank(Origin::Author, false, imp),
+                    rank: origin_rank(Origin::Author, false, imp), source: own, context: 0,
                     attached: true,
                     layer: collected.author_outer,
                     specificity: (0, 0, 0),
@@ -908,7 +1002,7 @@ impl Styles {
         }
         sort(&mut candidates);
         // For each property, the winner is the last candidate that sets it and is not rolled back.
-        let mut out = Cascaded { longhands: Vec::new(), customs: Vec::new(), important: Vec::new(), rollbacks: Vec::new(), important_customs: Vec::new(), animated: Vec::new() };
+        let mut out = Cascaded { longhands: Vec::new(), customs: Vec::new(), important: Vec::new(), rollbacks: Vec::new(), important_customs: Vec::new(), animated: Vec::new(), named: own };
         let mut id: usize = 0;
         while id < props::COUNT {
             out.longhands.push(None);
@@ -916,6 +1010,7 @@ impl Styles {
             id += 1;
         }
         let mut seen_custom: Vec<Text> = Vec::new();
+        let names = props::id_of(b"animation-name");
         let mut c = candidates.len();
         while c > 0 {
             c -= 1;
@@ -923,7 +1018,7 @@ impl Styles {
                 Some(x) => *x,
                 None => continue,
             };
-            let d = match self.decl_of(collected, el, &cand) {
+            let d = match self.decl_of(ruled, el, &cand) {
                 Some(d) => d,
                 None => continue,
             };
@@ -934,11 +1029,14 @@ impl Styles {
                         None => *raw,
                     };
                     if target < out.longhands.len() && out.longhands[target].is_none() {
-                        let (v, back) = self.resolve(collected, el, &candidates, c, &d.name)?;
+                        let (v, back) = self.resolve(ruled, el, &candidates, c, &d.name)?;
                         if let Some(back) = back {
                             out.rollbacks.push((Name::Long(target), back));
                         }
                         out.longhands[target] = Some(v);
+                        if target == names {
+                            out.named = cand.source;
+                        }
                         if let Some(slot) = out.important.get_mut(target) {
                             *slot = d.important;
                         }
@@ -953,7 +1051,7 @@ impl Styles {
                     }
                     if !known {
                         seen_custom.push(text::copy(n));
-                        let (v, back) = self.resolve(collected, el, &candidates, c, &d.name)?;
+                        let (v, back) = self.resolve(ruled, el, &candidates, c, &d.name)?;
                         if let Some(back) = back {
                             out.rollbacks.push((d.name.clone(), back));
                         }
@@ -968,14 +1066,14 @@ impl Styles {
         Ok(out)
     }
 
-    fn decl_of<'b>(&'b self, collected: &Collected, el: &'b Element, c: &Candidate) -> Option<&'b Declaration> {
+    fn decl_of<'b>(&'b self, ruled: &[Ruled<'_>], el: &'b Element, c: &Candidate) -> Option<&'b Declaration> {
         match c.from {
             From::Hint => el.hints.decls.get(c.index),
             From::Attribute => el.attribute.decls.get(c.index),
             From::Extra => el.ua_extra.decls.get(c.index),
             From::Look => el.look.decls.get(c.index),
             From::Rule => {
-                let e = collected.entries.get(c.entry?)?;
+                let e = ruled.get(c.source)?.collected.entries.get(c.entry?)?;
                 let (_, block, _) = self.rule_of(e)?;
                 block.decls.get(c.index)
             }
@@ -984,11 +1082,11 @@ impl Styles {
 
     /// The value property `name` cascades to when candidate `start` is the first to set it, rolling back
     /// through `revert`, `revert-layer` and `revert-rule`, and what it rolls back to if its substitution says so.
-    fn resolve(&self, collected: &Collected, el: &Element, candidates: &[Candidate], start: usize, name: &Name) -> Result<(Specified, Option<Rollback>), Exception> {
+    fn resolve(&self, ruled: &[Ruled<'_>], el: &Element, candidates: &[Candidate], start: usize, name: &Name) -> Result<(Specified, Option<Rollback>), Exception> {
         let first = if start < candidates.len() { start + 1 } else { candidates.len() };
         let skipped = Skipped { author: false, all: false, layers: Vec::new(), entries: Vec::new() };
         let mut values: Vec<(Specified, Option<usize>)> = Vec::new();
-        let (value, first) = self.resolve_past(collected, el, candidates, first, name, skipped, MAX_ROLLBACKS, &mut values)?;
+        let (value, first) = self.resolve_past(ruled, el, candidates, first, name, skipped, MAX_ROLLBACKS, &mut values)?;
         Ok((value, match first {
             Some(first) => Some(Rollback { values, first }),
             None => None,
@@ -997,7 +1095,7 @@ impl Styles {
 
     /// `resolve` among the first `end` candidates, past what was skipped, its value to roll back at most `depth` times: the value,
     /// and where in `values` (`Rollback::values`) those are that it rolls back to.
-    fn resolve_past(&self, collected: &Collected, el: &Element, candidates: &[Candidate], end: usize, name: &Name, mut skipped: Skipped, depth: usize,
+    fn resolve_past(&self, ruled: &[Ruled<'_>], el: &Element, candidates: &[Candidate], end: usize, name: &Name, mut skipped: Skipped, depth: usize,
                     values: &mut Vec<(Specified, Option<usize>)>)
         -> Result<(Specified, Option<usize>), Exception>
     {
@@ -1008,7 +1106,7 @@ impl Styles {
                 Some(x) => x,
                 None => continue,
             };
-            let d = match self.decl_of(collected, el, cand) {
+            let d = match self.decl_of(ruled, el, cand) {
                 Some(d) => d,
                 None => continue,
             };
@@ -1027,7 +1125,7 @@ impl Styles {
                     for keyword in [Wide::Revert, Wide::RevertLayer, Wide::RevertRule] {
                         let mut further = skipped.clone();
                         further.past(cand, keyword);
-                        to.push(self.resolve_past(collected, el, candidates, c, name, further, depth - 1, values)?);
+                        to.push(self.resolve_past(ruled, el, candidates, c, name, further, depth - 1, values)?);
                     }
                     let first = values.len();
                     values.append(&mut to);
@@ -1674,7 +1772,7 @@ pub fn substitute(value: &[u32], scope: &Scope, reads: &mut Reads) -> Option<Bui
 /// The custom properties of `parent` with those that `own` declares in their place, which may refer to each other. `cycles` are the
 /// attributes that depend on themselves.
 pub fn customs_over(own: Vec<(Rc<Text>, Specified)>, parent: &Rc<Vec<Custom>>, attrs: &Attributes, cycles: &[usize]) -> Rc<Vec<Custom>> {
-    let declared = Cascaded { longhands: Vec::new(), customs: own, important: Vec::new(), rollbacks: Vec::new(), important_customs: Vec::new(), animated: Vec::new() };
+    let declared = Cascaded { longhands: Vec::new(), customs: own, important: Vec::new(), rollbacks: Vec::new(), important_customs: Vec::new(), animated: Vec::new(), named: 0 };
     compute_customs(&declared, parent, attrs, cycles.to_vec(), &mut Memo::new()).customs
 }
 
