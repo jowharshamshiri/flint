@@ -295,8 +295,16 @@ fn is_focusable(host: &mut Window, element: NodeId) -> bool {
         return false;
     }
     let dom = &host.nodes.dom;
+    // A host that delegates the focus has none itself.
+    if shadow::delegating(dom, element).is_some() {
+        return false;
+    }
     if !is_control(dom, element) && tab_index(dom, element).is_none() && host.frames.realm_in(element).is_none() {
         return false;
+    }
+    // A slot is there for what it has: with a `tabindex` it only says where that comes, unless a style gives it a box.
+    if dom.is_slot(element) == Ok(true) {
+        return host.fonts.is_some() && is_shown(host, element);
     }
     host.fonts.is_none() || is_shown(host, element) || matches!(rendered::is_contents(host, element), Ok(true))
 }
@@ -497,6 +505,7 @@ fn focus(agent: &mut Agent<Window>, element: NodeId, options: Value, budget: u32
         None => forms::control_of(&agent.host.nodes.dom, element).map_or(false, |kind| kind.is_text())
             || !input_of(&mut agent.host, 0).map_or(false, |input| input.by_pointer),
     };
+    let element = delegate(&mut agent.host, element).unwrap_or(element);
     if move_focus(agent, Some(element), shown, budget)? && !still && focused(&agent.host) == Some(element) {
         geometry::into_view(agent, element, 1, 1)?;
     }
@@ -581,36 +590,89 @@ fn fix_focus(agent: &mut Agent<Window>, budget: u32) -> Completion<()> {
     Ok(())
 }
 
-/// The elements that the Tab key goes through, in order (§6.6.3, "sequential focus navigation").
+/// Whether the elements in one have an order of their own for the Tab key, which comes where the element does in the order around it: those of
+/// a host's shadow tree, and those that a slot of a shadow tree shows (HTML §6.6.3, "focus navigation scope owner").
+fn owns_scope(dom: &Dom, element: NodeId) -> bool {
+    matches!(dom.shadow_root(element), Ok(Some(_))) || (dom.is_slot(element) == Ok(true) && matches!(dom.containing_shadow_root(element), Ok(Some(_))))
+}
+
+/// The elements that the Tab key goes through, in order (§6.6.3, "sequential focus navigation"): by their `tabindex` among those of one scope.
+/// A scope whose owner has a negative one is passed over whole.
 #[unconfined]
 fn tab_order(host: &mut Window) -> Vec<NodeId> {
-    let elements = host.nodes.dom.descendant_elements(host.page.document).unwrap_or(Vec::new());
-    let mut first: Vec<(i64, NodeId)> = Vec::new();
-    let mut rest: Vec<NodeId> = Vec::new();
-    for element in elements {
-        let index = tab_index(&host.nodes.dom, element);
-        if index.unwrap_or(0) < 0 || !is_focusable(host, element) {
+    let mut out: Vec<NodeId> = Vec::new();
+    // What comes next last: an element, and with `true` what is in the scope that it owns.
+    let mut work: Vec<(NodeId, bool)> = vec![(host.page.document, true)];
+    for _ in 0..host.nodes.dom.live().saturating_mul(2).saturating_add(2) {
+        let Some((next, is_scope)) = work.pop() else { break };
+        if !is_scope {
+            out.push(next);
             continue;
         }
-        match index {
-            Some(index) if index > 0 => {
-                let mut place: usize = 0;
-                for &(other, _) in &first {
-                    if other <= index {
-                        place = place.saturating_add(1);
-                    }
-                }
-                first.insert(place.min(first.len()), (index, element));
+        // Whether each can have the focus itself, by the place of its `tabindex`.
+        let mut members: Vec<(i64, NodeId, bool)> = Vec::new();
+        let mut open: Vec<NodeId> = host.nodes.dom.flat_children(next).map_or(Vec::new(), |children| children.iter().rev().copied().collect());
+        for _ in 0..host.nodes.dom.live() {
+            let Some(element) = open.pop() else { break };
+            if !host.nodes.dom.node(element).map_or(false, |node| node.is_element()) {
+                continue;
             }
-            _ => rest.push(element),
+            let owns = owns_scope(&host.nodes.dom, element);
+            if !owns {
+                if let Ok(children) = host.nodes.dom.flat_children(element) {
+                    open.extend(children.iter().rev());
+                }
+            }
+            let index = tab_index(&host.nodes.dom, element).unwrap_or(0);
+            if index < 0 {
+                continue;
+            }
+            let is_stop = is_focusable(host, element);
+            if is_stop || owns {
+                members.push((if index == 0 { i64::MAX } else { index }, element, is_stop));
+            }
+        }
+        // Those of one index stay in the order of the tree.
+        members.sort_by_key(|member| member.0);
+        for &(_, element, is_stop) in members.iter().rev() {
+            if owns_scope(&host.nodes.dom, element) {
+                work.push((element, true));
+            }
+            if is_stop {
+                work.push((element, false));
+            }
         }
     }
-    let mut out: Vec<NodeId> = Vec::new();
-    for (_, element) in first {
-        out.push(element);
-    }
-    out.extend_from_slice(&rest);
     one_of_each_group(host, out)
+}
+
+/// What gets the focus in place of a host that delegates it ("focus delegate", HTML §6.6.4): what in its tree has it already, or else the
+/// first there that has `autofocus` and can, or the first that can.
+#[unconfined]
+fn delegate(host: &mut Window, element: NodeId) -> Option<NodeId> {
+    let root = shadow::delegating(&host.nodes.dom, element)?;
+    if let Some(at) = focused(host) {
+        if host.nodes.dom.is_shadow_including_inclusive_ancestor(element, at) == Ok(true) {
+            return Some(at);
+        }
+    }
+    for by_attribute in [true, false] {
+        // Those still to be looked at, the next one last, and whether it has to have the attribute.
+        let mut open: Vec<(NodeId, bool)> = host.nodes.dom.descendant_elements(root).ok()?.into_iter().rev().map(|node| (node, by_attribute)).collect();
+        for _ in 0..host.nodes.dom.live() {
+            let Some((node, is_asked)) = open.pop() else { break };
+            if is_asked && !has_attribute(&host.nodes.dom, node, b"autofocus") {
+                continue;
+            }
+            if is_focusable(host, node) {
+                return Some(node);
+            }
+            if let Some(inner) = shadow::delegating(&host.nodes.dom, node) {
+                open.extend(host.nodes.dom.descendant_elements(inner).ok()?.into_iter().rev().map(|node| (node, false)));
+            }
+        }
+    }
+    None
 }
 
 /// The Tab key stops at one radio button of a group: the one with the focus, the checked one, or else the first.
@@ -641,7 +703,7 @@ fn beside(host: &mut Window, order: &[(u32, NodeId)], from: NodeId, back: bool) 
     let mut found: Option<usize> = None;
     for _ in 0..frames::MAX_DEPTH + 1 {
         let mut places: HashMap<NodeId, usize> = HashMap::new();
-        for (place, element) in host.nodes.dom.descendant_elements(host.page.document).unwrap_or(Vec::new()).into_iter().enumerate() {
+        for (place, element) in flat::subtree(&host.nodes.dom, host.page.document).unwrap_or(Vec::new()).into_iter().enumerate() {
             places.insert(element, place);
         }
         if let Some(&start) = places.get(&from) {
@@ -1185,6 +1247,9 @@ pub fn focusable_around(host: &mut Window, element: NodeId) -> Option<NodeId> {
         if is_focusable(host, *candidate) {
             return Some(*candidate);
         }
+        if let Some(found) = delegate(host, *candidate) {
+            return Some(found);
+        }
     }
     None
 }
@@ -1432,7 +1497,8 @@ fn key_in_control(agent: &mut Agent<Window>, element: NodeId, named: &[u8], budg
         group.push(element);
         group.sort();
         let mut enabled: Vec<NodeId> = Vec::new();
-        for button in done!(agent, agent.host.nodes.dom.descendant_elements(agent.host.page.document)) {
+        let root = done!(agent, agent.host.nodes.dom.root(element));
+        for button in done!(agent, agent.host.nodes.dom.descendant_elements(root)) {
             if group.contains(&button) && is_focusable(&mut agent.host, button) {
                 enabled.push(button);
             }
@@ -1619,14 +1685,14 @@ pub fn scroll_keyed(agent: &mut Agent<Window>, by: (Option<i32>, Option<i32>)) -
     Ok(agent.host.page.view.count() != before)
 }
 
-/// A node and the nodes around it, innermost first.
+/// A node and the nodes around it along the flat tree, innermost first.
 pub fn around(dom: &Dom, node: NodeId) -> Vec<NodeId> {
     let mut found: Vec<NodeId> = Vec::new();
     let mut at = Some(node);
     for _ in 0..dom.capacity() {
         let Some(node) = at else { break };
         found.push(node);
-        at = dom.parent(node).ok().flatten();
+        at = dom.flat_parent(node).ok().flatten();
     }
     found
 }
