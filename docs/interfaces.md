@@ -268,7 +268,8 @@ or `{"ok":false,"error":{...}}`, with the request's id and generation.
 
 #### The session's memory
 
-Section 11 gives a session 512 MiB for all its processes. The launcher adds up what they have resident (`/proc/PID/statm`, its own
+Section 11 gives a session 512 MiB for all its processes. The launcher adds up what they have taken of the machine: what they have
+resident and what the kernel has moved to swap (`VmRSS` and `VmSwap` of `/proc/PID/status`, its own
 included) and once that is over 480 MiB ends a page, its worker and its codec helper: of the pages that were opened the one that has the most, and then the next, until the rest is within; the session's own page only where there is no other. The supervisor hears of it when it has the
 generation ended, and answers `RESOURCE_LIMIT`; the console has the same words. A process that ends in any other way is
 `PROCESS_CRASH`, one that is refused memory too: Rattle's runtime ends it with SIGTRAP and without a word, as it does one whose stack
@@ -292,7 +293,7 @@ which the kernel gave it at 4.5 MiB a millisecond: the kernel's peak for all the
 was 477 to 482 MiB in 6 runs, and 477 to 480 in 8 runs beside two busy loops for each processor. On 2026-12-26, with the 3 GiB of address space, it was 476 MiB in one
 run. The same worker built with `THIN` touches one page of every 2 MiB that it can map, each with a page table of its own, which no look sees: it was
 refused more at 3 GiB, and the kernel's peak was 15 MiB, 6 of them page tables. An idle session is looked at 17 times a second, for 0.15%
-of a processor. A host whose memory fills faster than the 8 MiB a millisecond that the looks are paced for can pass the budget by more
+of a processor. Reading `status` takes two to three times as long as `statm`, which has no swap: 36 to 44 microseconds for six processes, measured on 2027-01-02. A host whose memory fills faster than the 8 MiB a millisecond that the looks are paced for can pass the budget by more
 than that.
 
 This count is the bound; the launcher makes no cgroup of its own (docs/specification.md §5, "cgroups v2 where available"). The kernel does
