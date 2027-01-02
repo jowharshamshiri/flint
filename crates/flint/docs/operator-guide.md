@@ -56,7 +56,7 @@ flint --self-test
 With `git` as well:
 
 ```sh
-git clone --branch v0.1311.77681 https://github.com/jowharshamshiri/flint.git
+git clone --branch v0.1490.78672 https://github.com/jowharshamshiri/flint.git
 rack install --path flint/crates/flint
 ```
 
@@ -159,7 +159,7 @@ Tried with recordings of 24 pages, one at a time: 5 of them pass a limit without
 
 | Member | What asked for it | What it costs |
 |---|---|---|
-| `memoryMiB`, `scriptMiB`, `styleSheets` | One page, which does not load unless all three are raised. It took 489 MiB, which is over what a session of 512 MiB lets its pages have | The memory, where a page takes it. A page that takes little has no more than before |
+| `memoryMiB`, `scriptMiB`, `styleSheets` | One page, which does not load unless all three are raised. It took about 495 MiB, which is over what a session of 512 MiB lets its pages have | The memory, where a page takes it. A page that takes little has no more than before |
 | `requests` | The same page: without this some of its requests fail | Little |
 | `timers` | Three pages with more than 256 timers pending at once. They load without this, and a script of theirs gets a QuotaExceededError | Little |
 | `taskSteps` | One page, a script of which takes between 20 and 30 million steps. It loads without this, and lacks what that script would have done | Time: 40,000,000 steps of a plain loop take 3 to 12 seconds, in which the page answers nothing |
