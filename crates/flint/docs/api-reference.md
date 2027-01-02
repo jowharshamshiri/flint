@@ -448,6 +448,7 @@ guide and not a promise:
 | 58,000 CSS rules that are alike, 17 declarations each | 283 MiB |
 | 100,000 that are alike, 7 declarations each | 305 MiB |
 | 100,000 that all differ, 5 declarations each | 340 MiB |
+| One script of 9.1 MB, TypeScript's compiler 5.9.3 | 157 MiB while it is compiled and runs, 105 after. Measured on 2027-01-02 |
 
 **A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text. `navigate` with
 `wait` `domcontentloaded` leaves the layout to the first command that needs it.
