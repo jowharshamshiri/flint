@@ -56,7 +56,7 @@ expect wait_bad_state '{"id":"14","method":"wait","params":{"selector":"p","stat
 # Duplicate ids: a reused id among the last 1024 is refused and changes nothing, even if it was refused before.
 send '{"id":"first","method":"info","params":{}}'
 receive
-[[ $REPLY =~ ^\{\"id\":\"first\",\"ok\":true,\"result\":\{\"version\":\"${release//./\\.}\",\"protocol\":1,\"session\":\"[0-9a-f]{32}\",\"state\":\"Idle\",\"url\":null,\"generation\":null,\"viewport\":\{\"width\":1280,\"height\":720\}\}\}$ ]] ||
+[[ $REPLY =~ ^\{\"id\":\"first\",\"ok\":true,\"result\":\{\"version\":\"${release//./\\.}\",\"protocol\":1,\"session\":\"[0-9a-f]{32}\",\"state\":\"Idle\",\"url\":null,\"generation\":null,\"viewport\":\{\"width\":1280,\"height\":720\},\"refused\":\{\"origins\":\[\],\"more\":0\}\}\}$ ]] ||
   fail "info answered $REPLY"
 echo "PASS info"
 expect duplicate_id '{"id":"first","method":"info","params":{}}' \
