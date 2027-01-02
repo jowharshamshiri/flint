@@ -223,7 +223,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. A session has one page |
 | `range` | F04, F07: APIs outside profile absent | Range, StaticRange, Selection |
 | `shadow-dom` | the same | `::part()` with `part` and `exportparts`, `:host-context()`, `:has-slotted` |
-| `custom-elements` | the same | Scoped registries, the callbacks of form-associated elements, and the ARIA members of ElementInternals |
+| `custom-elements` | the same | Scoped registries and the ARIA members of ElementInternals |
 | `members-outside-profile` | F04, F07: APIs outside profile absent | The reactions to members that the profile leaves out: attributes that reflect a number, the URL of an `embed`, ARIA, `contentEditable`, `draggable`, `popover`, `outerText`, `-webkit-filter`, and of a document `anchors`, `all`, `embeds` and `plugins`; `show()` of a dialog, `list` of an input, `form` of an `object`, `appendHTMLUnsafe`, `prependHTMLUnsafe` and `CSS.highlights`; and the groups of `details` that a `name` makes |
 | `file-reading` | F07: Blob and FileReader | One subtest that makes a `File` |
 | `user-agent-widgets` | F12: the profile is finite | `ElementInternals-reportValidity-bubble.html`, which compares pictures of the message at a control that is not valid: Flint draws it for a user who sees the page live, and in no screenshot |
@@ -249,7 +249,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `pseudo-elements-in-script` | F07: APIs outside profile absent | `Event.pseudoTarget`, a CSSPseudoElement |
 | `top-layer` | F07, F12: APIs outside profile absent | Modal dialogs, popovers, fullscreen |
 | `editing` | F12: inputs, textarea, select | Elements that are `contenteditable` |
-| `forms-outside-profile` | F12's list of input types | An input of the type `date` |
+| `forms-outside-profile` | F12's list of input types | An input of the type `date`, and a subtest about `output` |
 | `values-outside-profile`, by subtest: `-webkit-right` | F10; CSS Text 3 #text-align-property | `/css/css-align/blocks/justify-self-text-align-2.html` sets aside its block of `justify-self: normal`, which `text-align: -webkit-right` is to move: no frozen standard has the value, so the declaration is invalid |
 | `values-outside-profile`, by subtest: ruby | F10 | `/css/css-align/blocks/align-content-block-display-coverage.html` sets aside `display: ruby-text`, a value that Flint does not have |
 | `values-outside-profile`, by subtest: `fit-content()` | F10: calc/min/max/clamp | `/css/css-tables/fixed-layout-2.html` sets aside its table of `width: fit-content(0)`, a function of CSS Sizing 4 |
@@ -958,13 +958,13 @@ page's scripts. It keeps 206 interfaces:
   interfaces that inherit from it. An element may be an autonomous one or, by `is`, a customized built-in one. Its callbacks run as the operation ends that
   they tell of, those of what a user did in a microtask, and `connectedMoveCallback` tells of `moveBefore`. `:defined` matches, in selectors and styles, each
   element but one that waits for its definition or whose constructor failed. The document's parser has the constructor of a defined name make
-  the element, before it has attributes, children or a parent; `document.write` and its like throw meanwhile. What a fragment's markup has is upgraded as it comes into the document. Not covered, and absent: scoped registries (`new CustomElementRegistry`, `initialize`, `customElementRegistry`),
-  and the callbacks of form-associated elements, which `define` reads and nothing calls.
+  the element, before it has attributes, children or a parent; `document.write` and its like throw meanwhile. What a fragment's markup has is upgraded as it comes into the document. Not covered, and absent: scoped registries (`new CustomElementRegistry`, `initialize`, `customElementRegistry`).
 - ElementInternals (HTML): `attachInternals` gives an autonomous custom element its one, unless the definition's `disabledFeatures` name `internals`, with
   `shadowRoot`, a closed one too, and `states`, a CustomStateSet, which `:state()` asks of in selectors and styles. An element whose definition has `formAssociated` is its form's as a
   control is: `elements` of the form and of a `fieldset`, `label`, `:enabled` and `:disabled` count it, and its internals have `form`, `labels` and `setFormValue`, whose value
   is submitted. `setValidity` says what is wrong with it, and with what message and where: the form's checks, `validity`, `willValidate`, `validationMessage`, `checkValidity` and
-  `reportValidity` go by that. Flint keeps no state to give back to an element. Not covered, and absent: the ARIA members.
+  `reportValidity` go by that. Its definition's `formAssociatedCallback`, `formDisabledCallback` and `formResetCallback` tell it of its form, of whether it is disabled and of a reset.
+  Flint keeps no state to give back to an element, so nothing calls `formStateRestoreCallback`. Not covered, and absent: the ARIA members.
 - Shadow trees (DOM, HTML, CSS Shadow): `attachShadow`, of every option but `customElementRegistry`, and `shadowRoot`; of `ShadowRoot` `mode`, `delegatesFocus`, `serializable`, `slotAssignment`,
   `clonable`, `host`, `onslotchange`, `innerHTML`, `getHTML`, `setHTMLUnsafe`, `activeElement`, `styleSheets`, `adoptedStyleSheets`, `elementFromPoint` and `elementsFromPoint`, which browsers have there and the standard has of documents alone; `slot`, `assignedSlot`, and of `HTMLSlotElement` `name`,
   `assignedNodes`, `assignedElements` and `assign`. Events go through slots and roots, each listener sees the target and related target of its own tree, and `slotchange` comes after the
@@ -1062,7 +1062,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `transports-outside-profile` | F07: APIs outside profile absent | WebSocket, EventSource, WebTransport, sendBeacon |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `web-assembly` | §2 Excluded | WebAssembly |
-| `custom-elements` | F04, F07: APIs outside profile absent | Scoped registries, the callbacks of form-associated elements, and the ARIA members of ElementInternals; and one subtest that sees an element of the document's markup before its `nonce` is hidden |
+| `custom-elements` | F04, F07: APIs outside profile absent | Scoped registries and the ARIA members of ElementInternals; and one subtest that sees an element of the document's markup before its `nonce` is hidden |
 | `domparser-xmlserializer` | F04, F07: APIs outside profile absent | XMLSerializer |
 | `trusted-types` | F04, F07, F08: APIs outside profile absent | Trusted Types, and the CSP directives and keyword that turn them on |
 | `shared-memory` | F05: out of profile, SharedArrayBuffer/Atomics | SharedArrayBuffer and Atomics |
