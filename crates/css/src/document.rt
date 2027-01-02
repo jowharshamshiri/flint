@@ -9,10 +9,11 @@ use crate::around::Around;
 use crate::attr::Attributes;
 use crate::animate::{self, Motion, Player};
 use crate::change::{self, Change, Difference};
-use crate::cascade::{Substituted, self, Collected, Element, Styles};
+use crate::cascade::{Substituted, self, Collected, Element, Ruled, Styles};
 use crate::alike::{self, Alike};
 use crate::computed::{self, FontMetrics, Style, Viewport};
 use crate::decl::{Block, Name};
+use crate::flat;
 use crate::hints;
 use crate::media::Env;
 use crate::values::Value;
@@ -139,6 +140,25 @@ pub fn is_quirks(dom: &Dom, document: NodeId) -> Result<bool, Exception> {
     Ok(dom.document_data(document)?.mode == Mode::Quirks)
 }
 
+/// The sheets of a document's shadow trees.
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct Trees {
+    /// The sheets of a tree, by their places among all sheets, in their order: each list once, whatever number of trees has it.
+    pub orders: Vec<Vec<usize>>,
+    /// The list of each shadow root that has sheets.
+    pub of: HashMap<NodeId, usize>,
+}
+
+impl Trees {
+    pub fn none() -> Trees {
+        Trees { orders: Vec::new(), of: HashMap::new() }
+    }
+}
+
+/// A style with what the cascade says beside it: which properties an important declaration won, and which of the element's rules named its
+/// animations (`cascade::Cascaded::named`).
+type Base = (Style, Vec<bool>, usize);
+
 /// A document's styles and the computed styles worked out so far.
 #[derive(Drop)]
 pub struct Computer {
@@ -147,6 +167,9 @@ pub struct Computer {
     pub styles: Styles,
     pub viewport: Viewport,
     collected: Collected,
+    /// The shadow trees' sheets, and the rules in effect of each of their lists.
+    trees: Trees,
+    within: Vec<Collected>,
     /// Computed styles by node id.
     cache: Vec<Option<Style>>,
     /// What is around each element whose style was asked for, by node id, for as long as the styles are kept that no time changes.
@@ -197,6 +220,8 @@ impl Computer {
             styles,
             viewport: Viewport { width, height, link_colors },
             collected,
+            trees: Trees::none(),
+            within: Vec::new(),
             cache: Vec::new(),
             arounds: Vec::new(),
             pseudos: HashMap::new(),
@@ -221,6 +246,7 @@ impl Computer {
     fn forget(&mut self) {
         self.alike.turn();
         self.collected = self.styles.collect();
+        self.within = self.trees.orders.iter().map(|order| self.styles.collect_tree(order)).collect();
         let left = std::mem::replace(&mut self.cache, Vec::new());
         self.pseudos = HashMap::new();
         self.arounds = Vec::new();
@@ -245,12 +271,22 @@ impl Computer {
         }
         let same = self.state.has_same_controls(&state);
         // An element that is gone was in the tree when the styles were made, so they are forgotten.
-        let changes = !same || self.styles.may_tell_apart(&self.collected, dom, [&self.state, &state]).unwrap_or(true);
+        let changes = !same || self.may_tell_apart(dom, [&self.state, &state]).unwrap_or(true);
         self.state = state;
         if changes {
             self.forget();
         }
         changes
+    }
+
+    /// Whether a rule in effect, of whatever tree, may be of other elements in one state than in another.
+    fn may_tell_apart(&self, dom: &Dom, states: [&State; 2]) -> Result<bool, Exception> {
+        for collected in core::iter::once(&self.collected).chain(self.within.iter()) {
+            if self.styles.may_tell_apart(collected, dom, states)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// `node` left the document, though it may be in it again: what played on it is canceled, and it has no style to go from (CSS
@@ -282,10 +318,11 @@ impl Computer {
         }
     }
 
-    /// Takes other sheets, as `with_sheets` does.
-    pub fn set_sheets(&mut self, dom: &Dom, document: NodeId, sheets: Vec<Sheet>, top: Vec<usize>) -> Result<(), Exception> {
+    /// Takes other sheets, as `with_sheets` does, and says which the shadow trees have.
+    pub fn set_sheets(&mut self, dom: &Dom, document: NodeId, sheets: Vec<Sheet>, top: Vec<usize>, trees: Trees) -> Result<(), Exception> {
         self.styles.sheets = sheets;
         self.styles.order = top;
+        self.trees = trees;
         let starts = !self.motion.transitional && has_transitions(&self.styles.sheets);
         self.tree_changed(dom, document)?;
         if starts {
@@ -339,13 +376,99 @@ impl Computer {
             chain.push(node);
             at = dom.parent_element(node)?;
         }
+        let root = match &known {
+            Some(known) => known.root,
+            None => match chain.last() {
+                Some(&top) => match dom.parent(top)? {
+                    Some(above) => if dom.node(above)?.is_shadow_root() { Some(above) } else { None },
+                    None => None,
+                },
+                None => None,
+            },
+        };
         for &node in chain.iter().rev() {
-            known = Some(self.collected.around(dom, node, known.as_ref())?);
+            let mut around = self.collected.around(dom, node, known.as_ref())?;
+            around.root = root;
+            if let Some(own) = self.tree_of(root) {
+                around.own = Some(own.1.around(dom, node, known.as_ref())?.places);
+            }
+            known = Some(around);
         }
         known.ok_or(Exception::Corrupt)
     }
 
-    /// Computes the styles of `element` and its ancestors that are not computed yet.
+    /// The rules of the shadow tree with this root, by their number, if it has sheets.
+    fn tree_of(&self, root: Option<NodeId>) -> Option<(usize, &Collected)> {
+        let &number = self.trees.of.get(&root?)?;
+        Some((number, self.within.get(number)?))
+    }
+
+    /// The rules that an element is asked of: the user agent's and its own tree's; then, from the outermost in, those with `::slotted()` of each
+    /// tree that has a slot which it is assigned to; and those of its own shadow tree with `:host`.
+    fn ruled<'b>(&'b self, dom: &Dom, element: NodeId, around: &'b Around) -> Result<Vec<Ruled<'b>>, Exception> {
+        let mut out: Vec<Ruled<'b>> = vec![Ruled {
+            collected: &self.collected,
+            set: 0,
+            places: &around.places,
+            above: Some(&around.above),
+            root: None,
+            host: None,
+            context: 0,
+            is_foreign: around.root.is_some(),
+        }];
+        if let (Some((number, collected)), Some(places), Some(root)) = (self.tree_of(around.root), &around.own, around.root) {
+            let host = dom.host(root)?;
+            out.push(Ruled { collected, set: number.saturating_add(1), places, above: Some(&around.above), root: Some(root), host, context: 0, is_foreign: false });
+        }
+        if self.trees.of.len() == 0 {
+            return Ok(out);
+        }
+        let mut at = element;
+        for _ in 0..dom.live() {
+            let Some(slot) = dom.assigned_slot(at, false)? else { break };
+            let root = dom.containing_shadow_root(slot)?;
+            self.beyond(dom, root, false, &mut out)?;
+            at = slot;
+        }
+        self.beyond(dom, dom.shadow_root(element)?, true, &mut out)?;
+        Ok(out)
+    }
+
+    /// Adds the rules of a tree that an element is not in, those of its host or of what its slots are assigned.
+    fn beyond<'b>(&'b self, dom: &Dom, root: Option<NodeId>, is_host: bool, out: &mut Vec<Ruled<'b>>) -> Result<(), Exception> {
+        let (Some((number, collected)), Some(root)) = (self.tree_of(root), root) else { return Ok(()) };
+        let places: &'b [usize] = if is_host { &collected.hosts } else { &collected.slotted };
+        if places.len() > 0 {
+            let context = out.len();
+            out.push(Ruled { collected, set: number.saturating_add(1), places, above: None, root: Some(root), host: dom.host(root)?, context, is_foreign: false });
+        }
+        Ok(())
+    }
+
+    /// The trees whose keyframes an element's animations are, from that of the rules that named them outwards through the hosts.
+    fn frames(&self, dom: &Dom, element: NodeId, named: usize) -> Result<Vec<&Collected>, Exception> {
+        let mut out: Vec<&Collected> = Vec::new();
+        if self.trees.of.len() > 0 {
+            let around = self.around(dom, element)?;
+            let mut root = self.ruled(dom, element, &around)?.get(named).and_then(|ruled| ruled.root);
+            // Each tree was there before the one within it.
+            for _ in 0..dom.live() {
+                let Some(at) = root else { break };
+                if let Some((_, collected)) = self.tree_of(root) {
+                    out.push(collected);
+                }
+                root = match dom.host(at)? {
+                    Some(host) => dom.containing_shadow_root(host)?,
+                    None => None,
+                };
+            }
+        }
+        out.push(&self.collected);
+        Ok(out)
+    }
+
+    /// Computes the styles of `element` and of those that it inherits from, as far as they are not computed yet. ResourceLimit where more are above it
+    /// in the flat tree than a tree may be deep.
     fn work_out<M: FontMetrics + Drop>(&mut self, dom: &Dom, element: NodeId, state: &State, alike: &mut Alike, metrics: &mut M) -> Result<(), Exception> {
         // The element and its ancestor elements, root first.
         let mut chain: Vec<NodeId> = Vec::new();
@@ -353,11 +476,11 @@ impl Computer {
         let mut fuel = MAX_DEPTH + 2;
         while let Some(n) = at {
             if fuel == 0 {
-                return Err(Exception::Corrupt);
+                return Err(Exception::ResourceLimit);
             }
             fuel -= 1;
             chain.push(n);
-            at = dom.parent_element(n)?;
+            at = flat::parent(dom, n)?;
         }
         chain.reverse();
         let mut parent: Option<NodeId> = None;
@@ -378,9 +501,9 @@ impl Computer {
                         self.start_transitions();
                     }
                     let base = self.base_style(dom, n, parent, state, None, Vec::new(), alike, metrics)?;
-                    let (styles, collected) = (&self.styles, &self.collected);
                     hidden = hidden || base.0.is_hidden();
-                    self.motion.play((n, None), &base.0, hidden, &|name| animate::has_keyframes(styles, collected, name));
+                    let given: Vec<Text> = self.known_frames(dom, n, &base)?;
+                    self.motion.play((n, None), &base.0, hidden, &|name| given.iter().any(|known| text::same(known, name)));
                     self.play_style(dom, n, parent, state, None, base, alike, metrics)?
                 } else {
                     self.compute_one(dom, n, parent, state, None, alike, metrics)?
@@ -400,7 +523,11 @@ impl Computer {
     /// Whether `element` may have this pseudo-element: a rule may give it content, or something plays on it that has to be told that it
     /// has gone.
     pub fn may_have(&self, dom: &Dom, element: NodeId, pseudo: PseudoElement) -> Result<bool, Exception> {
-        Ok(self.motion.of((element, Some(pseudo))).is_some() || self.collected.may_style(&self.around(dom, element)?, pseudo))
+        if self.motion.of((element, Some(pseudo))).is_some() {
+            return Ok(true);
+        }
+        let around = self.around(dom, element)?;
+        Ok(self.ruled(dom, element, &around)?.iter().any(|ruled| ruled.collected.may_style(ruled.places, pseudo)))
     }
 
     /// The computed style of a pseudo-element of `element`.
@@ -431,11 +558,21 @@ impl Computer {
         for _ in 0..MAX_DEPTH + 2 {
             let Some(n) = at else { break };
             hidden = hidden || self.cached(n).map_or(false, |style| style.is_hidden());
-            at = dom.parent_element(n)?;
+            at = flat::parent(dom, n)?;
         }
-        let (styles, collected) = (&self.styles, &self.collected);
-        self.motion.play((element, Some(pseudo)), &base.0, hidden, &|name| animate::has_keyframes(styles, collected, name));
+        let given: Vec<Text> = self.known_frames(dom, element, &base)?;
+        self.motion.play((element, Some(pseudo)), &base.0, hidden, &|name| given.iter().any(|known| text::same(known, name)));
         self.play_style(dom, element, Some(element), state, Some(pseudo), base, alike, metrics)
+    }
+
+    /// The names of a style's animations that there are keyframes for.
+    fn known_frames(&self, dom: &Dom, element: NodeId, base: &Base) -> Result<Vec<Text>, Exception> {
+        let names = animate::names(&base.0);
+        if names.len() == 0 {
+            return Ok(names);
+        }
+        let frames = self.frames(dom, element, base.2)?;
+        Ok(names.into_iter().filter(|name| animate::has_keyframes(&self.styles, &frames, name)).collect())
     }
 
     fn cached(&self, n: NodeId) -> Option<&Style> {
@@ -484,7 +621,7 @@ impl Computer {
             if !v.is_keyword(b"contents") {
                 return Ok(Some(v));
             }
-            at = dom.parent_element(p)?;
+            at = flat::parent(dom, p)?;
         }
         Ok(None)
     }
@@ -512,7 +649,7 @@ impl Computer {
                 }
                 continue;
             }
-            for within in dom.subtree(node)? {
+            for within in flat::subtree(dom, node)? {
                 let Some(style) = self.cache.get_mut(within).and_then(|kept| kept.take()) else { continue };
                 left.push(((within, None), style));
                 for pseudo in [PseudoElement::Before, PseudoElement::After, PseudoElement::FileSelectorButton] {
@@ -558,25 +695,26 @@ impl Computer {
     }
 
     /// Puts what plays on an element into its style.
-    fn play_style<M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &State, pseudo: Option<PseudoElement>, base: (Style, Vec<bool>), alike: &mut Alike, metrics: &mut M) -> Result<Style, Exception> {
+    fn play_style<M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &State, pseudo: Option<PseudoElement>, base: Base, alike: &mut Alike, metrics: &mut M) -> Result<Style, Exception> {
         let attrs = element_attributes(dom, element)?;
         let playing = if self.live { self.motion.of((element, pseudo)) } else { None };
         let starts: &[animate::Animation] = match playing {
             Some(playing) => &playing.animations,
             None => &[],
         };
+        let collected = self.frames(dom, element, base.2)?;
         // What reads an animated custom property is computed again with its value.
-        let animated = animate::customs(&base.0, &self.styles, &self.collected, self.parent_style(parent), &attrs, starts, self.motion.time);
-        let (style, important) = if animated.len() > 0 { self.base_style(dom, element, parent, state, pseudo, animated, alike, metrics)? } else { base };
+        let animated = animate::customs(&base.0, &self.styles, &collected, self.parent_style(parent), &attrs, starts, self.motion.time);
+        let (style, important, _) = if animated.len() > 0 { self.base_style(dom, element, parent, state, pseudo, animated, alike, metrics)? } else { base };
         // `revert` in a keyframe rolls back to what the user agent says (CSS Cascade 5 §7.3.1).
-        let reverted = if animate::reverts(&style, &self.styles, &self.collected) {
+        let reverted = if animate::reverts(&style, &self.styles, &collected) {
             Some(self.style_of(dom, element, parent, state, pseudo, Vec::new(), true, alike, metrics)?.0)
         } else {
             None
         };
         // Without an animation it is as it was.
         let still = playing.is_none() && style.values.get(crate::props::id_of(b"animation-name")).map_or(false, |v| v.is_keyword(b"none"));
-        let mut out = animate::apply(style, reverted.as_ref(), &self.styles, &self.collected, &important, self.parent_style(parent), &self.viewport, &attrs, starts, self.motion.time);
+        let mut out = animate::apply(style, reverted.as_ref(), &self.styles, &collected, &important, self.parent_style(parent), &self.viewport, &attrs, starts, self.motion.time);
         if let Some(playing) = playing {
             playing.apply(&mut out, self.motion.time);
         }
@@ -588,7 +726,7 @@ impl Computer {
 
     /// The style of `element` (or its pseudo-element) before anything plays on it but on its custom properties, whose values then are
     /// `animated`; and which properties an important declaration won.
-    fn base_style<M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &State, pseudo: Option<PseudoElement>, animated: Vec<(Text, Option<Substituted>)>, alike: &mut Alike, metrics: &mut M) -> Result<(Style, Vec<bool>), Exception> {
+    fn base_style<M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &State, pseudo: Option<PseudoElement>, animated: Vec<(Text, Option<Substituted>)>, alike: &mut Alike, metrics: &mut M) -> Result<Base, Exception> {
         self.style_of(dom, element, parent, state, pseudo, animated, false, alike, metrics)
     }
 
@@ -605,7 +743,7 @@ impl Computer {
     }
 
     /// `base_style`, or with `reverted` what it is by the user agent's declarations alone.
-    fn style_of<M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &State, pseudo: Option<PseudoElement>, animated: Vec<(Text, Option<Substituted>)>, reverted: bool, alike: &mut Alike, metrics: &mut M) -> Result<(Style, Vec<bool>), Exception> {
+    fn style_of<M: FontMetrics + Drop>(&self, dom: &Dom, element: NodeId, parent: Option<NodeId>, state: &State, pseudo: Option<PseudoElement>, animated: Vec<(Text, Option<Substituted>)>, reverted: bool, alike: &mut Alike, metrics: &mut M) -> Result<Base, Exception> {
         let quirks = self.styles.quirks;
         let parent_style = self.parent_style(parent);
         let attribute = if pseudo.is_none() {
@@ -628,21 +766,23 @@ impl Computer {
         let viewport = self.viewport;
         // The attributes attr() reads: the element's, which for a pseudo-element is its originating element.
         let attrs = element_attributes(dom, element)?;
-        let collected = &self.collected;
         let around = self.around(dom, element)?;
+        let ruled = self.ruled(dom, element, &around)?;
         let mut rtl = parent_rtl;
         let mut style: Option<Style> = None;
         let mut important: Vec<bool> = Vec::new();
+        let mut named: usize = 0;
         let mut pass: usize = 0;
         while pass < 2 {
             let el = Element { id: element, attribute: &attribute, hints: &hint_block, ua_extra: &ua_extra, look: &look, reverted, rtl, pseudo };
-            let mut cascaded = self.styles.cascade(collected, &around, dom, state, &el, &mut alike.matched)?;
+            let mut cascaded = self.styles.cascade(&ruled, dom, state, &el, &mut alike.matched)?;
             for (name, value) in &animated {
                 if !cascaded.important_customs.iter().any(|won| text::same(won, name)) {
                     cascaded.animated.push((name.clone(), value.clone()));
                 }
             }
             important = cascaded.important.clone();
+            named = cascaded.named;
             let places = self.places(dom, element)?;
             // The root's parent has no number, nor has one that something plays on, whose children's styles are their own.
             let from = if is_root || parent_style.made != 0 { alike::From::of(&cascaded, places, parent_style.customs_count) } else { None };
@@ -684,7 +824,7 @@ impl Computer {
                     computed::put(&mut s, d, Value::keyword(b"none"));
                     alike.number(&mut s);
                 }
-                Ok((s, important))
+                Ok((s, important, named))
             }
             None => Err(Exception::Corrupt),
         }
