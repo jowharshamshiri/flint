@@ -10,7 +10,7 @@ In a checkout that `scripts/bootstrap.sh` has set up ([bootstrap.md](bootstrap.m
 the workloads, or none for all:
 
 ```sh
-scripts/workloads.sh flint-0.1311.77681-linux-x86_64/flint measured N04
+scripts/workloads.sh flint-0.1488.78662-linux-x86_64/flint measured N04
 ```
 
 The folder `measured` gets the host and the build (`host.json`), a line for every run (`N04.jsonl`), and the figures with their bounds (`N04.json`). The

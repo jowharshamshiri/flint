@@ -9,7 +9,7 @@ What pages may use is in [supported-profile.md](supported-profile.md), and how t
 
 | Command | What it does |
 |---|---|
-| `flint --version` | Prints `flint 0.1311.77681 protocol=1` |
+| `flint --version` | Prints `flint 0.1488.78662 protocol=1` |
 | `flint --self-test` | Checks the programs and their isolation on this host, without the network. Prints one line of JSON; exits 0 only if every check holds |
 | `flint run --config PATH` | Starts a session with a configuration file |
 | `flint run --config PATH --view` | The same, and shows the page to a host: see [The view](#the-view) |
@@ -470,7 +470,7 @@ each, and pass a second at 17. Wrapping columns in one another pass a second at 
 Drawing on a canvas counts toward the steps of its task: one for each 1,024 pixels that it could touch, and through a clip the whole canvas
 counts.
 
-**A task of many steps takes long.** A plain loop takes 0.7 to 3.1 seconds for each 10,000,000 steps on one processor, by what it does, measured on 2027-01-02, and so 7 to 29 for
+**A task of many steps takes long.** A plain loop takes 0.7 to 3.1 seconds for each 10,000,000 steps on one processor, depending on what it does, measured on 2027-01-02, and so 7 to 29 for
 the 100,000,000 that `taskSteps` may allow. Other steps may take longer. The page answers nothing in that time, and a command that waits for it ends at its
 `timeoutMs`, 30 seconds if you say nothing.
 
