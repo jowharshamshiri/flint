@@ -35,7 +35,9 @@ problems=$(
   done <<< "$members"
   supervisor=crates/flint/src/bin/flint_supervisor
   [ -f "$supervisor/main.rt" ] || echo "$supervisor: has no main.rt"
-  grep -rnE '\bflint_(font|js|webapi)::|\bRattle\.flint_(font|js|webapi)\b' "$supervisor" | sed 's|$|: the supervisor takes in what reads pages|' || true
+  # What a comment says takes nothing in.
+  grep -rnE '\bflint_(font|js|webapi)::|\bRattle\.flint_(font|js|webapi)\b' "$supervisor" | grep -vE '^[^:]+:[0-9]+:[[:space:]]*(//|--)' |
+    sed 's|$|: the supervisor takes in what reads pages|' || true
   # The crates and cans that there are, but for the standard library.
   all=$({ cut -f 2 <<< "$members"; jq -r '.cans[].name' rack.lock; } | sort -u | paste -sd '|')
   # named FOLDER: the crates that the code below FOLDER names, by a `use` or, as no module of ours is called so, by a path of flint's own.
