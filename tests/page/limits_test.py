@@ -9,6 +9,7 @@ loopback. FLINT is the launcher of a flint_runtime folder.
 
 import gzip
 import http.server
+import itertools
 import json
 import os
 import random
@@ -266,19 +267,20 @@ RENEWED = {
     "a megabyte of scripts": "<script src='/functions'></script><script src='/script?1048576'></script><script>parent.came('came' + f1())</script>",
     "a template": "<script src='/functions'></script><script>const tag = s => s; parent.came(tag`came`[0] + f1())</script>",
     "a module": "<script src='/functions'></script><script type=module>import {n} from '/exports'; parent.came('came' + n)</script>",
+    "listeners at its window": "<script src='/functions'></script><script>onmessage = f2; addEventListener('resize', f3); parent.came('came' + f1())</script>",
 }
 FUNCTIONS = "".join(f"function f{i}() {{ return {i}; }}\n" for i in range(1200))
 
 
 def renewed(launcher, origin):
     """A page that shows one document after another in its frame goes on: what each brought goes with it."""
-    renew = """async ([path, n]) => { const own = await import('/exports'); let e; for (let i = 0; i < n; i++) { e?.remove(); const said = await new Promise(done => { window.came = said => setTimeout(() => done(said), 0);
-        e = document.createElement('iframe'); e.src = path + '&' + i; document.body.append(e); }); if (said !== 'came1') return said; } return own.n * n; }"""
+    renew = """async ([path, n, stays]) => { const own = await import('/exports'); let e; for (let i = 0; i < n; i++) { if (!stays) e?.remove(); const said = await new Promise(done => { window.came = said => setTimeout(() => done(said), 0);
+        e = stays && e || document.createElement('iframe'); e.src = path + '&' + i; if (!e.parentNode) document.body.append(e); }); if (said !== 'came1') return said; } return own.n * n; }"""
     with tempfile.TemporaryDirectory() as folder:
-        for what in RENEWED:
+        for what, stays in itertools.product(RENEWED, (False, True)):
             flint = made(launcher, origin, folder, 60000)
-            answer = flint.ask("evaluate", source=renew, args=[["/renewed?" + urllib.parse.quote(what), 120]])
-            check(answer == {"value": 120} and errors(flint) == [], f"a frame is renewed 120 times whose document has {what}", answer)
+            answer = flint.ask("evaluate", source=renew, args=[["/renewed?" + urllib.parse.quote(what), 120, stays]])
+            check(answer == {"value": 120} and errors(flint) == [], f"{'one frame shows' if stays else 'new frames show'} 120 documents, one after another, each with {what}", answer)
             check(flint.close() == 0, "  and close ends flint with 0")
 
 
