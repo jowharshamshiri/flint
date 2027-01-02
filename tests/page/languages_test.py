@@ -8,9 +8,9 @@ that a page which asks for no language holds them only on the tmpfs, and `cold` 
 FLINT is the launcher of a flint_runtime folder.
 """
 
-import errno
 import http.server
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -45,18 +45,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def reads_at_once(folder):
-    """Whether Linux reads a file of this folder without waiting, which the worker asks too."""
-    with tempfile.NamedTemporaryFile(dir=folder) as file:
-        file.write(b"x")
-        file.flush()
-        try:
-            os.preadv(file.fileno(), [bytearray(1)], 0, os.RWF_NOWAIT)
-        except OSError as error:
-            if error.errno == errno.EOPNOTSUPP:
-                return False
-            if error.errno != errno.EAGAIN:
-                raise
-        return True
+    """Whether Linux reads a file of this folder without waiting: it does on a disk, and makes no such promise on a tmpfs."""
+    folder, kind, longest = os.path.realpath(folder), None, -1
+    with open("/proc/self/mountinfo", encoding="utf-8") as mounts:
+        for line in mounts:
+            left, right = line.split(" - ", 1)
+            place = re.sub(r"\\([0-7]{3})", lambda code: chr(int(code[1], 8)), left.split()[4])
+            # Of two at one place the later one is seen.
+            if (folder + "/").startswith(place.rstrip("/") + "/") and len(place) >= longest:
+                kind, longest = right.split()[0], len(place)
+    return kind not in ("tmpfs", "ramfs")
 
 
 def kinds(launcher, work, found):
