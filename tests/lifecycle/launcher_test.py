@@ -76,6 +76,8 @@ class Launcher:
                 os.write(self.replies, struct.pack(">I", len(body)) + body)
 
     def do(self, generation, payload):
+        if payload["op"] == "memory":
+            return {}
         if payload["op"] == "spawn":
             ends = [os.path.join(self.private, f"w{generation}.{end}") for end in ("in", "out")]
             for end in ends:

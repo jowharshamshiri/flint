@@ -9,7 +9,7 @@ How to install flint, decide what it may reach, and keep it running. [api-refere
 
 - An x86-64 processor with AVX2. Intel's have it since 2013 and AMD's since 2015, but for some low-cost models.
 - Linux 6.8 or later, with user namespaces and seccomp for ordinary users. No root, display, browser, language runtime or package manager.
-- 512 MiB of memory for each session.
+- 512 MiB of memory for each session, or what its configuration's `limits` says.
 - A hard limit of the stack (`ulimit -H -s`) of 16 MiB or more, or none, which is Linux's default. The soft limit may be lower: flint sets its
   own.
 
@@ -116,8 +116,9 @@ those of the release that you have, and a newer release has newer ones.
 
 ## Limit the resources
 
-A session keeps its processes within 512 MiB together: past that the page ends with `RESOURCE_LIMIT`. flint counts this itself, and leaves 32 MiB
-free for what a page can take between two counts. To have the kernel hold the bound as well, start flint in a systemd scope:
+A session keeps its processes within 512 MiB together: past that the page ends with `RESOURCE_LIMIT`. `"limits": {"memoryMiB": 1024}` in the
+configuration gives it more, up to 2048. flint does not ask whether the computer has that much: see that it does, for all the sessions that run at once. flint counts this itself, and leaves 32 MiB
+free for what a page can take between two counts. To have the kernel hold the bound as well, start flint in a systemd scope of the same size:
 
 ```sh
 systemd-run --user --scope -p MemoryMax=512M -p MemorySwapMax=0 flint run --config flint.json
