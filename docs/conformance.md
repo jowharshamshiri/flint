@@ -1483,6 +1483,9 @@ CSS Backgrounds 3 leaves the patterns of `dotted`, `dashed` and `double` to the 
 
 `tests/goldens/flow/borders.html` works them out by hand.
 
+Where two lines share a baseline, as with `line-height: 0`, the background of an inline box on either is painted twice, once for each line. That shows
+where the background is translucent.
+
 ## Masks
 
 An element's box is painted through its mask layers as CSS Masking 1 §7 has them: `mask-image` as a `url()` of a PNG, JPEG or SVG file, a gradient or
