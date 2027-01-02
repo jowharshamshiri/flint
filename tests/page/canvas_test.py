@@ -153,6 +153,30 @@ def matrices(page):
               ["TypeError", False, True, True, "TypeError"], "what the profile leaves out of the interface is absent")
 
 
+def points(page):
+    """isPointInPath and isPointInStroke (HTML, "drawing paths to the canvas"): of the context's own path, in pixels of the canvas."""
+    page.same("""() => { fresh(); const no = [c.isPointInPath(0, 0), c.isPointInStroke(0, 0)]; c.rect(0, 0, 20, 20); return [no, c.isPointInPath(10, 10), c.isPointInPath(0, 0), c.isPointInPath(20, 20), c.isPointInPath(20, 10),
+        c.isPointInPath(20.01, 10), c.isPointInPath(30, 30), c.isPointInStroke(20.4, 10), c.isPointInStroke(10, 10)]; }""",
+              [[False, False], True, True, True, True, False, False, True, False], "a point is in the path, and on its edges, and in its stroke")
+    page.same("""() => { fresh(); c.rect(0, 0, 30, 30); c.rect(10, 10, 10, 10); return [c.isPointInPath(15, 15), c.isPointInPath(15, 15, 'nonzero'), c.isPointInPath(15, 15, 'evenodd'), c.isPointInPath(5, 5, 'evenodd')]; }""",
+              [True, True, False, True], "by either rule")
+    page.same("""() => { fresh(); c.translate(50, 0); c.scale(2, 1); c.rect(0, 0, 10, 10); c.lineWidth = 4; const moved = [c.isPointInPath(60, 5), c.isPointInPath(5, 5), c.isPointInStroke(73, 5), c.isPointInStroke(60, 13)];
+        c.resetTransform(); return [moved, c.isPointInPath(60, 5), c.isPointInStroke(73, 5), c.isPointInStroke(71.9, 5)]; }""",
+              [[True, False, True, False], True, False, True], "the transform is the path's and the pen's, and never the point's")
+    page.same("""() => { fresh(); c.moveTo(10, 10); c.lineTo(90, 10); c.lineWidth = 0.01; const hair = [c.isPointInStroke(50, 10), c.isPointInStroke(50, 10.01)]; c.lineWidth = 6; c.setLineDash([10, 10]);
+        return [hair, c.isPointInStroke(15, 12), c.isPointInStroke(25, 12), c.isPointInStroke(35, 12)]; }""", [[True, False], True, False, True], "a line as thin as a hair is found, and dashes are gone by")
+    page.same("""() => { fresh(); c.rect(0, 0, 20, 20); return [c.isPointInPath(NaN, 5), c.isPointInPath(5, Infinity), c.isPointInStroke(-Infinity, 0), c.isPointInPath('10', '5'), thrown(() => c.isPointInPath(5, 5, 'other')),
+        thrown(() => c.isPointInPath(NaN, 5, 'other')), thrown(() => c.isPointInPath(5)), thrown(() => c.isPointInStroke()), thrown(() => c.isPointInPath(null, 5, 5))]; }""",
+              [False, False, False, True, "TypeError", "TypeError", "TypeError", "TypeError", "TypeError"], "numbers that are not finite are nowhere, and a rule that there is not is refused")
+    page.same("""() => [0, 100000].map(size => { const e = document.createElement('canvas'); e.width = e.height = size; const d = e.getContext('2d'); d.save(); d.translate(5, 5); d.lineWidth = 6; d.rect(0, 0, 20, 20);
+        const held = [d.isPointInPath(10, 10), d.isPointInPath(3, 3), d.isPointInStroke(3, 3), d.isPointInPath(5, 5)]; d.restore(); const pen = d.isPointInStroke(3, 3); d.beginPath(); return [held, pen, d.isPointInPath(10, 10), d.lineWidth]; })""",
+              [[[True, False, True, True], False, False, 1]] * 2, "a context without a bitmap has its path and its pen too")
+    # Each question is paid by the length of the path: a task of them over a long one is stopped, and ten thousand of a short one are not.
+    page.same("() => { fresh(); c.rect(0, 0, 20, 20); c.lineWidth = 2; let n = 0; for (let i = 0; i < 10000; i++) n += c.isPointInPath(10, 10) + c.isPointInStroke(20, 10); return n; }", 20000, "ten thousand of each are within a task's steps")
+    page.run("""() => { window.asked = 0; setTimeout(() => { fresh(); for (let i = 0; i < 20000; i++) c.lineTo(i % 100, i % 50); for (; window.asked < 1e6; window.asked++) c.isPointInPath(500, 500); }); }""")
+    page.same("() => new Promise(done => setTimeout(() => done(window.asked > 10 && window.asked < 1000), 20))", True, "and questions of a long path without end are stopped")
+
+
 def costs(page):
     # Were each paid as a fill of the whole bitmap, of 4 million pixels, 1,360 of them would be a task's 10 million steps.
     page.same("""() => { const e = document.createElement('canvas'); e.width = e.height = 2000; const d = e.getContext('2d'); d.fillStyle = '#f00'; for (let i = 0; i < 20000; i++) { d.beginPath(); d.rect(i % 1900, 5, 10, 10); d.fill(); }
@@ -239,7 +263,7 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         flint = Flint(launcher_of(sys.argv[1]), origins, folder, 30000)
         flint.ask("navigate", url=origins[0] + "/")
-        for part in [state, paths, dashes, text, matrices, costs, pictures, faces]:
+        for part in [state, paths, dashes, text, matrices, points, costs, pictures, faces]:
             if sys.argv[2:] and part.__name__ not in sys.argv[2:]:
                 continue
             try:

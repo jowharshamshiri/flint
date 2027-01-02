@@ -508,6 +508,41 @@ impl Canvas {
         draw_stroke(&mut self.picture, &self.state, &self.clips, &self.path, most)
     }
 
+    /// `isPointInPath(x, y, rule)`: whether a point of the canvas, which the transform does not move, is inside of the current path by the nonzero or the
+    /// even-odd rule, each subpath closed, or on it. As `fill`, with the work that it took.
+    pub fn is_point_in_path(&self, x: i64, y: i64, even_odd: bool, most: u64) -> Result<(bool, u64), Spent> {
+        let steps = (self.path.steps().len() as u64).saturating_add(1).saturating_mul(STEP_WORK);
+        if self.is_long {
+            return too_long(most).map(|work| (false, work));
+        }
+        let Some(rest) = most.checked_sub(steps) else { return Err(Spent) };
+        if self.path.steps().is_empty() {
+            return Ok((false, steps));
+        }
+        let (at, whole) = (real(x, y), closed(&self.path));
+        if whole.contains(at, if even_odd { Rule::EvenOdd } else { Rule::NonZero }) {
+            return Ok((true, steps));
+        }
+        let (on, work) = is_covered(&whole, &Stroke::new(HAIR), &Matrix::identity(), HAIR, at, rest)?;
+        Ok((on, work.saturating_add(steps)))
+    }
+
+    /// `isPointInStroke(x, y)`: whether a point of the canvas is in what `stroke` would paint of the current path. As `is_point_in_path`.
+    pub fn is_point_in_stroke(&self, x: i64, y: i64, most: u64) -> Result<(bool, u64), Spent> {
+        let steps = (self.path.steps().len() as u64).saturating_add(self.state.dashes.len() as u64).saturating_add(1).saturating_mul(STEP_WORK);
+        if self.is_long {
+            return too_long(most).map(|work| (false, work));
+        }
+        let Some(rest) = most.checked_sub(steps) else { return Err(Spent) };
+        let Some((user, pen)) = penned(&self.state, &self.path) else { return Ok((false, steps)) };
+        // The pen is at least as wide as this in pixels, whichever way the line goes: the transform's area by its largest stretch.
+        let [a, b, c, d] = [0usize, 1, 2, 3].map(|part| self.state.transform.get(part).map_or(0.0, |&part| space::to_real(part)));
+        let stretch = (a * a + b * b + c * c + d * d).sqrt();
+        let width = if stretch > 0.0 { space::to_real(self.state.line_width) * (a * d - b * c).abs() / stretch } else { 0.0 };
+        let (on, work) = is_covered(&user, &pen, &shapes::matrix_from(&self.state.transform), width, real(x, y), rest)?;
+        Ok((on, work.saturating_add(steps)))
+    }
+
     /// The rectangle `(x, y, w, h)` in pixels.
     fn rect_path(&self, x: i64, y: i64, w: i64, h: i64) -> Path {
         let t = self.state.transform;
@@ -626,15 +661,50 @@ fn draw(picture: &mut Picture, clip: Option<&Mask>, path: &Path, rule: Rule, pai
     took(picture.part(0, 0, w, h).with_max_work(most).fill(path, rule, paint, &Matrix::identity(), clip))
 }
 
-/// Strokes `path` (pixels) with the state's pen, in the current transform's space, so that its width and shape transform with it. Lines without a length
-/// are taken out first, and then the subpaths without a line (HTML, "trace a path").
-fn draw_stroke(picture: &mut Picture, state: &State, clips: &[Mask], path: &Path, most: u64) -> Result<u64, Spent> {
-    // Each step is gone through before the can counts what is left of them.
-    let steps = path.steps().len() as u64;
-    if steps > most {
-        return Err(Spent);
+/// What going through a step of a path, or a length of its dashes, counts as in a drawing's work: it is copied, mapped and looked at.
+const STEP_WORK: u64 = 16;
+
+/// How wide the line is, in pixels of the canvas, that a point is on a path by: what lies on it counts as inside (HTML, `isPointInPath`).
+const HAIR: f64 = 0.0009765625;
+
+/// The largest side of the square around a point that `is_covered` looks at, and the smallest, in pixels of the canvas.
+const SQUARE: (f64, f64) = (0.0625, 0.00000095367431640625);
+
+/// Whether the stroke of `path` by `pen`, through `matrix` to pixels, covers the point `at`: it is painted as any stroke, on a picture of one pixel that shows
+/// a square around the point, and covers the point if it covers half of that. So the answer is that of what `stroke` paints. The square is a quarter of
+/// the stroke's `width` in pixels, so that a line as thin as a hair through the point fills it, but no larger than a 16th of a pixel, and no smaller than
+/// what the numbers of a path that goes a million pixels can tell apart. It gives the work that it took, at most `most`, too.
+fn is_covered(path: &Path, pen: &Stroke, matrix: &Matrix, width: f64, at: Point, most: u64) -> Result<(bool, u64), Spent> {
+    let side = (width / 4.0).min(SQUARE.0).max(SQUARE.1);
+    let Ok(mut picture) = Picture::new(1, 1) else { return Ok((false, 0)) };
+    let near = matrix.then(&Matrix::translate(0.0 - at.x(), 0.0 - at.y())).then(&Matrix::scale(1.0 / side, 1.0 / side)).then(&Matrix::translate(0.5, 0.5));
+    let ink = Paint::pixel(Pixel::new(0, 0, 0, 255));
+    let work = took(picture.part(0, 0, 1, 1).with_max_work(most).stroke(path, pen, &ink, &near, None))?;
+    let covered = shapes::alphas(&picture).first().map_or(false, |&alpha| alpha >= 128);
+    Ok((covered, work))
+}
+
+/// `path` with each of its subpaths closed, as filling takes them.
+fn closed(path: &Path) -> Path {
+    let mut out = Path::new();
+    let mut is_open = false;
+    for step in path.steps().iter() {
+        if let (Step::Move(_), true) = (step, is_open) {
+            out.close();
+        }
+        is_open = !matches!(step, Step::Move(_) | Step::Close);
+        out.push(step);
     }
-    let Some(back) = inverse(&state.transform) else { return Ok(0) };
+    if is_open {
+        out.close();
+    }
+    out
+}
+
+/// A state's pen, and its path in the current transform's space, in which the pen's width and shape are: what `stroke` paints. None for a transform that
+/// has no way back.
+fn penned(state: &State, path: &Path) -> Option<(Path, Stroke)> {
+    let back = inverse(&state.transform)?;
     let user = with_lines(&path.mapped(&shapes::matrix_from(&back)));
     let user = if state.begins_behind_a_gap() { shapes::opened(&user) } else { user };
     let cap = match state.cap {
@@ -652,7 +722,18 @@ fn draw_stroke(picture: &mut Picture, state: &State, clips: &[Mask], path: &Path
         lengths.push(space::to_real(l));
     }
     let pen = Stroke::new(space::to_real(state.line_width)).cap(cap).join(join).miter_limit(space::to_real(state.miter_limit));
-    let pen = pen.dashes(&lengths, space::to_real(state.dash_offset));
+    Some((user, pen.dashes(&lengths, space::to_real(state.dash_offset))))
+}
+
+/// Strokes `path` (pixels) with the state's pen, in the current transform's space, so that its width and shape transform with it. Lines without a length
+/// are taken out first, and then the subpaths without a line (HTML, "trace a path").
+fn draw_stroke(picture: &mut Picture, state: &State, clips: &[Mask], path: &Path, most: u64) -> Result<u64, Spent> {
+    // Each step is gone through before the can counts what is left of them.
+    let steps = path.steps().len() as u64;
+    if steps > most {
+        return Err(Spent);
+    }
+    let Some((user, pen)) = penned(state, path) else { return Ok(0) };
     let c = Paint::pixel(state.faded(state.stroke));
     let (w, h) = (picture.width(), picture.height());
     let part = &mut picture.part(0, 0, w, h).with_max_work(most);
