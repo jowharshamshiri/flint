@@ -1,6 +1,6 @@
 """The session's states, and that every command ends in time, through `flint run` (docs/specification.md §7, §8.2).
 
-    states_test.py FLINT
+    states_test.py FLINT [PART...]
 
 Each method is asked in each state, and what it answers and the state it leaves are checked. Then each command is made to hang, by
 a server that does not answer, by a script without an end, and by a page worker, codec helper or network helper that is stopped
@@ -283,12 +283,13 @@ def watchdog(launcher, origin):
         session = ready()
         params = requests(session)[method]
         os.kill(session.child("flint_worker"), signal.SIGSTOP)
-        in_time(session, f"{method} of a page worker that is stopped", ["TIMEOUT"], method, **params)
+        # A wait only looks: its end leaves the page (§8.2).
+        in_time(session, f"{method} of a page worker that is stopped", ["TIMEOUT"], method, then="Ready" if method == "wait" else "Failed", **params)
         goes_on(session, f"and a navigation goes on after {method}")
         session.end()
     session = ready()
     os.kill(session.child("flint_worker"), signal.SIGSTOP)
-    in_time(session, "wait, by its own time", ["TIMEOUT"], "wait", limit=300, selector="p", state="attached", timeoutMs=300)
+    in_time(session, "wait, by its own time", ["TIMEOUT"], "wait", limit=300, then="Ready", selector="p", state="attached", timeoutMs=300)
     session.end()
     left = []
     for method, then in [("info", "Ready"), ("collect", "Ready"), ("take", "Ready"), ("exportState", "Ready"), ("importState", "Ready"), ("navigate", "Ready"), ("back", "Ready"), ("reload", "Ready")]:
@@ -392,6 +393,77 @@ def watchdog(launcher, origin):
     session.end()
 
 
+# How long a page may say nothing once it has not answered a wait (§8.2).
+SILENCE = 60
+
+
+def waits(launcher, origin):
+    """A wait whose time is over while the page is within a task is answered in its time, and the page goes on."""
+    began = time.monotonic()
+    # Two whose worker is stopped, for as long as it may be silent: one is asked to wait again and again, the other nothing.
+    silent = {}
+    for what in ("that is asked to wait again and again", "that is asked nothing more"):
+        silent[what] = Session(launcher, origin, "Ready", TIMEOUT)
+        os.kill(silent[what].child("flint_worker"), signal.SIGSTOP)
+        in_time(silent[what], "a wait for a page worker that is stopped", ["TIMEOUT"], "wait", limit=200, then="Ready", selector="p", state="attached", timeoutMs=200)
+    since = time.monotonic()
+
+    session = Session(launcher, origin, "Ready", 5000)
+    busy = "() => { setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end); document.body.insertAdjacentHTML('beforeend', '<b id=late>late</b>'); window.went = (window.went || 0) + 1; }, 100); }"
+    session.flint.ask("evaluate", source=busy)
+    in_time(session, "a wait that ends within a task of the page's", ["TIMEOUT"], "wait", limit=300, then="Ready", selector="#late", state="attached", timeoutMs=300)
+    in_time(session, "and another in the same task", ["TIMEOUT"], "wait", limit=100, then="Ready", selector="#none", state="attached", timeoutMs=100)
+    answer = session.flint.ask("evaluate", source="() => [went, document.querySelector('#p').textContent]")
+    check(answer == {"value": [1, "text"]}, "the next command has its own answer once the task is over, and the page is as it was", answer)
+    answer = session.flint.ask("wait", selector="#late", state="attached", timeoutMs=1000)
+    check(isinstance(answer, dict) and answer["node"], "and a wait after it finds what came", answer)
+    session.flint.ask("evaluate", source=busy)
+    time.sleep(0.2)
+    answer = session.flint.ask("wait", selector="#late + #late", state="attached", timeoutMs=4000)
+    check(isinstance(answer, dict) and answer["node"], "a wait that has the time waits for the end of the task", answer)
+    session.end()
+
+    session = Session(launcher, origin, "Ready", TIMEOUT)
+    worker = session.child("flint_worker")
+    os.kill(worker, signal.SIGSTOP)
+    answers = {session.flint.ask("wait", selector="#none", state="attached", timeoutMs=100) for _ in range(70)}
+    check(answers == {"TIMEOUT"} and session.state() == "Ready", "more waits for a page that does not answer than may be asked at once leave it", (answers, session.state()))
+    os.kill(worker, signal.SIGCONT)
+    answer = session.flint.ask("text", node=session.flint.ask("query", selector="#p")["node"])
+    check(answer == {"text": "text"}, "and it answers when it goes on", answer)
+    os.kill(worker, signal.SIGSTOP)
+    session.flint.ask("wait", selector="#none", state="attached", timeoutMs=100)
+    in_time(session, "a command that is no wait, after one", ["TIMEOUT"], "evaluate", source="() => 1")
+    goes_on(session, "and a navigation goes on after it")
+    session.end()
+
+    while time.monotonic() - since < SILENCE - 2:
+        answer = silent["that is asked to wait again and again"].flint.ask("wait", selector="p", state="attached", timeoutMs=100)
+        if answer != "TIMEOUT":
+            break
+        time.sleep(1)
+    check(answer == "TIMEOUT" and {session.state() for session in silent.values()} == {"Ready"}, "both are there for nearly a minute", (answer, round(time.monotonic() - since)))
+    while time.monotonic() - since < SILENCE + 1:
+        time.sleep(0.2)
+    for what, session in silent.items():
+        check(session.state() == "Failed", f"and a page {what} is ended after one", session.state())
+        goes_on(session, "  and a navigation goes on")
+        session.end()
+
+
+def told(launcher, origin):
+    """What standard error says of a page that a limit ended is that, and nothing of the launcher."""
+    with tempfile.TemporaryDirectory() as folder:
+        config = os.path.join(folder, "flint.json")
+        with open(config, "w", encoding="utf-8") as out:
+            json.dump({"version": 1, "allowOrigins": [origin]}, out)
+        asked = [("navigate", {"url": origin + "/"}), ("evaluate", {"source": "() => { for (;;) {} }"}), ("close", {})]
+        lines = "".join(json.dumps({"id": str(i), "method": method, "params": params}) + "\n" for i, (method, params) in enumerate(asked))
+        done = subprocess.run([launcher, "run", "--config", config], input=lines, capture_output=True, text=True, timeout=60, env={})
+        check('"code":"RESOURCE_LIMIT"' in done.stdout and "the page worker was ended: its page passed a limit" in done.stderr and "launcher" not in done.stderr,
+              "a page that a limit ended is told as that", (done.stdout[-300:], done.stderr))
+
+
 def main():
     launcher = launcher_of(sys.argv[1])
     with open(os.path.join(os.path.dirname(launcher), "resources", "fonts", "NotoSansMono-Regular.ttf"), "rb") as font:
@@ -400,7 +472,9 @@ def main():
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{server.server_port}"
-    for part in [table, transitions, laid_out, watchdog]:
+    for part in [table, transitions, laid_out, watchdog, waits, told]:
+        if len(sys.argv) > 2 and part.__name__ not in sys.argv[2:]:
+            continue
         try:
             part(launcher, origin)
         except (AssertionError, KeyError, TypeError, ValueError, StopIteration) as error:

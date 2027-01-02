@@ -162,6 +162,9 @@ fn over(limits: Limits) -> Vec<u8> {
     words.bytes
 }
 
+/// How long a page may say nothing after a wait that it did not answer in time (docs/specification.md §8.2): as long as any command may take.
+const MAX_SILENCE_MS: u64 = 60_000;
+
 /// A page: its worker, the codec helper that works for it alone, and what is under way for both.
 struct Page {
     number: u32,
@@ -190,6 +193,8 @@ struct Page {
     has_ended: bool,
     /// It was ended since it broke, and the launcher had ended it for the session's memory.
     starved: bool,
+    /// Since when it has not answered a wait whose time is over, if it has said nothing since.
+    silent: Option<u64>,
 }
 
 impl Page {
@@ -210,6 +215,7 @@ impl Page {
             words: Vec::new(),
             has_ended: false,
             starved: false,
+            silent: None,
         }
     }
 
@@ -221,6 +227,11 @@ impl Page {
         }
         self.command = Some(command);
         None
+    }
+
+    /// Until when it may stay silent, if it is.
+    fn silence_ends(&self) -> Option<u64> {
+        self.silent.map(|since| since.saturating_add(MAX_SILENCE_MS))
     }
 
     /// Whether the worker was asked something that nobody has the answer to yet.
@@ -600,6 +611,19 @@ impl Hub {
                 until = until.min(patience);
             }
         }
+        // A page that is not asked anything else may not stay silent for ever. What else it is asked has a deadline of its own.
+        for &number in &numbers {
+            let ends = match self.pages.get(number) {
+                Some(page) if !page.is_asked() => page.silence_ends(),
+                _ => None,
+            };
+            if let Some(ends) = ends {
+                if os::remaining(ends) == 0 {
+                    return Err((Who::Worker(number), Broken::Timeout));
+                }
+                until = until.min(ends);
+            }
+        }
         let ready = os::poll_all(&watched, os::remaining(until));
         let mut readable = false;
         let mut at: usize = 0;
@@ -899,7 +923,10 @@ impl Hub {
         let Some(worker) = page.worker.as_mut() else { return Ok(()) };
         let event = worker.channel.receive(&frame).map_err(violation)?;
         let id = match event {
-            Event::Reply { id, .. } | Event::Chunk { id, .. } => id,
+            Event::Reply { id, .. } | Event::Chunk { id, .. } => {
+                page.silent = None;
+                id
+            }
             Event::Fatal { code: _ } => return Err((Who::Worker(number), Broken::Ended)),
             Event::Page => {
                 if let Some(ended) = frame.member("ended") {
@@ -1107,6 +1134,26 @@ impl Hub {
             }
             Err(broken) => broke(broken),
         }
+    }
+
+    /// Lets go of a wait whose time was over at `since`, as the page is within a task: the page goes on, and is silent until it answers. What it
+    /// says of the wait then is nobody's.
+    #[unconfined]
+    pub fn let_go(&mut self, number: u32, since: u64) {
+        let Some(page) = self.pages.get_mut(number) else { return };
+        let Some(command) = page.command.take() else { return };
+        if let Some(worker) = page.worker.as_mut() {
+            if let Some(framed) = worker.channel.cancel(command.id) {
+                // A worker that is gone is found so by what it is asked next.
+                let _ = worker.port.send(&framed);
+            }
+        }
+        page.silent = Some(page.silent.unwrap_or(since));
+    }
+
+    /// Until when the page may say nothing, if it has not answered a wait whose time is over.
+    pub fn silence_ends(&self, number: u32) -> Option<u64> {
+        self.pages.get(number).and_then(|page| page.silence_ends())
     }
 
     /// Gives up what the worker was asked, and waits until it has let go of it.
@@ -1849,6 +1896,7 @@ impl Hub {
         let starved = std::mem::replace(&mut page.starved, false);
         page.jobs = Vec::new();
         page.command = None;
+        page.silent = None;
         page.url = None;
         let worker = match page.worker.take() {
             Some(worker) => child::terminate(&mut self.launcher, worker),
@@ -1907,7 +1955,7 @@ impl Hub {
 /// Ends a page's processes; false if the launcher could not end one.
 #[unconfined]
 fn stop_page(launcher: &mut Launcher, page: Page) -> bool {
-    let Page { number: _, worker, codec, url: _, held: _, gifts: _, jobs: _, sent: _, command: _, news: _, shared: _, session: _, words: _, has_ended: _, starved: _ } = page;
+    let Page { number: _, worker, codec, url: _, held: _, gifts: _, jobs: _, sent: _, command: _, news: _, shared: _, session: _, words: _, has_ended: _, starved: _, silent: _ } = page;
     let worker = end(launcher, worker);
     end(launcher, codec) && worker
 }

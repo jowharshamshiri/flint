@@ -767,7 +767,7 @@ fn go_on(session: &mut Session) -> Result<bool, Astray> {
                 },
                 // The document is not one that the page shows: it has failed, as one that was not fetched.
                 Asked::Refused(code, message) => {
-                    let fatal = retire(session, Broken::Refused).is_err();
+                    let fatal = retire(session, Broken::Page(code)).is_err();
                     return Err(astray(code, &message, fatal));
                 }
                 Asked::Broke(who, broken) => return Err(lost(session, who, broken)),
@@ -987,7 +987,7 @@ fn loaded(session: &mut Session, wait: &[u8], deadline: u64) -> Result<(), Astra
     match ask(session, &load.bytes, 0, deadline) {
         Asked::Done(_) => Ok(()),
         Asked::Refused(code, message) => {
-            let fatal = retire(session, Broken::Refused).is_err();
+            let fatal = retire(session, Broken::Page(code)).is_err();
             Err(astray(code, &message, fatal))
         }
         Asked::Broke(who, broken) => Err(lost(session, who, broken)),
@@ -1251,7 +1251,7 @@ fn revisit(session: &mut Session, id: &[u8], method: Method) -> Handled {
         match ask(session, traverse, 0, deadline) {
             Asked::Done(_) => follow(session, deadline),
             Asked::Refused(code, message) => {
-                let fatal = retire(session, Broken::Refused).is_err();
+                let fatal = retire(session, Broken::Page(code)).is_err();
                 Err(astray(code, &message, fatal))
             }
             Asked::Broke(who, broken) => Err(lost(session, who, broken)),
@@ -1445,7 +1445,7 @@ fn page_answer(session: &mut Session, request: &Request, asked: Asked, acts: boo
         },
         Asked::Refused(code, message) => {
             // A page that a limit or a defect ended (§8.2), or that has a policy that is not enforced, answers nothing more.
-            let fatal = reply::ends_page(code, &message) && retire(session, Broken::Refused).is_err();
+            let fatal = reply::ends_page(code, &message) && retire(session, Broken::Page(code)).is_err();
             Handled { response: envelope::failure(Some(id), code, &message), close: false, fatal }
         }
         Asked::Broke(who, broken) => broke(session, id, who, broken),
@@ -1469,7 +1469,7 @@ fn page_command(session: &mut Session, request: &Request) -> Handled {
 }
 
 /// A wait of `time` milliseconds: its page may go to another document meanwhile, in which it goes on. Its end by its time leaves the
-/// page as it is, and a navigation on its way.
+/// page as it is, and a navigation on its way; also where the page is within a task then, and answers only after it.
 #[unconfined]
 fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled {
     let id = &request.id;
@@ -1500,7 +1500,8 @@ fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled 
         if session.next_generation != generation || !session.hub.is_asked(session.at.number) {
             asked = false;
         }
-        if !asked && !is_delivering(session) {
+        // A page that has not answered an earlier wait yet is asked once it has.
+        if !asked && session.hub.silence_ends(session.at.number).is_none() && !is_delivering(session) {
             if let Err((who, broken)) = session.hub.begin(session.at.number, &request::to_page(request, Some(os::remaining(ends) as u64)), 0) {
                 return broke(session, id, who, broken);
             }
@@ -1510,7 +1511,7 @@ fn wait_command(session: &mut Session, request: &Request, time: u64) -> Handled 
         let until = if asked { answer_by } else { ends };
         if os::remaining(until) == 0 {
             if asked {
-                return broke(session, id, Who::Worker(OWN), Broken::Timeout);
+                session.hub.let_go(session.at.number, ends);
             }
             return answer(envelope::failure(Some(id), Code::Timeout, b"the element did not come to the state in time"));
         }
@@ -1582,22 +1583,22 @@ fn go_along(session: &mut Session) -> Result<bool, Astray> {
     advance(session)
 }
 
-/// Takes what the page wrote to its console since it was asked last into the session's ring: whether the page is there still, or an error if
-/// it broke.
+/// Takes what the page wrote to its console since it was asked last into the session's ring: by what code the page says that it has ended,
+/// None if it is there still, or an error if it broke.
 #[unconfined]
-fn drain_console(session: &mut Session, deadline: u64) -> Result<bool, (Who, Broken)> {
+fn drain_console(session: &mut Session, deadline: u64) -> Result<Option<Code>, (Who, Broken)> {
     match session.at.document.as_ref().map(|document| document.generation) {
         Some(generation) => drain_page(session, generation, deadline),
-        None => Ok(true),
+        None => Ok(None),
     }
 }
 
 /// As `drain_console`, of the page of this generation, whose document may not be the session's yet.
 #[unconfined]
-fn drain_page(session: &mut Session, generation: u64, deadline: u64) -> Result<bool, (Who, Broken)> {
+fn drain_page(session: &mut Session, generation: u64, deadline: u64) -> Result<Option<Code>, (Who, Broken)> {
     let answered = match ask(session, request::CONSOLE, 0, deadline) {
         Asked::Done(answered) => answered,
-        Asked::Refused(code, message) => return Ok(!reply::ends_page(code, &message)),
+        Asked::Refused(code, message) => return Ok(if reply::ends_page(code, &message) { Some(code) } else { None }),
         Asked::Broke(who, broken) => return Err((who, broken)),
     };
     let Some(entries) = answered.reply.as_ref().and_then(|frame| frame.member("result")).and_then(reply::entries) else {
@@ -1606,7 +1607,7 @@ fn drain_page(session: &mut Session, generation: u64, deadline: u64) -> Result<b
     for (severity, message) in entries {
         session.console.push(generation, &severity, message);
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// The console's ring: the last entries of the session's documents.
@@ -1614,7 +1615,8 @@ fn drain_page(session: &mut Session, generation: u64, deadline: u64) -> Result<b
 fn console(session: &mut Session, id: &[u8]) -> Handled {
     let deadline = os::now_ms().saturating_add(session.timeout_ms as u64);
     let fatal = match drain_console(session, deadline) {
-        Ok(is_there) => !is_there && retire(session, Broken::Refused).is_err(),
+        Ok(Some(code)) => retire(session, Broken::Page(code)).is_err(),
+        Ok(None) => false,
         Err((who, broken)) => return broke(session, id, who, broken),
     };
     tell_notes(session);
