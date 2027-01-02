@@ -6,6 +6,7 @@ use flint_policy::{origin, url};
 use flint_wire::window::{ACTIVE_MS, Form, Goal, MAX_MESSAGES, MAX_PAGES, MAX_WAITING, Mate, Opening, Place, ToPage};
 use slither::Url;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::vec::Vec;
 
 /// A window is opened for what the user did alone. The page gate's supervisor has another line here, as its cases run where nothing blocks a window.
@@ -47,8 +48,21 @@ struct Post {
     origin: Vec<u8>,
     wanted: Option<Vec<u8>>,
     to: u64,
-    parts: Vec<u8>,
+    parts: Rc<Vec<u8>>,
     size: u64,
+    /// Where it is for a BroadcastChannel and not for a window.
+    channel: Option<Cast>,
+}
+
+/// What one page says to all others of its origin, as it waits for one of them.
+#[derive(Clone, Drop)]
+struct Cast {
+    /// The channel's name, which those that wait for the other readers have too.
+    name: Rc<Vec<u8>>,
+    /// The number of the message, which those have too.
+    share: u64,
+    /// The reader's document as it was sent: the next one has other channels.
+    reader: u64,
 }
 
 /// Where a page is to go for another.
@@ -128,6 +142,9 @@ pub struct Group {
     closing: Vec<u32>,
     tellings: Vec<Telling>,
     questions: Vec<Question>,
+    /// How many pages have not had each broadcast yet, by its number, and the next number.
+    shares: Vec<(u64, u32)>,
+    next_share: u64,
 }
 
 /// A form that goes to `page` was redirected, and the page that sent it is asked of that.
@@ -148,7 +165,7 @@ impl Group {
     pub fn new() -> Group {
         let mut members: Vec<Member> = Vec::new();
         members.push(Member::new(OWN, OWN));
-        Group { members, next: OWN + 1, closing: Vec::new(), tellings: Vec::new(), questions: Vec::new() }
+        Group { members, next: OWN + 1, closing: Vec::new(), tellings: Vec::new(), questions: Vec::new(), shares: Vec::new(), next_share: 0 }
     }
 
     fn get(&self, number: u32) -> Option<&Member> {
@@ -517,7 +534,7 @@ impl Group {
             Some(origin) if !opaque => origin,
             _ => b"null".to_vec(),
         };
-        let post = Post { from: Place { page: by, window: from }, generation, origin, wanted, to: to.window, parts, size };
+        let post = Post { from: Place { page: by, window: from }, generation, origin, wanted, to: to.window, parts: Rc::new(parts), size, channel: None };
         match self.get_mut(to.page) {
             // In an empty window nobody listens.
             Some(reader) if reaches && reader.document.is_some() => {
@@ -529,8 +546,56 @@ impl Group {
         true
     }
 
+    /// A page's document says something to all others of its origin, those that do not know it too: false if it has sent more than may wait.
+    pub fn broadcast(&mut self, by: u32, name: Vec<u8>, parts: Vec<u8>, size: u64) -> bool {
+        let Some(sender) = self.get_mut(by) else { return true };
+        if sender.sent >= MAX_MESSAGES || sender.bytes.saturating_add(size) > MAX_WAITING {
+            return false;
+        }
+        let Some((generation, url)) = sender.document.clone() else { return true };
+        sender.sent = sender.sent.saturating_add(1);
+        sender.bytes = sender.bytes.saturating_add(size);
+        let origin = url::origin(&url);
+        let mut readers: Vec<(u32, u64)> = Vec::new();
+        for member in &self.members {
+            let Some((reader, _)) = &member.document else { continue };
+            if member.number != by && origin.is_some() && member.origin() == origin {
+                readers.push((member.number, *reader));
+            }
+        }
+        let share = self.next_share;
+        self.next_share = self.next_share.saturating_add(1);
+        // One that nobody hears is done with at once.
+        self.shares.push((share, readers.len().max(1) as u32));
+        let (origin, name, parts) = (origin.unwrap_or(Vec::new()), Rc::new(name), Rc::new(parts));
+        let post = |reader: u64| Post {
+            from: Place { page: by, window: 0 }, generation, origin: origin.clone(), wanted: Some(origin.clone()), to: 0, parts: parts.clone(), size,
+            channel: Some(Cast { name: name.clone(), share, reader }),
+        };
+        if readers.len() == 0 {
+            self.give_back(&post(0));
+            return true;
+        }
+        for (number, document) in readers {
+            if let Some(reader) = self.get_mut(number) {
+                reader.inbox.push_back(post(document));
+                self.pump(number);
+            }
+        }
+        true
+    }
+
     /// Tells the page that sent a message that it waits no more, if its document is there still.
     fn give_back(&mut self, post: &Post) {
+        if let Some(Cast { share, .. }) = &post.channel {
+            let Some(at) = self.shares.iter().position(|known| known.0 == *share) else { return };
+            let Some(rest) = self.shares.get_mut(at) else { return };
+            rest.1 = rest.1.saturating_sub(1);
+            if rest.1 > 0 {
+                return;
+            }
+            self.shares.retain(|known| known.0 != *share);
+        }
         let Some(sender) = self.get_mut(post.from.page) else { return };
         if sender.document.as_ref().map_or(true, |(generation, _)| *generation != post.generation) {
             return;
@@ -550,12 +615,21 @@ impl Group {
             }
             let Some(post) = reader.inbox.pop_front() else { return };
             // Whom it is for is asked now: the page may be another since.
-            let is_for = post.wanted.is_none() || post.wanted == reader.origin();
+            let is_there = match (&post.channel, &reader.document) {
+                (Some(cast), Some((document, _))) => cast.reader == *document,
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+            let is_for = is_there && (post.wanted.is_none() || post.wanted == reader.origin());
             reader.busy = is_for;
             self.give_back(&post);
             if is_for {
-                let Post { from, generation: _, origin, wanted, to, parts, size: _ } = post;
-                self.tellings.push((number, ToPage::Message { from, to, origin, wanted, parts }));
+                let Post { from, generation: _, origin, wanted, to, parts, size: _, channel } = post;
+                let parts = parts.as_ref().clone();
+                self.tellings.push((number, match channel {
+                    Some(Cast { name, .. }) => ToPage::Broadcast { origin, name: name.as_ref().clone(), parts },
+                    None => ToPage::Message { from, to, origin, wanted, parts },
+                }));
             }
         }
     }
@@ -604,6 +678,40 @@ mod tests {
 
     fn place(page: u32) -> Place {
         Place { page, window: 0 }
+    }
+
+    #[test]
+    #[partial]
+    fn what_is_said_to_an_origin_goes_to_each_of_its_pages_and_counts_once() {
+        let mut group = two();
+        group.touch(0, 3000);
+        assert!(group.open(0, &opening(b"", false), true, 3000) == Opened::New(2));
+        let say = |group: &mut Group, size: u64| group.broadcast(0, b"bg==".to_vec(), b"AAEC".to_vec(), size);
+        // Nobody else is of the origin: it is done with at once.
+        assert!(say(&mut group, 3) && matches!(group.take_tellings(&[]).as_slice(), [(0, ToPage::Taken { messages: 1, bytes: 3 })]));
+        group.enter(1, 3, &at("https://app.example/one"));
+        group.enter(2, 1, &at("https://app.example/two"));
+        group.take_tellings(&[]);
+        assert!(say(&mut group, 3));
+        let told = group.take_tellings(&[]);
+        assert!(told.iter().filter(|(number, told)| (*number == 1 || *number == 2) && matches!(told, ToPage::Broadcast { origin, .. } if origin == b"https://app.example")).count() == 2);
+        assert!(told.iter().filter(|(number, told)| *number == 0 && matches!(told, ToPage::Taken { messages: 1, bytes: 3 })).count() == 1 && told.len() == 3);
+        // One has done with it and the other not: the next counts until that one was given it too.
+        assert!(say(&mut group, 5) && group.heard(1));
+        assert!(matches!(group.take_tellings(&[]).as_slice(), [(1, ToPage::Broadcast { .. })]));
+        // Another document of the page has other channels.
+        group.enter(2, 2, &at("https://app.example/three"));
+        assert!(group.heard(2));
+        let told = group.take_tellings(&[]);
+        assert!(told.iter().all(|(_, told)| !matches!(told, ToPage::Broadcast { .. })) && told.iter().any(|(number, told)| *number == 0 && matches!(told, ToPage::Taken { messages: 1, bytes: 5 })));
+        // No more than may wait, and what waits for one that ends is given back.
+        for _ in 0..MAX_MESSAGES {
+            assert!(say(&mut group, 1));
+        }
+        assert!(!say(&mut group, 1));
+        group.remove(1);
+        group.remove(2);
+        assert!(say(&mut group, 1));
     }
 
     #[test]
