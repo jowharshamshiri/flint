@@ -59,9 +59,9 @@ class Launcher:
             os.set_blocking(pipe, False)
         self.private = tempfile.mkdtemp(dir=os.path.dirname(config))
         (stdin, self.to), (self.of, stdout), (self.told, stderr), (replies, self.replies), (self.requests, requests) = (os.pipe() for _ in range(5))
-        bundle = os.open(os.path.join(folder, "resources/ca-bundle.pem"), os.O_RDONLY)
+        bundle, self.languages, languages = (os.open(os.path.join(folder, "resources", name), os.O_RDONLY) for name in ("ca-bundle.pem", "intl.dat", "intl.dat"))
         self.supervisor = start([os.path.join(folder, "flint_supervisor"), "run", "--config", config],
-                                [stdin, stdout, stderr, replies, requests, os.open(self.private, os.O_RDONLY | os.O_DIRECTORY), bundle, *ours])
+                                [stdin, stdout, stderr, replies, requests, os.open(self.private, os.O_RDONLY | os.O_DIRECTORY), bundle, *ours, languages])
         for descriptor in (stdin, stdout, stderr, replies, requests):
             os.close(descriptor)
         self.out = os.fdopen(self.of, "r")
@@ -83,7 +83,7 @@ class Launcher:
             # Opened both ways, so that neither waits for the supervisor.
             descriptors = [os.open(end, os.O_RDWR) for end in ends] + [os.open(os.devnull, os.O_WRONLY)]
             role = payload["role"]
-            own = self.theirs[self.workers % SETS][: LINES - 1] if role == "worker" else []
+            own = [*self.theirs[self.workers % SETS][: LINES - 1], self.languages] if role == "worker" else []
             arguments = [os.path.join(self.folder, "flint_" + role)] + ([os.path.join(self.folder, "resources/fonts")] if role == "codec" else [])
             self.children[generation] = start(arguments, descriptors + own)
             for descriptor in descriptors:
