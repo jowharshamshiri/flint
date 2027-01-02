@@ -36,6 +36,7 @@ A JSON file of at most 64 KiB. A member that is not listed here is refused.
 | `viewport` | `{"width","height"}` in CSS pixels, at most 1920 by 1080 | 1280 by 720 |
 | `timeoutMs` | How long a command may take, 100 to 60000 | 30000 |
 | `maxParallelRequests` | How many requests the page may have open at once, 1 to 8 | 8 |
+| `limits` | An object that raises some of the [limits](#limits) for the whole session: `memoryMiB`, 512 to 2048. Each is an integer, and may be left out | the limits as they are there |
 | `events` | Whether flint writes [events](#events) unasked, `true` or `false` | `false` |
 | `caBundle` | A PEM file of the certificate authorities to trust in place of the packaged ones, at most 4 MiB. A relative path starts at the configuration's folder | the packaged public authorities |
 | `timeZone` | The time zone of the page's `Date`: a name of the IANA Time Zone Database, such as `Europe/Berlin`, in any case of letters. flint does not read the computer's | `UTC` |
@@ -267,7 +268,7 @@ script null, the console says why, and a link goes to its own page.
 - Each origin that such a page goes to has to be in `allowOrigins`, as for the session's own.
 - The commands are the session's own page's. An opened page is its user's, and your program sees of it what [events](#events) tell: its address and
   its opener.
-- The pages share the session's 512 MiB. Where they run out the largest opened page ends first, and the host is told by `page`'s `failed`.
+- The pages share the session's memory, 512 MiB or what `limits` says. Where they run out the largest opened page ends first, and the host is told by `page`'s `failed`.
 - `handOver` is of the session's own page alone.
 
 ## The view
@@ -384,7 +385,7 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 
 | Limit | Value | Past it |
 |---|---|---|
-| Memory of all the session's processes | 512 MiB | Ends the page |
+| Memory of all the session's processes | 512 MiB, or `memoryMiB` of `limits` | Ends the page |
 | DOM nodes of a document | 100,000 | Ends the page |
 | DOM depth | 256 | Ends the page |
 | Elements that markup has open at once, those within `template` elements counted together | 512 | Ends the page |

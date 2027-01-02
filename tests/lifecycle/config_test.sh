@@ -100,6 +100,19 @@ refused parallel_0 maxParallelRequests "{\"version\":1,$ok_origins,\"maxParallel
 refused parallel_9 maxParallelRequests "{\"version\":1,$ok_origins,\"maxParallelRequests\":9}"
 refused parallel_exponent maxParallelRequests "{\"version\":1,$ok_origins,\"maxParallelRequests\":8e0}"
 
+# limits: each member from its default to its bound
+refused limits_not_object limits "{\"version\":1,$ok_origins,\"limits\":512}"
+refused limits_unknown limits.memory "{\"version\":1,$ok_origins,\"limits\":{\"memory\":1024}}"
+limited='memoryMiB:512:2048'
+for member in $limited; do
+  IFS=: read -r name least most <<< "$member"
+  n=0
+  for value in $((least - 1)) $((most + 1)) "\"$least\"" 1.5 "$least.0" null; do
+    n=$((n + 1))
+    refused "limits_${name}_$n" "limits.$name" "{\"version\":1,$ok_origins,\"limits\":{\"$name\":$value}}"
+  done
+done
+
 # caBundle
 refused ca_empty caBundle "{\"version\":1,$ok_origins,\"caBundle\":\"\"}"
 refused ca_not_string caBundle "{\"version\":1,$ok_origins,\"caBundle\":true}"

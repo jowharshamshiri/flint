@@ -39,10 +39,10 @@ use std::collections::VecDeque;
 use std::vec::Vec;
 use flint_transport::exchange;
 use flint_transport::route;
-use flint_wire::config::{self, Config, Viewport};
+use flint_wire::config::{self, Config, Limits, Viewport};
 use flint_wire::envelope::{self, Lines, Method, Recent, Request};
 use flint_wire::errors::{Code, Diagnostic};
-use flint_wire::ipc::Violation;
+use flint_wire::ipc::{Control, Violation};
 use flint_wire::text::Text;
 use flint_wire::window::{self, Form};
 
@@ -282,7 +282,7 @@ fn retire(session: &mut Session, broken: Broken) -> Result<Ended, Broken> {
     message.raw(if starved { b"the session's memory is used up" } else { broken.message() });
     if starved {
         let generation = session.next_generation.saturating_sub(1);
-        session.console.push(generation, b"error", STARVED.to_vec());
+        session.console.push(generation, b"error", starved_words(session.hub.limits));
     }
     os::line(os::STDERR, &envelope::diagnostic(Diagnostic::ChildTerminated, b"", &message.bytes));
     ended
@@ -355,16 +355,22 @@ fn answer(response: Vec<u8>) -> Handled {
 }
 
 /// What a page that the launcher ended for the session's memory is told as.
-const STARVED: &'static [u8] = b"the page was ended: the session has used up its 512 MiB of memory";
+fn starved_words(limits: Limits) -> Vec<u8> {
+    let mut words = Text::new();
+    words.raw(b"the page was ended: the session has used up its ");
+    words.number(limits.memory_mib as u64);
+    words.raw(b" MiB of memory");
+    words.bytes
+}
 
 /// What a process that broke is told as; `starved` says that the session ran out of memory (docs/specification.md §11).
-fn broken_code(hub: &Hub, who: Who, broken: Broken, starved: bool) -> (Code, &'static [u8]) {
-    match (who, broken) {
+fn broken_code(hub: &Hub, who: Who, broken: Broken, starved: bool) -> (Code, Vec<u8>) {
+    let (code, message): (Code, &'static [u8]) = match (who, broken) {
         (Who::Network, _) if hub.is_unstarted() => (Code::ProcessCrash, b"the network helper broke and could not be started again"),
         // The command's time was over before the helper was ended for it: that no other is there yet is no news of the command's.
         (Who::Network, Broken::Timeout) => (Code::Timeout, b"the network helper missed the deadline and was ended"),
         (Who::Network, _) if !hub.has_network() => (Code::ProcessCrash, b"the network helper broke, and no other started in time"),
-        (Who::Worker(_) | Who::Codec(_), Broken::Ended) if starved => (Code::ResourceLimit, STARVED),
+        (Who::Worker(_) | Who::Codec(_), Broken::Ended) if starved => return (Code::ResourceLimit, starved_words(hub.limits)),
         (Who::Worker(_), Broken::Timeout) => (Code::Timeout, b"the page worker missed the deadline and was ended"),
         (Who::Worker(_), Broken::Violation(_)) => (Code::ProcessCrash, b"the page worker broke the internal protocol and was ended"),
         (Who::Worker(_), _) => (Code::ProcessCrash, b"the page worker crashed"),
@@ -373,7 +379,8 @@ fn broken_code(hub: &Hub, who: Who, broken: Broken, starved: bool) -> (Code, &'s
             (Code::ProcessCrash, b"the network helper broke the internal protocol and was started again")
         }
         (Who::Network, _) => (Code::ProcessCrash, b"the network helper crashed and was started again"),
-    }
+    };
+    (code, message.to_vec())
 }
 
 /// How a navigation moves through history once its document is committed.
@@ -579,7 +586,7 @@ fn lost(session: &mut Session, who: Who, broken: Broken) -> Astray {
     let ended = retire(session, broken);
     let (code, message) = broken_code(&session.hub, who, broken, ended == Ok(Ended::Memory));
     let fatal = ended.is_err();
-    astray(code, message, fatal)
+    astray(code, &message, fatal)
 }
 
 /// A navigation came to nothing: what of the session is left.
@@ -600,7 +607,7 @@ fn failed(session: &mut Session, failure: Failure) -> Astray {
             }
             let fatal = session.hub.is_unstarted() || ended.is_err();
             let (code, message) = broken_code(&session.hub, Who::Network, broken, false);
-            astray(code, message, fatal)
+            astray(code, &message, fatal)
         }
     }
 }
@@ -841,7 +848,7 @@ fn deliver(session: &mut Session, fetched: Fetched, step: Move, target: Option<u
     if let Err(broken) = session.hub.start_worker(session.at.number, generation, Some(fetched.url.clone())) {
         session.at.state = State::Failed;
         let (code, message) = broken_code(&session.hub, Who::Worker(session.at.number), broken, false);
-        return Err(astray(code, message, broken.is_fatal()));
+        return Err(astray(code, &message, broken.is_fatal()));
     }
     let count = session.at.history.entries.len();
     let at = target.unwrap_or(session.at.history.index);
@@ -1766,12 +1773,16 @@ fn start(config: Config, ca_bundle: Vec<u8>, locality: Locality, views: bool) ->
     for origin in config.allow_origins.as_slice() {
         allowed.push(origin.text.clone());
     }
+    // Before anything is started: no process has run for a page under another limit.
+    if let Err(broken) = launcher.control(IDLE_GENERATION, Control::Memory(config.limits.memory_mib)) {
+        return Err(fail(EXIT_STARTUP, Diagnostic::Startup, b"", broken.message()));
+    }
     let deadline = os::now_ms().saturating_add(hub::START_MS);
     let network = match hub::start_network(&mut launcher, ca_bundle.as_slice(), deadline) {
         Ok(network) => network,
         Err(broken) => return Err(fail(EXIT_STARTUP, Diagnostic::Sandbox, b"", broken.message())),
     };
-    let mut hub = Hub::new(launcher, Broker::new(allowed, locality.locale), network, ca_bundle, config.max_parallel_requests as usize, if views { Some(View::new()) } else { None }, Events::new(config.events));
+    let mut hub = Hub::new(launcher, Broker::new(allowed, locality.locale), network, ca_bundle, config.max_parallel_requests as usize, config.limits, if views { Some(View::new()) } else { None }, Events::new(config.events));
     if let Err(broken) = hub.start_worker(OWN, IDLE_GENERATION, None) {
         let _ = hub.stop();
         return Err(fail(EXIT_STARTUP, Diagnostic::Sandbox, b"", broken.message()));

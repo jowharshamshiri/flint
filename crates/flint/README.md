@@ -38,7 +38,7 @@ flint --self-test
 - An x86-64 processor with AVX2, and Linux 6.8 or later.
 - [rack](https://rattlerack.com/install) 0.458 or later.
 - For the build, about ten minutes on 4 processors, 11 GiB of free memory, 5 GB of disk and 1.6 GB of downloads, beside rack's own toolchain.
-- 512 MiB of memory for each session.
+- 512 MiB of memory for each session, or what its configuration's `limits` says.
 
 Its build uses some tools, and names those that are missing. On Ubuntu 24.04 this installs them:
 
