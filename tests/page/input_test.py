@@ -125,9 +125,15 @@ def clicks(page):
     page.run("() => { for (const t of ['pointerdown', 'pointerup', 'mousedown', 'mouseup']) addEventListener(t, () => seen.push(t)); $('b').focus(); }")
     flint.ask("key", key="Enter")
     page.same("() => seen.splice(0)", [["b", "", False, True, 0, True]], "Enter on a button is a click that no pointer made, alone")
-    page.run("() => { seen.length = 0; for (const t of ['mousedown', 'dblclick']) $('l').addEventListener(t, e => seen.push([t, e.detail, e.constructor.name])); }")
-    time.sleep(0.6)
-    page.click("#l"), page.click("#l")
+    page.run("() => { for (const t of ['mousedown', 'dblclick']) $('l').addEventListener(t, e => seen.push([t, e.detail, e.constructor.name])); }")
+    # A second click that comes after half a second is none of a double one, and where much else runs it may: such a pair says nothing.
+    for _ in range(20):
+        time.sleep(0.6)
+        page.run("() => { seen.length = 0; }")
+        began = time.monotonic()
+        page.click("#l"), page.click("#l")
+        if time.monotonic() - began < 0.5:
+            break
     page.same("() => seen.filter(s => s.length === 3)", [["mousedown", 1, "MouseEvent"], ["mousedown", 2, "MouseEvent"], ["dblclick", 2, "MouseEvent"]], "two clicks in a row are a double one")
     time.sleep(0.6)
     page.run("() => { seen.length = 0; }")
