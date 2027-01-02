@@ -538,7 +538,7 @@ def escaping(runner, server):
         check(any(message in text for text in errors), f"the console has {message!r}", errors)
         check(any(message in text for text in said["errors"]), f"the page hears {message!r}", said["errors"])
     check(any("SyntaxError" in text for text in errors), "the console has the script that does not parse", errors)
-    check(any("limit of steps" in text for text in errors), "the console has the script that never ends", errors)
+    check(any("ran past the 10000000 steps" in text for text in errors), "the console has the script that never ends", errors)
     check(said.get("after") and said.get("after_the_loop"), "the scripts after each of them run", said)
     check(said.get("deep") == "RangeError", "a recursion that never ends is a RangeError", said.get("deep"))
     for key in ("file", "elsewhere", "private"):

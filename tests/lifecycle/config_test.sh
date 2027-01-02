@@ -103,7 +103,7 @@ refused parallel_exponent maxParallelRequests "{\"version\":1,$ok_origins,\"maxP
 # limits: each member from its default to its bound
 refused limits_not_object limits "{\"version\":1,$ok_origins,\"limits\":512}"
 refused limits_unknown limits.memory "{\"version\":1,$ok_origins,\"limits\":{\"memory\":1024}}"
-limited='memoryMiB:512:2048'
+limited='memoryMiB:512:2048 heapMiB:128:512 scriptMiB:16:64 decodedMiB:64:256 timers:256:4096 taskSteps:10000000:100000000 requests:512:4096 styleSheets:100:1000'
 for member in $limited; do
   IFS=: read -r name least most <<< "$member"
   n=0
@@ -164,4 +164,9 @@ accepted specification_example '{
   "locale": "en-US"
 }' '{"width":1280,"height":720}'
 accepted bounds '{"version":1,"allowOrigins":["http://127.0.0.1:8080","https://[::1]:8443","http://[::1]","https://xn--bcher-kva.example","https://10.1.2.3:1"],"viewport":{"width":1920,"height":1080},"timeoutMs":100,"maxParallelRequests":1}' '{"width":1920,"height":1080}'
+for side in 2 3; do
+  all=$(for member in $limited; do printf '"%s":%s,' "$(cut -d: -f1 <<< "$member")" "$(cut -d: -f$side <<< "$member")"; done)
+  accepted "limits_all_at_$side" "{\"version\":1,$ok_origins,\"limits\":{${all%,}}}" '{"width":1280,"height":720}'
+done
+accepted limits_none "{\"version\":1,$ok_origins,\"limits\":{}}" '{"width":1280,"height":720}'
 accepted smallest_viewport "{\"version\":1,$ok_origins,\"viewport\":{\"width\":1,\"height\":1},\"timeoutMs\":60000}" '{"width":1,"height":1}'
