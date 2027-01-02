@@ -327,7 +327,9 @@ The supervisor sends a viewport command when a worker starts, so the worker know
 event loop runs between requests and while one waits.
 
 The page works on a copy of its origin's storage and its host's cookies, and the worker tells each write of its scripts in a
-`storageWrite` frame before it answers the request that made them write. The supervisor applies it to the document's own origin,
+`storageWrite` frame on its line to the network (descriptor 3): at the end of a task, and in the middle of one before it asks there for a fetch, a window or a
+dialog, so that a request has the cookie that script set just before it. The supervisor always reads that line, also while the network helper is slow to read,
+and reads it before it acts on what came on the worker's standard output: an answer, a message or a navigation has the writes before it. The supervisor applies each to the document's own origin,
 so a later document, a request and `exportState` have it. An HttpOnly cookie is in the copy without its value.
 
 What the page tells of its history and of its end, or asks of the session, are `request` frames of the worker's, which have no reply and also come
@@ -764,7 +766,7 @@ activations that are left (`proofs/Invariants/Window.antt`).
 | `sources` | `Written {url, line, column, muted}`, `Shown`, `Sources`, `here(agent)`, `of_error`, `refused`: where the page's scripts were written, which reports and violations show |
 | `srcset` | `parse(units) -> Vec<Candidate>`, `source_size`, `select -> Chosen`, `is_supported_type`: which image an `img` element shows (HTML §4.8.4.3) |
 | `sri` | `parse_metadata(units) -> tinseal::Integrity`, `matches(bytes, metadata) -> bool`, `may_consume(consumer, existing) -> bool`: Subresource Integrity's checks (§3.3), by the can tinseal; `Policy`: the `Integrity-Policy` header (§3.10) |
-| `storage` | `area(agent, Area)`, `member`, `set`, `cookie(agent, document, new, budget)`, and `shared(agent, Shared)`, what other pages changed, under what this one did since (`Lately`): localStorage, sessionStorage and document.cookie, over the page's `storage` and `jar`, `flint_session`'s own (HTML §12.2, §3.1.4) |
+| `storage` | `area(agent, Area)`, `member`, `set`, `cookie(agent, document, new, budget)`, and `shared(agent, Shared)`, what other pages changed, under what this one did since (`Lately`), `tell_writes(host) -> bool`, which tells the session what the page wrote: localStorage, sessionStorage and document.cookie, over the page's `storage` and `jar`, `flint_session`'s own (HTML §12.2, §3.1.4) |
 | `text` | `utf8(units)`, `units(bytes)`: UTF-16 strings and UTF-8; `whole(units)`, `units_of_whole(bytes)`: a string and the bytes that keep it whole, its lone surrogates too |
 | `things` | `Things`, `Thing`, `make`, `new_headers`, `byte_string`, `member`, `next`: URL, URLSearchParams, TextEncoder, TextDecoder and Headers as scripts see them, with their iterators |
 | `traversal` | `Traversers`, `create`, `member`: NodeIterator and TreeWalker, whose filters are script (DOM §6) |

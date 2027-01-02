@@ -57,6 +57,9 @@ PAGES = {
         // What a task writes behind a message may be there with it.
         await new Promise(r => setTimeout(r, 100)); localStorage.clear(); localStorage.clear(); document.cookie = 'session=; Path=/; Max-Age=0'; close(); };</script>""",
     ("app", "/sets"): "x",
+    ("app", "/speaks"): STYLE + """<title>Speaks</title><button>x</button><script>let n = 0; document.querySelector('button').onclick = () => { setTimeout(() => {
+        n++; localStorage.before = n; document.cookie = 'before=' + n; opener.postMessage(n, '*'); }, 500); };</script>""",
+    ("app", "/asks"): STYLE + "<title>Asks</title><button>x</button><script>document.querySelector('button').onclick = () => { localStorage.wrote = 1; document.cookie = 'wrote=1'; alert('read'); localStorage.after = 1; };</script>",
     ("app", "/room"): STYLE + "<title>Room</title><button>x</button><script>window.write = (k, n) => { try { localStorage.setItem(k, 'x'.repeat(n)); return true; } catch (e) { return e.name; } }; onmessage = e => { const [k, n] = e.data; e.source.postMessage([write(k, n), localStorage.length], '*'); }</script>",
     ("app", "/frame"): STYLE + """<title>Frame</title><style>iframe{display:block;border:0;width:200px;height:120px}</style><script>
         const f = document.createElement('iframe'); f.sandbox = 'allow-same-origin allow-scripts ' + decodeURIComponent(location.search.slice(1));
@@ -580,6 +583,39 @@ def shares(host, app, service):
         const mine = write('a', 3e6), theirs = await say(['b', 3e6]); const length = localStorage.length, both = []; for (let i = 0; i < 50; i++) { both.push(await say(['c', i % 2])); await new Promise(r => setTimeout(r, 5)); }
         return [mine, theirs[0], localStorage.getItem('a')?.length, localStorage.getItem('b')?.length, localStorage.length, both.at(-1)[1]]; }""")
     check(got and got[0] is True and got[4] == got[5] and (got[2], got[3]) in ((3000000, None), (None, 3000000)), "where the session has no room the copies agree again", got)
+
+    # A task stands while its user reads a dialog: what it wrote before that the other page has meanwhile.
+    host.ask("navigate", url=app + "/room")
+    host.at(0, "Room")
+    count = len(host.told("opens"))
+    host.run("() => { localStorage.clear(); document.querySelector('button').onclick = () => { open('/asks'); }; }")
+    host.click(0, 20, 20)
+    page = host.until(lambda: host.newest() if len(host.told("opens")) > count else None)
+    host.at(page, "Asks")
+    host.show(page, dialogs=True)
+    host.click(page, 20, 20)
+    asked = host.until(lambda: [value for value in host.told("dialog") if value["open"]])
+    got = host.until(lambda: host.run("() => [localStorage.wrote, document.cookie.includes('wrote=1'), localStorage.after]") == ["1", True, None], 5)
+    check(asked and got, "what a page wrote before its dialog the other has while that is open", (asked, host.run("() => [localStorage.wrote, document.cookie, localStorage.after]")))
+
+    # What a page wrote before it spoke is heard first, where the session finds both at once: it stands still meanwhile.
+    host.ask("navigate", url=app + "/room")
+    host.at(0, "Room")
+    count = len(host.told("opens"))
+    host.run("() => { localStorage.clear(); window.heard = []; onmessage = e => heard.push([e.data, localStorage.before, document.cookie.includes('before=' + e.data)]); document.querySelector('button').onclick = () => { open('/speaks'); }; }")
+    host.click(0, 20, 20)
+    page = host.until(lambda: host.newest() if len(host.told("opens")) > count else None)
+    host.at(page, "Speaks")
+    (session,) = [pid for pid, name in host.processes() if name == "flint_superviso"]
+    for _ in range(5):
+        host.click(page, 20, 20)
+        host.until(lambda: False, 0.2)
+        os.kill(session, signal.SIGSTOP)
+        time.sleep(0.6)
+        os.kill(session, signal.SIGCONT)
+        host.until(lambda: False, 0.1)
+    got = host.until(lambda: host.run("() => heard.length === 5 ? heard : null"))
+    check(got == [[i, str(i), True] for i in range(1, 6)], "a page hears what another wrote before its word, where both come at once", got or host.run("() => heard"))
 
 
 def busy(host, app, service):

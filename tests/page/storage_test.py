@@ -6,9 +6,12 @@ Storage and cookies that scripts write outlive their document, stay within their
 importState unchanged, lone surrogates too. The pages are served by this driver on two loopback ports: two origins of one host.
 """
 
+import fcntl
 import http.server
 import json
 import os
+import signal
+import stat
 import sys
 import tempfile
 import threading
@@ -32,6 +35,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Set-Cookie", "late=3; Path=/")
         self.end_headers()
         self.wfile.write(b"<!doctype html><title>page</title>")
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.do_GET()
 
     def log_message(self, *args):
         pass
@@ -78,6 +85,117 @@ def storage(flint, one, two):
     flint.ask("navigate", url=one + "/again")
     check(run(read) == before, "and come back whole in the next document")
     return snapshot, before, read
+
+
+def processes(pid):
+    """A process and those that it started, by their ids, each with its name."""
+    out = {}
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            try:
+                with open(f"/proc/{entry}/stat") as file:
+                    text = file.read()
+            except OSError:
+                continue
+            out[int(entry)] = (text[text.index("(") + 1:text.rindex(")")], int(text[text.rindex(")") + 2:].split()[1]))
+    found = {pid}
+    while more := {child for child, (_, parent) in out.items() if parent in found} - found:
+        found |= more
+    return {child: out[child][0] for child in found}
+
+
+def beside_a_slow_network(launcher, origins, folder, one):
+    """A page writes, and answers, while the network helper reads nothing of what it was given."""
+    flint = Flint(launcher, origins, folder)
+    flint.ask("navigate", url=one + "/")
+    ours = processes(flint.process.pid)
+    # One read of the supervisor's takes all that a page's line holds (child.rt, LINE_BYTES): what was written there before an answer is heard before it.
+    sizes = set()
+    for descriptor in os.listdir(f"/proc/{flint.process.pid}/fd"):
+        path = f"/proc/{flint.process.pid}/fd/{descriptor}"
+        if int(descriptor) >= 7 and stat.S_ISFIFO(os.stat(path).st_mode):
+            held = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            sizes.add(fcntl.fcntl(held, fcntl.F_GETPIPE_SZ))
+            os.close(held)
+    check(sizes and max(sizes) == 65536, "a page's line holds what one read takes", sizes)
+    helpers = [pid for pid, name in ours.items() if name == "flint_network"]
+    for pid in helpers:
+        os.kill(pid, signal.SIGSTOP)
+    began = time.monotonic()
+    answer = flint.ask("evaluate", source="() => { for (let i = 0; i < 3; i++) fetch('/slow?' + i, { method: 'POST', body: 'x'.repeat(4000000) }).then(r => { window.came = (window.came ?? 0) + 1; }); return 1; }")
+    kept = []
+    for i in range(20):
+        flint.ask("evaluate", source="i => { localStorage.k = 'v'.repeat(300000) + i; document.cookie = 'slow=' + i; }", args=[i])
+        kept.append(flint.ask("evaluate", source="() => [localStorage.k.length, document.cookie]"))
+    took = time.monotonic() - began
+    snapshot = flint.ask("exportState")["snapshot"]
+    check(len(helpers) == 1 and answer == {"value": 1} and kept[-1] == {"value": [300002, "slow=19"]} and took < 5 and snapshot["origins"][0]["localStorage"][0][1].endswith("v19"),
+          f"a page writes and answers while the network helper reads nothing ({took:.2f} s)", (helpers, answer, kept[-1]))
+    for pid in helpers:
+        os.kill(pid, signal.SIGCONT)
+    came = flint.ask("evaluate", source="async () => { while ((window.came ?? 0) < 3) await new Promise(r => setTimeout(r, 20)); return came; }")
+    check(came == {"value": 3}, "and its requests go once it reads", came)
+    check(flint.close() == 0, "close ends flint with 0")
+
+
+def order(launcher, origins, folder, one):
+    """A request has what script wrote before it, in the same task."""
+    flint = Flint(launcher, origins, folder)
+
+    def run(source, *args):
+        answer = flint.ask("evaluate", source=source, args=list(args))
+        return answer["value"] if isinstance(answer, dict) else answer
+
+    def came(path, seconds=10):
+        ends = time.monotonic() + seconds
+        while time.monotonic() < ends and not any(asked == path for asked, _ in SENT):
+            run("() => new Promise(r => setTimeout(r, 5))")
+        return [cookie for asked, cookie in SENT if asked == path]
+
+    flint.ask("navigate", url=one + "/")
+    ways = {"fetch": "fetch(path)", "a synchronous XMLHttpRequest": "{ const x = new XMLHttpRequest(); x.open('GET', path, false); x.send(); }", "an asynchronous xhr": "{ const x = new XMLHttpRequest(); x.open('GET', path); x.send(); }", "a picture": "{ new Image().src = path; }",
+            "a script": "{ const s = document.createElement('script'); s.src = path; document.head.append(s); }", "a frame": "{ const f = document.createElement('iframe'); f.src = path; document.documentElement.append(f); }",
+            "a form in a frame's document": "{ const f = document.createElement('iframe'); document.documentElement.append(f); const form = f.contentDocument.createElement('form'); form.method = 'post'; form.action = path; f.contentDocument.body.append(form); form.submit(); }",
+            "a navigation": "{ location = path; }"}
+    for what, how in ways.items():
+        missed = []
+        for i in range(20):
+            path = f"/way?{what.split()[-1]}{i}"
+            run("path => { document.cookie = 'token=' + path.slice(5); " + how + " }", path)
+            if came(path) != ["token=" + path[5:]]:
+                missed.append((path, came(path, 0)))
+        check(not missed, f"{what} has the cookie that script set just before it", missed[:2])
+
+    flint.ask("navigate", url=one + "/much")
+    # The worker waits for an answer in the middle of its task, with more before it than the pipe to the session has room for.
+    for size, count in ((40_000, 1), (48_000, 1), (49_152, 1), (65_536, 1), (200_000, 1), (2_500_000, 1), (10, 20_000)):
+        path = f"/much?{size}x{count}"
+        began = time.monotonic()
+        got = run("""(size, count, path) => { localStorage.clear(); const v = 'v'.repeat(size); for (let i = 0; i < count; i++) localStorage['k' + i] = v; document.cookie = 'token=' + path.slice(6);
+            const x = new XMLHttpRequest(); x.open('GET', path, false); x.send(); return [x.status, localStorage.length]; }""", size, count, path)
+        took = time.monotonic() - began
+        check(got == [200, count] and came(path) == ["token=" + path[6:]] and took < 10, f"{count} writes of {size} bytes before a request that is waited for ({took:.2f} s)", (got, came(path, 0)))
+    kept = flint.ask("exportState")["snapshot"]["origins"][0]["localStorage"]
+    check(len(kept) == 20_000, "and the session has them all", len(kept))
+
+    flint.ask("navigate", url=one + "/late")
+    # Whichever of script and a response set a cookie last has set it.
+    read = "const read = async path => { await fetch(path); return document.cookie.split('; ').filter(c => c.startsWith('late')).join(); };"
+    got = run("async () => { " + read + " document.cookie = 'late=script'; const then = await read('/sub'); await fetch('/last?1'); document.cookie = 'late=again'; return [then, await read('/last?2')]; }")
+    check(got == ["late=3", "late=again"] and "late=3" in came("/last?1")[0] and "late=again" in came("/last?2")[0], "of script and a response the later one sets the cookie", (got, came("/last?1"), came("/last?2")))
+
+    # A thousand, one after the other, with a write before each and without; a document may make 512 requests.
+    loop = """async (writes, path, from) => { const began = performance.now(); for (let i = from; i < from + 250; i++) { if (writes) document.cookie = 'n=' + i; await fetch(path + i); }
+        return performance.now() - began; }"""
+    took = {False: 0, True: 0}
+    for start in range(0, 1000, 250):
+        flint.ask("navigate", url=one + "/thousand")
+        for writes in took:
+            took[writes] += run(loop, writes, "/wrote?" if writes else "/plain?", start)
+    cookies = dict(SENT)
+    wrong = [i for i in range(1000) if f"n={i}" not in (cookies.get(f"/wrote?{i}") or "").split("; ")]
+    check(not wrong, f"each of a thousand has its own ({took[True]:.0f} ms, and {took[False]:.0f} ms without a cookie to set)", wrong[:5])
+    check(flint.close() == 0, "close ends flint with 0")
 
 
 def restored(launcher, origins, folder, snapshot, before, read, one):
@@ -160,6 +278,8 @@ def main():
         kept = storage(flint, one, two)
         check(flint.close() == 0, "close ends flint with 0")
         restored(launcher, [one, two], folder, *kept, one)
+        order(launcher, [one, two], folder, one)
+        beside_a_slow_network(launcher, [one, two], folder, one)
         longest(launcher, [one, two], folder, one)
     print(f"{len(FAILURES)} failures")
     return 1 if FAILURES else 0
