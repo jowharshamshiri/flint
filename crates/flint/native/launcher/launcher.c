@@ -28,7 +28,7 @@
 // it has, and the launcher then closes its own ends and removes the names. A worker also has the other ends of five
 // lines that no other has, as its descriptors 3 to 6 and, with --view alone, 8: the answer to its spawn says which, and it finds them
 // empty. They are pipes and not FIFOs since the worker reads and writes them without waiting (RWF_NOWAIT), which Linux does for pipes alone. As its
-// descriptor 7 it has the packaged file of languages and time zones, which it reads at places that the file's index names, in an opening that no
+// descriptor 7 it has the packaged file of languages and time zones, which it reads from its start to its end, in an opening that no
 // other process has. The supervisor asks the launcher to
 // terminate a generation when it retires it, or when the child breaks the protocol.
 //

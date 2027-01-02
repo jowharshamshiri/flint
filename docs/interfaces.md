@@ -30,7 +30,7 @@ passes the supervisor its own arguments, standard input, output and error, an em
 | 28, 29 | with `--view`, the host's stream and the one to it: the caller's descriptors 3 and 4, which the launcher sets to be read and written without waiting |
 
 A worker or a helper gets its input FIFO as descriptor 0, its output FIFO as 1 and `/dev/null` as 2. A worker also gets the
-other ends of five lines that no other has as its descriptors 3 to 6 and, with `--view` alone, 8, and the languages and time zones as 7, which it reads at the places that the file's index names, or, on a tmpfs, from its start to its end. Each worker has that file in an opening of its own, and so none learns where another is in it. The launcher chooses the lines, and empties them before. They are pipes since the worker reads and writes them without waiting, which Linux does for a pipe and not for a FIFO.
+other ends of five lines that no other has as its descriptors 3 to 6 and, with `--view` alone, 8, and the languages and time zones as 7, which it reads from its start to its end as a page opens. Each worker has that file in an opening of its own, and so none learns where another is in it. The launcher chooses the lines, and empties them before. They are pipes since the worker reads and writes them without waiting, which Linux does for a pipe and not for a FIFO.
 Nothing else is open in a child.
 The codec helper's one argument is `/fonts`, the bundled fonts in its root.
 
