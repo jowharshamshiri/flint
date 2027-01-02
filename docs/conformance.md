@@ -220,7 +220,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `encodings` | F03: encoding UTF-8 only | Decoding, sniffing or inheriting other encodings |
 | `document-open` | F03: document.write for active synchronous parser scripts only | `document.open`, and writes into a document with no active parser, including the `html5lib_write` wrappers |
 | `cross-origin-documents` | §2 Excluded; F14: no cross-origin frame embedding | Documents of another origin |
-| `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. Flint opens one for a host that shows it, which the gate has none of |
+| `window-open` | F07: APIs outside profile absent | Cases that open another window, by `window.open` or a link or form with `target=_blank`, and need more of it than flint has; the page gate runs the others, which are `hosted`, with a host that shows their windows ([below](#cases-that-open-a-window)) |
 | `range` | F04, F07: APIs outside profile absent | Range, StaticRange, Selection |
 | `shadow-dom` | the same | ShadowRoot, slots, declarative shadow roots |
 | `custom-elements` | the same | Scoped registries, `attachInternals` with ElementInternals and form-associated elements, `:defined` and `:state()`, the prefix of an element that `createElementNS` makes, and an `is` value in markup that is no attribute |
@@ -764,7 +764,21 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,945 cases: 2,429 included (1,711 at `webapi`, 718 at `page`), 4,516 excluded; 183 included cases are partial.
+6,945 cases: 2,442 included (1,711 at `webapi`, 731 at `page`), 4,503 excluded; 185 included cases are partial.
+
+### Cases that open a window
+
+The page gate shows the windows of a case that its list calls `hosted`, and moves the focus to the one that was opened last, as a desktop does. Its supervisor
+opens one without a deed of the user's, which the cases do not have: in the product `opened_test` holds that there is none for script alone. What the
+others need, by what each was seen to stop at:
+
+- the document of the other window, of its own origin: it is in another process (docs/specification.md §8.4), and script gets a SecurityError. That is most
+  of them, those among them that call a function of `opener`;
+- a window that has the sandbox of the frame which opens it, or a frame of another origin in it;
+- a `javascript:` URL, or the navigation API;
+- `BroadcastChannel`, or what another page wrote to cookies and `localStorage`, which flint does not have yet;
+- a form that is posted into a window;
+- testdriver.js within an opened window: the runner serves the session's own page.
 
 ### Properties that only a script names
 
@@ -1054,7 +1068,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `trusted-types` | F04, F07, F08: APIs outside profile absent | Trusted Types, and the CSP directives and keyword that turn them on |
 | `shared-memory` | F05: out of profile, SharedArrayBuffer/Atomics | SharedArrayBuffer and Atomics |
 | `document-open` | F03: document.write for active synchronous parser scripts only | Writing into a document that no parser reads |
-| `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. Flint opens one for a host that shows it, which the gate has none of |
+| `window-open` | F07: APIs outside profile absent | Cases that open another window, by `window.open` or a link or form with `target=_blank`, and need more of it than flint has; the page gate runs the others, which are `hosted`, with a host that shows their windows ([below](#cases-that-open-a-window)) |
 | `not-automated` | §14: suite-native harnesses | Manual and visual tests, which WPT's runner does not run |
 | `javascript-urls` | F14: no file:// or javascript: top-level navigation | Navigating the page itself to a `javascript:` URL, by `location` or a link |
 | `range` | F04, F07: APIs outside profile absent | Range and Selection (`document.createRange`) |

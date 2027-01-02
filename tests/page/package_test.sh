@@ -1,10 +1,12 @@
 #!/bin/bash
-# What the page gate has of its own is no part of the runtime that ships: its supervisor takes `http` origins that are names, and
+# What the page gate has of its own is no part of the runtime that ships: its supervisor takes `http` origins that are names
+# and opens windows for script alone, and
 # its network helper finds WPT's names on loopback.
 #
 #   package_test.sh SHIPPED_FLINT GATE_FLINT
 #
-# Each check is made of both runtimes, and has to tell them apart.
+# Each check is made of both runtimes, and has to tell them apart. That the one which ships opens no window for script alone takes a page, and is in
+# opened_test.py (`blocks`).
 set -euo pipefail
 work=${TEST_TMPDIR:?Bazel sets TEST_TMPDIR}
 shipped=$(dirname "$1") gate=$(dirname "$2")
