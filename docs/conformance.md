@@ -1169,6 +1169,10 @@ Of Intersection Observer, Flint has two behaviours that the text does not give, 
 `either-outcome` leaves out the eleven cases of `/html/semantics/document-metadata/the-meta-element/` that ask for a dark color scheme by a
 `meta` element: a user agent supports the schemes it chooses (CSS Color Adjustment 1 §2.1), and Flint's is light alone.
 
+`either-outcome` sets aside a subtest of `/html/semantics/document-metadata/the-link-element/link-rel-attribute.html` too, "Removing stylesheet from link rel
+attribute should remove the stylesheet for shadow DOM". It puts a `link` into a shadow tree and wants its sheet in effect in the same step, where HTML fetches
+the sheet first. Flint does the same as its subtest for the document: the sheet counts once it has loaded, and no longer once `rel` stops naming it.
+
 `contradicts-frozen-standard` takes out, of `/html/semantics/embedded-content/the-img-element/`:
 
 - `remove-attribute-src.html`, which expects `currentSrc` to be empty as soon as the `src` attribute is removed. The HTML Standard empties it
