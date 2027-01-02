@@ -247,6 +247,16 @@ def message(name):
     check(place and place[:2] == [10, 40] and place[2] > 60 and seen[1][3].box((0, 0, 0)), "a field that is not valid says why", place)
     check(seen[1][1].differs(seen[1][2]), "and has the focus", None)
     check(seen[2][0]["float"] is None, "until the user types", seen[2][0])
+    # A custom element says at what in it that is.
+    html = STYLE % "" + (
+        "<form><x-c tabindex=0 style='position: absolute; top: 10px; left: 10px; width: 200px; height: 30px'></x-c><button style='position: absolute; top: 150px'>go</button></form><script>"
+        "customElements.define('x-c', class extends HTMLElement { static formAssociated = true; constructor() { super(); const own = this.attachInternals(); "
+        "this.attachShadow({ mode: 'open' }).innerHTML = '<b style=\"position: absolute; top: 40px; left: 40px; width: 90px; height: 20px%s\">b</b>'; "
+        "own.setValidity({ customError: true }, 'no', this.shadowRoot.firstChild); } })</script>")
+    for hidden, wanted in (("", [50, 70]), ("; display: none", [10, 40])):
+        seen = shown(f"{name}custom{len(hidden)}", html % hidden, [press(20, 160)])
+        place = seen[1][0]["float"]
+        check(place and place[:2] == wanted, "a custom element says it where it wants it, or at itself", place)
 
 
 def cursors(name):
