@@ -411,7 +411,7 @@ flint enforces each of these. "Ends the page" means `RESOURCE_LIMIT`, the state 
 | Memory cache: the responses that may be used again, and the decoded pictures that the page no longer shows | 16 MiB | The pictures go first, then the responses, the oldest of each first |
 | The URL of a navigation and what a form posts, together, here or in another window | 10 MiB | Nothing is sent, the page stays, and the console says so |
 | The URL and the state of an entry of the history, the state as JSON in which a quote or a backslash counts twice | 10 MiB | `pushState` and `replaceState` throw a DataCloneError |
-| `localStorage` and `sessionStorage` | 5 MiB each for an origin, 16 MiB in all | The script gets a QuotaExceededError |
+| `localStorage` and `sessionStorage` | 5 MiB each for an origin, 16 MiB in all, with the `sessionStorage` of every window | The script gets a QuotaExceededError. A window that is opened begins with a copy of its opener's `sessionStorage`; where there is no room for that it begins with nothing, and the console says so |
 | Cookies | 300, each of 4096 bytes of name and value and 1024 of path | The cookie is not kept, and the console says so |
 | Redirects of a navigation | 10 | `NETWORK_ERROR` |
 | History entries | 100 | The oldest goes |

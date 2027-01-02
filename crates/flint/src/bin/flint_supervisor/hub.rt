@@ -31,7 +31,7 @@ use flint_policy::referrer::{self, Policy};
 use flint_policy::url;
 use flint_session::cookie;
 use flint_session::site;
-use flint_session::storage::{Area, Storage};
+use flint_session::storage::{Area, Storage, TOTAL_QUOTA};
 use flint_session::whole;
 use slither::{Host, Url};
 use std::collections::VecDeque;
@@ -177,6 +177,8 @@ struct Page {
     news: Vec<News>,
     /// What it has of the cookies and the storage that other pages change too.
     shared: Shared,
+    /// The sessionStorage of its window, which outlives its documents (HTML §12.2.2).
+    session: Storage,
     /// What a page that ended had for the console, until the session takes it: each entry's severity and message.
     words: Vec<(Vec<u8>, Vec<u8>)>,
     /// The worker has said that its page ended.
@@ -193,6 +195,7 @@ impl Page {
             codec: None,
             url: None,
             shared: Shared::new(&cookie::jar(), None),
+            session: Storage::new(),
             held: VecDeque::new(),
             decoded: 0,
             jobs: Vec::new(),
@@ -353,7 +356,7 @@ impl Pages {
 pub struct Hub {
     pub launcher: Launcher,
     pub broker: Broker,
-    /// The origins' storage: each page works on a copy of its own origin's, and says what it writes.
+    /// The origins' localStorage: each page works on a copy of its own origin's, and says what it writes.
     pub storage: Storage,
     /// How many requests may be made at once (`maxParallelRequests`), by all pages, a navigation's own among them.
     parallel: usize,
@@ -960,7 +963,11 @@ impl Hub {
                 if opening.opener { result.number(page as u64) } else { result.raw(b"null") }
                 result.raw(if is_new { b",\"fresh\":true}".as_slice() } else { b",\"fresh\":false}" });
                 if is_new {
-                    self.pages.opened.push(Page::new(page));
+                    let mut new = Page::new(page);
+                    if opening.opener {
+                        new.session = self.copied_session(number);
+                    }
+                    self.pages.opened.push(new);
                     if let Some(view) = &mut self.view {
                         view.open(page, number, opening.popup, opening.size);
                     }
@@ -972,6 +979,39 @@ impl Hub {
         self.show_host()?;
         self.tell(number, FrameKind::Reply, id, &result.bytes, true)?;
         Ok(true)
+    }
+
+    /// The sessionStorage that a window has which a page opens: a copy of the page's as it is now, and each has its own from then on (Storage, "legacy-clone a
+    /// traversable storage shed"). One without an opener has nothing.
+    fn copied_session(&mut self, number: u32) -> Storage {
+        let Some(copy) = self.pages.get(number).map(|page| page.session.clone()) else { return Storage::new() };
+        if self.kept().saturating_add(copy.total) > TOTAL_QUOTA {
+            self.broker.note(b"A window was opened with an empty sessionStorage: the session has no room for a copy of its opener's".to_vec());
+            return Storage::new();
+        }
+        copy
+    }
+
+    /// How many bytes the session keeps for its pages in all, which TOTAL_QUOTA limits.
+    pub fn kept(&self) -> usize {
+        self.storage.total.saturating_add(self.sessions_size())
+    }
+
+    /// How many of them are sessionStorage.
+    pub fn sessions_size(&self) -> usize {
+        std::iter::once(&self.pages.own).chain(self.pages.opened.iter()).fold(0, |size, page| size.saturating_add(page.session.total))
+    }
+
+    /// Where a page's origin has an area.
+    pub fn store(&self, number: u32, area: Area) -> Option<&Storage> {
+        if area == Area::Local {
+            return Some(&self.storage);
+        }
+        self.pages.get(number).map(|page| &page.session)
+    }
+
+    fn store_mut(&mut self, number: u32, area: Area) -> Option<&mut Storage> {
+        if area == Area::Local { Some(&mut self.storage) } else { self.pages.get_mut(number).map(|page| &mut page.session) }
     }
 
     /// What the page wrote to its origin's storage or its host's cookies (ipc-v1.json, storageWrite): false for one that is none of the protocol's. One
@@ -1007,23 +1047,30 @@ impl Hub {
             if area == Area::Local && self.storage.length(&origin, area) > 0 {
                 self.share_change(number, &origin, &Change { area, key: None, value: None, old: None, url: address, is_told: true });
             }
-            self.storage.clear(&origin, area);
+            if let Some(store) = self.store_mut(number, area) {
+                store.clear(&origin, area);
+            }
             return count == 3;
         }
         let Some(key) = bytes("key") else { return false };
-        let old = self.storage.get(&origin, area, &key);
+        let old = self.store(number, area).and_then(|store| store.get(&origin, area, &key));
         if op == b"remove" {
             if area == Area::Local && old.is_some() {
                 self.share_change(number, &origin, &Change { area, key: Some(key.clone()), value: None, old, url: address, is_told: true });
             }
-            self.storage.remove(&origin, area, &key);
+            if let Some(store) = self.store_mut(number, area) {
+                store.remove(&origin, area, &key);
+            }
             return count == 4;
         }
         let Some(value) = bytes("value") else { return false };
         if op != b"set" || count != 5 || whole::units_of(&key).is_none() || whole::units_of(&value).is_none() {
             return false;
         }
-        if self.storage.set(&origin, area, &key, &value).is_err() {
+        let kept = self.kept();
+        let Some(store) = self.store_mut(number, area) else { return false };
+        let others = kept.saturating_sub(store.total);
+        if store.set_beside(others, &origin, area, &key, &value).is_err() {
             self.broker.note([b"The storage of ".as_slice(), &origin, b" has no room for what a page wrote, by what others wrote since: it is as it was"].concat());
             if let Some(page) = self.pages.get_mut(number) {
                 page.shared.changed(Change { area, key: Some(key), value: old, old: None, url: address, is_told: false });
@@ -1846,7 +1893,7 @@ impl Hub {
 /// Ends a page's processes; false if the launcher could not end one.
 #[unconfined]
 fn stop_page(launcher: &mut Launcher, page: Page) -> bool {
-    let Page { number: _, worker, codec, url: _, held: _, decoded: _, jobs: _, sent: _, command: _, news: _, shared: _, words: _, has_ended: _, starved: _ } = page;
+    let Page { number: _, worker, codec, url: _, held: _, decoded: _, jobs: _, sent: _, command: _, news: _, shared: _, session: _, words: _, has_ended: _, starved: _ } = page;
     let worker = end(launcher, worker);
     end(launcher, codec) && worker
 }
