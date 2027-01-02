@@ -449,15 +449,15 @@ pages that `tests/budgets/large_pages.py` in flint's repository makes, as a guid
 
 | Page | Memory of the session |
 |---|---|
-| 5,000 short `div` elements, shown | 42 MiB, and 95 with a picture |
-| 10,000 shown | 66 MiB, and 117 with a picture |
-| 20,000 shown | 119 MiB, and 168 with a picture |
-| 49,990 shown, as many as a document may have with their texts | 285 MiB, and 309 with a picture |
-| 99,800 nodes within an element that is not displayed | 81 MiB |
-| 3,200 shown, each with a style of its own and 200 custom properties that it inherits | 67 MiB, and 115 with a picture |
-| 58,000 CSS rules that differ by their selectors alone, 17 declarations each | 384 MiB |
-| 100,000 of those, 7 declarations each | 322 MiB |
-| 100,000 that all differ, 5 declarations each | 417 MiB |
+| 5,000 short `div` elements, shown | 45 MiB, and 96 with a picture |
+| 10,000 shown | 76 MiB, and 121 with a picture |
+| 20,000 shown | 136 MiB, and 168 with a picture |
+| 49,990 shown, as many as a document may have with their texts | 289 MiB, and 313 with a picture |
+| 99,800 nodes within an element that is not displayed | 83 MiB |
+| 3,200 shown, each with a style of its own and 200 custom properties that it inherits | 71 MiB, and 120 with a picture |
+| 58,000 CSS rules that differ by their selectors alone, 17 declarations each | 392 MiB |
+| 100,000 of those, 7 declarations each | 331 MiB |
+| 100,000 that all differ, 5 declarations each | 425 MiB |
 | One script of 9.1 MB, TypeScript's compiler 5.9.3 | 160 MiB while it is compiled and runs, 108 after |
 
 **A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text. `navigate` with

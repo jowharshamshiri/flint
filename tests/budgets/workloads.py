@@ -439,7 +439,7 @@ def host(launcher):
 
     folder = os.path.dirname(os.path.realpath(launcher))
     programs = {}
-    for name in sorted(file for file in os.listdir(folder) if file == "flint" or file.startswith("flint-")):
+    for name in sorted(file for file in os.listdir(folder) if file == "flint" or file.startswith("flint_")):
         with open(os.path.join(folder, name), "rb") as file:
             programs[name] = hashlib.sha256(file.read()).hexdigest()
     made = {"processor": field("/proc/cpuinfo", "model name"), "processors": os.cpu_count(), "memory": field("/proc/meminfo", "MemTotal"),
