@@ -15,6 +15,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from commands_test import FAILURES, Flint, check, launcher_of  # noqa: E402
+import opened_test  # noqa: E402
 from view_test import Host  # noqa: E402
 
 NONE = {"origins": [], "more": 0}
@@ -30,6 +31,10 @@ PAGES = {
     "/gone": f"<!doctype html><p id=there>there</p><script>setTimeout(() => {{ location.href = '{at(2008)}/sign-in'; }}, 50)</script>",
     "/typed": f"<!doctype html><input id=i><script>setInterval(() => fetch('{at(2009)}/' + i.value).catch(() => {{}}), 30)</script>",
     "/opens": "<!doctype html><button id=b onclick=\"window.open('/opened')\">open</button>",
+    # A press opens a window, and the next one works for long, and only then opens another and sends the first elsewhere.
+    "/late": f"""<!doctype html><title>late</title><style>body {{ margin: 0 }} button {{ position: absolute; left: 0; top: 0; width: 100px; height: 50px }}</style><button id=b>press</button><script>
+let first; b.onclick = () => {{ if (!first) {{ first = window.open('/plain'); return; }} const end = Date.now() + 800; while (Date.now() < end);
+window.open('{at(2013)}/typed'); first.location = '{at(2014)}/typed'; document.title = 'done'; fetch('{at(2015)}/typed').catch(() => {{}}); }};</script>""",
     "/opened": f"<!doctype html><img src={at(2010)}/c.png>",
 }
 
@@ -116,12 +121,32 @@ def shown(launcher, origin):
         host.close()
 
 
+def late(launcher, origin):
+    """What a page asks under its user's hands is his, also where it comes once the page was taken back."""
+    with tempfile.TemporaryDirectory() as folder:
+        host = opened_test.Host(launcher, [origin], folder)
+        now = lambda: host.ask("info")["refused"]
+        host.ask("navigate", url=origin + "/late")
+        check(host.at(0, "late"), "the host has the page", host.pages)
+        host.click(0, 20, 20)
+        check(host.until(lambda: host.pages.get(1, {}).get("loaded")) and now() == NONE, "which opens a window, and lacks nothing", (host.pages, now()))
+        check(host.ask("handOver") == {}, "it is handed over", None)
+        host.click(0, 20, 20)
+        host.until(lambda: False, 0.3)
+        check(host.ask("takeBack") == {} and host.run("() => document.title") == "done", "and taken back while it does what its user wants", None)
+        time.sleep(0.5)
+        check(now() == NONE, "neither the window that it opens then, nor where it sends another, nor what it asks for is listed", now())
+        host.run(f"() => {{ first.location = '{at(2016)}/'; }}")
+        check(kinds(until(now, lambda refused: refused["origins"])) == {at(2016): ["document"]}, "where the page sends another without him is", now())
+        host.close()
+
+
 def main():
     launcher = launcher_of(sys.argv[1])
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     origin = at(server.server_port)
-    for part in [listed, shown]:
+    for part in [listed, shown, late]:
         if len(sys.argv) < 3 or part.__name__ in sys.argv[2:]:
             part(launcher, origin)
     server.shutdown()
