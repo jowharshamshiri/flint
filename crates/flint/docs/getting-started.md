@@ -127,7 +127,8 @@ The answer to the first request is a refusal, and nothing was sent to that site:
 ```
 
 Notice that this holds for everything in a page too. When a page takes its scripts, styles, fonts or pictures from another site, such as a CDN, name that origin
-in `allowOrigins` as well. Otherwise the page goes on without them, and may look bare or do nothing.
+in `allowOrigins` as well. Otherwise the page goes on without them, and may look bare or do nothing. `refused`
+in the answer to `info` names those that it asked for.
 
 ## Where to go on
 

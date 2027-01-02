@@ -108,7 +108,9 @@ frame's document is a `document`. `crates/automation/src/responses.rt` has the f
 | a head or a piece of a body comes from the network helper, for the page or for a document | `Hub::overhear` |
 | a request ends otherwise: refused, past a limit, given up, by the end of its page or of the network helper | `Hub::refuse`, `cut_off`, `cancel`, `drop_page`, `drop_own`, `lose_network`, `proceed` |
 
-While the page is its host's user's alone, `heed` and `heed_trip` tell of nothing. What the user did until then may still be on its way as it is taken back, so the
+The origins that `allowOrigins` refuses are in `crates/automation/src/refusals.rt`, for `info`: `Hub::make` notes those of resources and `Hub::authorize` those of documents.
+
+While the page is its host's user's alone, `heed` and `heed_trip` tell of nothing, and no refused origin is noted. What the user did until then may still be on its way as it is taken back, so the
 page itself marks what it sends: `held`, of each fetch with its preflight and its redirects, and of each navigation, which stays so to its end. Input and the word of who
 has the page come to the worker in one stream, in their order, and the mark is lifted by a task of the page's that stands behind all that the input had it do
 (`flint_webapi::history::hand_over`), which the worker has it come to before it does what a program asks.

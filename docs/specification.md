@@ -267,7 +267,7 @@ Request envelope {id,method,params}; response exactly {id,ok:true,result} or {id
 
 | Method | Params → result | Semantics |
 |---|---|---|
-| info | {} → {version,protocol,session,state,url,generation,viewport} | url and generation null until document committed |
+| info | {} → {version,protocol,session,state,url,generation,viewport,refused} | url and generation null until document committed; refused as below |
 | navigate | {url,wait?:"domcontentloaded"|"load"} → {url,generation,status} | absolute URL, default load; follows ≤10 redirects; HTTP error document still returned if parsed; transport failure is error |
 | back, forward | {} → same result as navigate | NO_HISTORY at boundary; restore scroll for existing entry, reload across documents |
 | reload | {} → same as navigate | replaces current document, no history append |
@@ -318,6 +318,8 @@ All but text and edit take `modifiers`, a list of "Shift", "Control", "Alt", "Me
 Home, End, Backspace and Delete, and each command that comes with another key or none, go by the order of the text.
 
 `type` text ≤64 KiB UTF-8, as is a text of `input`. Selector ≤4 KiB. `evaluate` source ≤256 KiB, args/result ≤1 MiB. No script-level access to application files, pipes, process APIs, browser supervisor metadata, or foreign adapter entry points. Commands that need a current document in Idle/Failed return NO_DOCUMENT. TimeoutMs measured from full command validation; every external command terminates by timeout+250 ms including watchdog cancellation. Timeout or resource exhaustion during script/interaction invalidates worker, returns error and leaves Failed (may have performed authorized network side effects; never auto-retry). A failed read-only wait leaves the page intact, also where the page is within a task when the wait's time is over: the wait is answered then, and the page goes on. What it says of that wait later is dropped, and the next command is asked with its whole time. A page that has answered nothing for 60 s since the end of such a wait, and is asked nothing else, is ended. A command starting a navigation waits up to the same deadline; navigation by JS outside commands settles independently and info reports current state.
+
+**What was refused.** `refused` of `info` is {origins:[{origin,kinds}],more}: the origins that `allowOrigins` does not have and that any page of the session asked for, each once, in the order in which it was asked for first, with the kinds of `collect` that asked. It has 64 at the most, and `more` counts the requests to others. It begins anew when the program goes to a document by navigate, back, forward or reload, and not where a page goes by itself. What is refused for another reason than its origin is not in it, as a frame of another origin is, which is shown in no case, nor the URL of a refused navigate. Nothing is added of what the page asks while it is handed over, since a script can put what its user types into a host's name.
 
 **Responses.** A program can have what the page's requests were answered with. It says which by `collect`, before it does what makes the page ask, and has them one by one by `take`. Nothing comes unasked: what is asked for waits in the supervisor, also while another command runs, so that a click and then `take` misses nothing. Without filters nothing is kept, decoded or compared.
 

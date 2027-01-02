@@ -101,6 +101,24 @@ from every program on the host.
   `https://10.1.2.3:8443`. Link-local addresses are always refused.
 - An allowed origin can run any script in its pages. Allow only those that you trust with the session's cookies.
 
+### See what a page lacks
+
+A page that takes its scripts, styles, fonts or pictures from an origin that is not listed goes on without them, and may look bare or do nothing. `info` says which
+origins those are:
+
+```json
+"refused": {"origins": [{"origin": "https://cdn.example", "kinds": ["script", "font"]}, {"origin": "https://metrics.example", "kinds": ["fetch"]}], "more": 0}
+```
+
+**An origin in this list is what the page wishes, and no advice.** Whoever adds it to `allowOrigins` lets the page speak with it, and a script from there runs as the
+page's own. Here the first may be what the page needs to work, and the second what it can well do without.
+
+- `kinds` are `document`, for where a page wanted to go, `script`, `style`, `image`, `font` and `fetch`.
+- The list is of all pages of the session since your last `navigate`, `back`, `forward` or `reload`. Where a page goes on by itself, as in a sign-in, it goes on too.
+- It has 64 origins at the most. `more` counts the requests to others. Without any it is there too, empty.
+- Nothing is added while the page is handed over to its user: a script can put what he types into the name of a host.
+- A frame of another origin is shown in no case, so its origin is not in the list.
+
 flint reads no proxy settings and no other environment variable.
 
 ## Certificates
