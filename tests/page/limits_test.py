@@ -226,15 +226,16 @@ def decoded(launcher, origin):
         check(answer == {"value": [fifth] * 4 + [11 * MIB]} and errors(flint) == [], "a page may have 63 MiB, which came as much less", answer)
         answer = flint.ask("evaluate", source=get, args=[[2 * MIB, 512 * 1024]])
         check(answer == {"value": ["TypeError", 512 * 1024]} and errors(flint) == [told], "what would pass 64 MiB fails, and the console says why; what does not is there", (answer, errors(flint)))
-        # The page measures again at most once a second where something is refused.
+        # The page measures again at most once a second where something is refused: what it asks for first may be refused still.
         flint.ask("evaluate", source="() => { kept.length = 0; return new Promise(done => setTimeout(done, 1100)); }")
         flint.ask("evaluate", source=get, args=[[2 * MIB]])
         answer = flint.ask("evaluate", source=get, args=[[fifth] * 4])
         check(answer == {"value": [fifth] * 4}, "once it lets go of them it may have as much again", answer)
+        before = errors(flint)
         flint.ask("navigate", url=origin + "/")
         answer = flint.ask("evaluate", source=show, args=[5])
         check(isinstance(answer, dict) and answer["value"].count(1900) == 4 and answer["value"].count("error") == 1, "the pixels of pictures count: the fifth of 14 MiB has none", answer)
-        check(errors(flint) == [told] * 2, "  and the console says so", errors(flint))
+        check(errors(flint) == before + [told], "  and the console says so", errors(flint))
         flint.ask("navigate", url=origin + "/")
         held = """async n => { const url = await (await fetch('/picture')).blob().then(b => b.arrayBuffer()).then(b => btoa(String.fromCharCode(...new Uint8Array(b))));
             return Promise.all([...Array(n).keys()].map(i => new Promise(done => { const p = new Image; p.onload = () => done(p.width); p.onerror = () => done('error');
