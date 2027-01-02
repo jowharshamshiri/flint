@@ -103,7 +103,7 @@ An optional parameter has a question mark.
 | `collect` | `filters`: each `name`, `url`?, `kinds`?, `methods`?, `requestBody`? | `{}` |
 | `take` | `timeoutMs`? | `lost`, `item`: the next response, or null. See [Responses](#responses) |
 | `screenshot` | `fullPage`? | `mime` (`image/png`), `width`, `height`, `base64` |
-| `console` | | `entries`: `sequence`, `generation`, `severity`, `message` |
+| `console` | | `entries`: `sequence`, `generation`, `severity`, `message`. What the scripts of an [opened page](#opened-pages) log is not among them, and what flint says of one is |
 | `exportState` | | `snapshot` |
 | `importState` | `snapshot` | `{}` |
 | `handOver` | | `{}`: the page is the host's user's alone ([Handing the page over](#handing-the-page-over)) |
@@ -231,6 +231,8 @@ response: use `wait` for what they make of it.
 - A response that scripts may not read by CORS comes too. A CORS preflight does not.
 - A response whose body goes on and on comes when it ends.
 - What the page sends while it is [handed over](#handing-the-page-over) does not come.
+- What an [opened page](#opened-pages) sends does not come, nor where it sends your session's page, by a form or a URL, as a sign-in does at its end.
+  `info` and the events say where the page is then.
 
 **Taking slowly holds up neither the page nor a command**, but what is kept counts toward the session's memory. `collect` with no filters, `[]`, drops it all.
 
@@ -252,7 +254,7 @@ line:
 | `shown` | A host shows the page ([The view](#the-view)) |
 | `holder` | `host` while the page is [handed over](#handing-the-page-over), and else `both` |
 | `url` | The page's address, null without a document |
-| `refused` | The origin that the page asked to go to, or that a redirect of its navigation or yours went to, and that `allowOrigins` does not have; until the next document. Where a sign-in goes by way of another site, this names it |
+| `refused` | The origin that the page asked to go to, or that a redirect of its navigation or yours went to, and that `allowOrigins` does not have; until the next document. Where a sign-in goes by way of another site, this names it, while the page is handed over too |
 
 `pages` has the session's own page first, `"0"`, and then those that were [opened](#opened-pages), at most three. Each has its `opener`'s number, or null
 where it does not know it. An event may come before the answer to the command that made it, and never within one: a
@@ -268,7 +270,8 @@ script null, the console says why, and a link goes to its own page.
 
 - Each origin that such a page goes to has to be in `allowOrigins`, as for the session's own.
 - The commands are the session's own page's. An opened page is its user's, and your program sees of it what [events](#events) tell: its address and
-  its opener.
+  its opener, and the origin that it was refused. What its scripts log is not in `console`, and [`refused`](operator-guide.md#see-what-a-page-lacks) of `info` has what it lacks
+  only until its user presses or types something in it.
 - The pages share the session's memory, 512 MiB or what `limits` says. Where they run out the largest opened page ends first, and the host is told by `page`'s `failed`.
 - `handOver` is of the session's own page alone.
 
@@ -339,10 +342,11 @@ A selector may then ask of an attribute whether it is there, as in `[data-user]`
 (`^=`, `*=` and the like), a flag for its case, and the attribute `value` are `HANDED_OVER`, since many pages copy what is typed there.
 
 `take` gives no response to what the page sends meanwhile, now or later, nor where a redirect sends it on, since what is typed may be in it. Filters that `collect`
-gives meanwhile hold for what is sent after. What was kept before can still be taken, and what was sent before may still come.
+gives meanwhile hold for what is sent after. What was kept before can still be taken, and what was sent before may still come. What the page's script sends of
+itself later does come: by a timer, once an answer has come, or for a message from another page.
 
 flint gives the program nothing of what is typed. A page's own script still can: where it copies what is typed into an attribute, its address
-(`info`, and the events), its storage (`exportState`) or a text that is shown (`rect` has its size), a program that looks for it finds it, by guesses of a whole
+(`info`, and the events), the name of a host that it goes to and may not (`refused` of the events), its storage (`exportState`) or a text that is shown (`rect` has its size), a program that looks for it finds it, by guesses of a whole
 value too. A page that does none of this tells nothing. So hand over a page only where its site is trusted with what the user types there.
 
 It ends with `takeBack`, when the host says `done` or `hide`, and with the view. After it the page is as the user left it, and a program can read

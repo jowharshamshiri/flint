@@ -117,6 +117,7 @@ page's own. Here the first may be what the page needs to work, and the second wh
 - The list is of all pages of the session since your last `navigate`, `back`, `forward` or `reload`. Where a page goes on by itself, as in a sign-in, it goes on too.
 - It has 64 origins at the most. `more` counts the requests to others. Without any it is there too, empty.
 - Nothing is added while the page is handed over to its user: a script can put what he types into the name of a host.
+- Of a page that another [opened](api-reference.md#opened-pages), nothing is added once its user pressed or typed something in it.
 - A frame of another origin is shown in no case, so its origin is not in the list.
 
 flint reads no proxy settings and no other environment variable.
