@@ -891,7 +891,7 @@ real failure that mentions an excluded name in passing, a pass, and each form.
 
 F07's "APIs outside profile absent" is `tables/webapi/profile.json`, applied to the snapshot's own Web IDL
 (`interfaces/*.idl`) and checked whole by `//tables/webapi:bindings_test`: what it leaves out does not exist for a
-page's scripts. It keeps 202 interfaces:
+page's scripts. It keeps 204 interfaces:
 
 - DOM: events (`EventTarget`, `Event`, `CustomEvent`), the node tree (`Node`, `Document`, `XMLDocument`,
   `DOMImplementation`, `DocumentType`, `DocumentFragment`, `Element`, `Attr`, `NamedNodeMap`, `CharacterData`,
@@ -955,9 +955,10 @@ page's scripts. It keeps 202 interfaces:
   `assignedNodes`, `assignedElements` and `assign`. Events go through slots and roots, each listener sees the target and related target of its own tree, and `slotchange` comes after the
   mutation observers. A node that a slot was given by hand is the slot's as it comes to the host, which the DOM Standard puts off until the next assignment and browsers do not. Styles and
   boxes follow the flat tree; `:host`, `:host()` and `::slotted()` match, in `querySelector` and `matches` too. `:host()` takes no selector with a combinator in a list within it.
-  A style sheet in a shadow tree that has the same text as another one there, or is the same object, counts once among the 100 that may apply, and so do its rules.
-  Not covered: roots declared in markup (`shadowrootmode`), which stay templates; `getHTML`; what `delegatesFocus` asks for, and the order of the Tab key through slots: it
-  goes by the tree of the document; `::part()` and `exportparts`; `:host-context()` and `:has-slotted`; `@font-face` of a shadow tree's sheet, which gives no font;
+  A style sheet in a shadow tree that has the same text as another one there, or is the same object, counts once among the 1,000 that may apply to shadow trees,
+  and so do its rules. The Tab key goes through a host's tree and a slot's content where these are, each in its own order; a slot without a box is no stop itself.
+  A host that delegates the focus gives it to what has it in its tree already, else to the first there with `autofocus`, else to the first that can have it, for
+  `focus()` and for a press of the pointer. Not covered: roots declared in markup (`shadowrootmode`), which stay templates; `getHTML`; `::part()` and `exportparts`; `:host-context()` and `:has-slotted`; `@font-face` of a shadow tree's sheet, which gives no font;
   `elementFromPoint` of a shadow root, which the standard has of documents alone.
 - `DOMParser` (HTML): `parseFromString` for `text/html` and for the four types of XML. The document has no window, and its scripts do not run. A string that is no
   well-formed XML gives a document whose root is a `parsererror`. A CDATA section is a part of the text around it, and the markup of an XML document cannot be read
