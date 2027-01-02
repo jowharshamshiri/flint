@@ -16,6 +16,8 @@
 
 // A page, each in a window of its own: the session's, and those that pages open.
 typedef struct {
+  // Its own, and never another's: an address may be given again, once a page is closed.
+  guint64 number;
   flint_view *view;
   GtkWidget *window, *address, *place, *popover, *list;
   // The pictures as GTK draws them, and which of them is another than was drawn.
@@ -57,7 +59,16 @@ static struct {
 
 static Page *own(void) { return app.pages->pdata[0]; }
 
-// The page of this view; NULL for one that is closed.
+// The page of this number; NULL for one that is closed.
+static Page *page_by(guint64 number) {
+  for (guint i = 0; i < app.pages->len; i++) {
+    Page *page = app.pages->pdata[i];
+    if (page->number == number) return page;
+  }
+  return NULL;
+}
+
+// The page of a view that is there.
 static Page *page_of(const flint_view *view) {
   for (guint i = 0; i < app.pages->len; i++) {
     Page *page = app.pages->pdata[i];
@@ -279,7 +290,7 @@ typedef struct {
 // A key that pastes, and where, while the clipboard is read.
 typedef struct {
   Key key;
-  flint_view *view;
+  guint64 page;
 } Paste;
 
 // Says a key, with its name for the page: its text, where it has no other.
@@ -298,8 +309,8 @@ static void on_clipboard(GObject *clipboard, GAsyncResult *result, gpointer data
   g_autofree Paste *paste = data;
   const Key *key = &paste->key;
   g_autofree char *text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(clipboard), result, NULL);
-  // The page may be closed since.
-  Page *page = page_of(paste->view);
+  // The page may be closed since, and the text is for no other.
+  Page *page = page_by(paste->page);
   if (page == NULL || text == NULL || say_key(page, key, text, FLINT_VIEW_PASTE, TRUE) == 0) return;
   say_key(page, key, NULL, FLINT_VIEW_NO_COMMAND, FALSE);
   hand_on();
@@ -312,7 +323,7 @@ static gboolean on_key(GtkEventControllerKey *controller, guint keyval, guint ke
   enum flint_view_command command = flint_view_command_of(keyval, key.place, key.modifiers);
   if (command == FLINT_VIEW_PASTE) {
     page->pasted = key.place;
-    gdk_clipboard_read_text_async(gtk_widget_get_clipboard(page->place), NULL, on_clipboard, g_memdup2(&(Paste){key, page->view}, sizeof(Paste)));
+    gdk_clipboard_read_text_async(gtk_widget_get_clipboard(page->place), NULL, on_clipboard, g_memdup2(&(Paste){key, page->number}, sizeof(Paste)));
     return TRUE;
   }
   struct flint_view_rect caret;
@@ -614,7 +625,9 @@ static gboolean on_close(GtkWindow *window, gpointer data) {
 
 // Makes a window for a page, with a place of this size for it if it asks for one.
 static void open_window(flint_view *view, int width, int height, const Page *opener) {
+  static guint64 count = 0;
   Page *page = g_new0(Page, 1);
+  page->number = ++count;
   gboolean is_own = app.pages->len == 0;
   page->view = view;
   g_ptr_array_add(app.pages, page);
