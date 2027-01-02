@@ -787,7 +787,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,947 cases: 2,467 included (1,719 at `webapi`, 748 at `page`), 4,480 excluded; 188 included cases are partial.
+6,947 cases: 2,470 included (1,719 at `webapi`, 751 at `page`), 4,477 excluded; 190 included cases are partial.
 
 ### Cases that open a window
 
@@ -800,7 +800,6 @@ others need, by what each was seen to stop at:
 - a window that has the sandbox of the frame which opens it, or a frame of another origin in it;
 - a `javascript:` URL, or the navigation API;
 - `BroadcastChannel`, or a `sessionStorage` of its own for each window, which flint does not have yet;
-- a form that is posted into a window;
 - testdriver.js within an opened window: the runner serves the session's own page.
 
 ### Properties that only a script names

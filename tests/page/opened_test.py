@@ -65,6 +65,8 @@ PAGES = {
     ("app", "/same"): STYLE + "<title>Same</title><script>onmessage = e => e.source.postMessage(['same', e.data, opener === e.source], e.origin)</script>",
     ("service", "/login"): STYLE + "<title>Log in</title><form action=/consent method=post><button id=go>Go on</button><input name=user value=ada></form>",
     ("service", "/consent"): STYLE + "<title>Consent</title><script>setTimeout(() => location = '/done?code=' + 42, 50)</script>",
+    ("service", "/took"): STYLE + "<title>Took</title>",
+    ("app", "/took"): STYLE + "<title>Took</title>",
     ("service", "/done"): STYLE + """<title>Done</title><script>
         opener.postMessage({ code: new URLSearchParams(location.search).get('code'), at: new Date(5), name: window.name, more: [1n, new Map([['k', new Uint8Array([7])]])] }, 'APP'); window.close();</script>""",
     ("service", "/other"): STYLE + """<title>Other</title><script>
@@ -80,6 +82,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path.path == "/token":
             body = "Ada of code " + urllib.parse.parse_qs(path.query)["code"][0]
         self.server.asked.append((self.command, self.path, dict(self.headers)))
+        if path.path == "/hop":
+            # Sent on with its body, at once or later.
+            given = urllib.parse.parse_qs(path.query)
+            time.sleep(float(given.get("after", ["0"])[0]))
+            self.send_response(307)
+            self.send_header("Location", given["to"][0])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         headers = self.server.more.get(path.path, {})
         body = (body or "").replace("SERVICE", self.server.service).replace("APP", self.server.app).encode()
         self.send_response(200 if body else 404)
@@ -91,7 +102,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        self.rfile.read(int(self.headers["Content-Length"]))
+        self.server.posted.append((self.path, self.headers["Content-Type"], self.rfile.read(int(self.headers["Content-Length"]))))
         self.do_GET()
 
     def log_message(self, *args):
@@ -100,7 +111,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 def serve(named):
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.named, server.asked, server.more = named, [], {}
+    server.named, server.asked, server.more, server.posted = named, [], {}, []
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server, f"http://127.0.0.1:{server.server_address[1]}"
 
@@ -208,9 +219,9 @@ class Host:
                     self.session = json.loads(line)
         return None
 
-    def at(self, page, title):
+    def at(self, page, title, seconds=20):
         """Waits until a page has this title, and has loaded."""
-        return self.until(lambda: self.pages.get(page, {}).get("title") == title and self.pages[page]["loaded"])
+        return self.until(lambda: self.pages.get(page, {}).get("title") == title and self.pages[page]["loaded"], seconds)
 
     def told(self, name):
         return [value for known, value in self.words if known == name]
@@ -371,6 +382,79 @@ def links(host, app, service):
     check(host.ask("info")["url"] == app + "/", "and the page stays where it is")
 
 
+def posts(host, app, service):
+    """Forms that post into another window."""
+    (sender, receiver) = (host.servers["app"], host.servers["service"])
+    hop = lambda to, after=0, at=service: at + "/hop?" + urllib.parse.urlencode({"to": to, "after": after})
+
+    def starts(policy=None):
+        """The page with a window that it opened by the name `w`."""
+        sender.more["/"] = {"Content-Security-Policy": policy} if policy else {}
+        host.ask("navigate", url=app + "/")
+        host.at(0, "App")
+        page = opened(host, f"() => open('{service}/other', 'w')")
+        host.run("() => { window.against = []; document.addEventListener('securitypolicyviolation', e => against.push(e.effectiveDirective)); }")
+        receiver.posted.clear()
+        sender.posted.clear()
+        return page
+
+    def sends(to, kind="application/x-www-form-urlencoded", target="w"):
+        host.run("""() => { const f = document.createElement('form'); f.method = 'post'; f.action = TO; f.enctype = KIND; f.target = TARGET;
+            f.innerHTML = '<input name=user value="ada &amp; co">'; document.body.append(f); f.submit(); }""".replace("TO", json.dumps(to)).replace("KIND", json.dumps(kind)).replace("TARGET", json.dumps(target)))
+
+    def ends(page):
+        host.say({"end": {"page": page}})
+        host.until(lambda: page not in host.pages)
+
+    arrived = lambda path: [(kind, body) for at, kind, body in receiver.posted if at == path]
+    page = starts()
+    sends(service + "/took")
+    check(host.until(lambda: host.at(page, "Took")) and arrived("/took") == [("application/x-www-form-urlencoded", b"user=ada+%26+co")], "a form posts its body and its type into a window that is there", receiver.posted)
+    ends(page)
+    page = starts()
+    sends(service + "/took", "multipart/form-data")
+    host.at(page, "Took")
+    (kind, body), = arrived("/took") or [("", b"")]
+    check(kind.startswith("multipart/form-data; boundary=") and b'name="user"\r\n\r\nada & co\r\n' in body and kind.split("=")[1].encode() in body, "and one with its boundary", (kind, body))
+    check(host.ask("info")["url"] == app + "/", "and the page that has the form stays where it is")
+    ends(page)
+    receiver.posted.clear()
+    count = len(host.told("opens"))
+    host.run("() => { document.body.innerHTML = `<form action=TO/took target=_blank method=post><input type=hidden name=a value=b><button>y</button></form>`; }".replace("TO", service))
+    host.click(0, 20, 20)
+    check(host.until(lambda: len(host.told("opens")) > count) and host.at(host.newest(), "Took") and arrived("/took") == [("application/x-www-form-urlencoded", b"a=b")], "one that names a new window posts into that", receiver.posted)
+    ends(host.newest())
+    page = starts()
+    receiver.more["/other"] = {"Content-Security-Policy": "form-action 'none'"}
+    host.run(f"() => {{ open('{service}/other', 'w'); }}")
+    host.until(lambda: False, 1)
+    sends(hop(service + "/took"))
+    check(host.at(page, "Took") and len(arrived("/took")) == 1, "the form-action of the document that goes does not decide, and a redirect takes the body on", receiver.posted)
+    del receiver.more["/other"]
+    ends(page)
+    # A policy names no host by its address: the page's own origin is the one that its forms may go to.
+    asked = lambda: [urllib.parse.urlsplit(at).path for at, _, _ in sender.posted]
+    against = lambda: host.run("() => against")
+    page = starts("form-action 'self'")
+    sends(hop(hop(app + "/took", at=app), at=app))
+    check(host.at(page, "Took") and asked() == ["/hop", "/hop", "/took"] and against() == [], "a redirect goes where the sender's form-action lets it, each time", (sender.posted, against()))
+    ends(page)
+    page = starts("form-action 'self'")
+    sends(hop(hop(service + "/took", at=app), at=app))
+    told = host.until(lambda: against() == ["form-action"])
+    check(told and not host.at(page, "Took", 1) and asked() == ["/hop", "/hop"] and arrived("/took") == [], "and not where it forbids that, of which the sender hears", (against(), sender.posted, receiver.posted))
+    ends(page)
+    for policy, goes in (("form-action 'self'", False), (None, True)):
+        page = starts(policy)
+        sends(hop(service + "/took", 1.5, at=app))
+        host.until(lambda: asked() == ["/hop"])
+        host.ask("navigate", url=app + "/same")
+        took = bool(host.at(page, "Took", 20 if goes else 3))
+        check(took == goes and len(arrived("/took")) == goes and asked() == ["/hop"], "once the sender is gone, " + ("and had none, it goes on" if goes else "its form-action lets no redirect through"), (sender.posted, receiver.posted))
+        ends(page)
+    del sender.more["/"]
+
+
 def policies(host, app, service):
     """Cross-Origin-Opener-Policy (HTML §7.1.3)."""
     more = host.servers["service"].more
@@ -511,7 +595,7 @@ def unseen(host, app, service):
     check(workers() == 1 and host.run("() => opened.closed") is True, "the opened page ends, and its memory with it", host.memory())
 
 
-PARTS = [signs_in, reaches, blocks, links, policies, outlives, deeds, sandboxes, shares, busy, unseen]
+PARTS = [signs_in, reaches, blocks, links, posts, policies, outlives, deeds, sandboxes, shares, busy, unseen]
 
 
 def main():
