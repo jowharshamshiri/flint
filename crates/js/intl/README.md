@@ -29,8 +29,7 @@ It was written for the JavaScript engine of [flint](https://github.com/jowharsha
 
 `Library::new` takes the bytes of a file, the name, place and size of each of its records, and the locale and the time zone of the session. It gives `None` if the
 record of what all languages share is damaged or missing, or if there is no such time zone. A language or a time zone is read when it is first asked
-for, and kept. It need not be here before: `Library::with_records` takes the records with their names, of which languages and time zones may be missing,
-`lacks_language` and `lacks_zone` give the number of a record that is needed next, and `bring` takes it. flint's `tables/intl/generate.py` writes such a file and says what each record holds.
+for, and kept. `Library::with_records` takes the records themselves by their names. flint's `tables/intl/generate.py` writes such a file and says what each record holds.
 
 ## Contract
 
