@@ -214,9 +214,10 @@ def made(launcher, origin, folder, timeout=20000):
 
 
 def decoded(launcher, origin):
-    """64 MiB of decoded resources for a document: what would pass them fails, and the console says so. The next has them anew."""
+    """64 MiB of decoded resources that a page has: what would pass them fails, and the console says so. What it let go of counts no more."""
     told = "A resource was not loaded: with it the page's would be more than 64 MiB, the most they may"
-    get = "async sizes => { const out = []; for (const [n, size] of sizes.entries()) out.push(await fetch(`/bytes?${size}&${n}`, {cache: 'no-store'}).then(r => r.text()).then(t => t.length, e => e.name)); return out; }"
+    # The bodies stay with their responses, whose copies are read so that all of each has come.
+    get = "async sizes => { const out = []; globalThis.kept ??= []; for (const [n, size] of sizes.entries()) out.push(await fetch(`/bytes?${size}&${n}`, {cache: 'no-store'}).then(r => { kept.push(r); return r.clone().arrayBuffer(); }).then(b => b.byteLength, e => { kept.pop(); return e.name; })); return out; }"
     show = "n => Promise.all([...Array(n).keys()].map(i => new Promise(done => { const p = new Image; p.onload = () => done(p.width); p.onerror = () => done('error'); p.src = '/picture?' + i; })))"
     with tempfile.TemporaryDirectory() as folder:
         flint = made(launcher, origin, folder)
@@ -225,6 +226,11 @@ def decoded(launcher, origin):
         check(answer == {"value": [fifth] * 4 + [11 * MIB]} and errors(flint) == [], "a page may have 63 MiB, which came as much less", answer)
         answer = flint.ask("evaluate", source=get, args=[[2 * MIB, 512 * 1024]])
         check(answer == {"value": ["TypeError", 512 * 1024]} and errors(flint) == [told], "what would pass 64 MiB fails, and the console says why; what does not is there", (answer, errors(flint)))
+        # The page measures again at most once a second where something is refused.
+        flint.ask("evaluate", source="() => { kept.length = 0; return new Promise(done => setTimeout(done, 1100)); }")
+        flint.ask("evaluate", source=get, args=[[2 * MIB]])
+        answer = flint.ask("evaluate", source=get, args=[[fifth] * 4])
+        check(answer == {"value": [fifth] * 4}, "once it lets go of them it may have as much again", answer)
         flint.ask("navigate", url=origin + "/")
         answer = flint.ask("evaluate", source=show, args=[5])
         check(isinstance(answer, dict) and answer["value"].count(1900) == 4 and answer["value"].count("error") == 1, "the pixels of pictures count: the fifth of 14 MiB has none", answer)
@@ -236,6 +242,21 @@ def decoded(launcher, origin):
         answer = flint.ask("evaluate", source=held, args=[5])
         check(isinstance(answer, dict) and answer["value"].count(1900) == 4 and answer["value"].count("error") == 1, "and those of data: URLs, which are no requests", answer)
         check(isinstance(flint.ask("screenshot"), dict) and flint.close() == 0, "  and the page is shown")
+
+
+def let_go(launcher, origin):
+    """A page that goes on asking for resources and lets go of them has more in all than it may have at once, whatever it does with them."""
+    read = "async n => { for (let i = 0; i < n; i++) if ((await (await fetch('/bytes?8388608&' + i, {cache: 'no-store'})).text()).length !== 8388608) return i; return 'all'; }"
+    unread = "async n => { for (let i = 0; i < n; i++) try { await fetch('/bytes?8388608&' + i, {cache: 'no-store'}); await new Promise(done => setTimeout(done, 100)); } catch (e) { return i; } return 'all'; }"
+    xhr = "async n => { for (let i = 0; i < n; i++) if (await new Promise(done => { const x = new XMLHttpRequest(); x.responseType = 'arraybuffer'; x.onloadend = () => done(x.response?.byteLength); x.open('GET', '/bytes?8388608&x' + i); x.send(); }) !== 8388608) return i; return 'all'; }"
+    pictures = "async n => { for (let i = 0; i < n; i++) { const p = new Image; if (!await new Promise(done => { p.onload = () => done(true); p.onerror = () => done(false); p.src = '/picture?' + i; })) return i; } return 'all'; }"
+    shown = "async n => { const p = document.body.appendChild(new Image); for (let i = 0; i < n; i++) if (!await new Promise(done => { p.onload = () => done(true); p.onerror = () => done(false); p.src = '/picture?s' + i; })) return i; return 'all'; }"
+    with tempfile.TemporaryDirectory() as folder:
+        for what, source in [("that it reads", read), ("that it never reads", unread), ("of XMLHttpRequests", xhr), ("of pictures that nothing shows", pictures), ("of pictures that one element shows in turn", shown)]:
+            flint = made(launcher, origin, folder, 60000)
+            answer = flint.ask("evaluate", source=source, args=[24])
+            check(answer == {"value": "all"} and errors(flint) == [], f"24 resources {what}, 192 MiB and more, are all there", (answer, errors(flint)))
+            check(flint.close() == 0, "  and close ends flint with 0")
 
 
 def sources(launcher, origin):
@@ -517,7 +538,7 @@ def raised(launcher, origin):
     """Each limit that the configuration raises: what passes the default is refused without it and there with it, and what passes the raised one is
     refused again, by words that have the value in force."""
     script = "sizes => sizes.reduce((after, size) => after.then(() => new Promise(done => { const s = document.createElement('script'); s.onload = done; s.src = `/script?${size}&${Math.random()}`; document.head.append(s); })), Promise.resolve()).then(() => 'loaded')"
-    fetched = "async sizes => { let failed = 0; for (const [n, size] of sizes.entries()) await fetch(`/bytes?${size}&${n}`, {cache: 'no-store'}).then(r => r.arrayBuffer()).catch(() => failed++); return failed; }"
+    fetched = "async sizes => { let failed = 0; for (const [n, size] of sizes.entries()) await fetch(`/bytes?${size}&${n}`, {cache: 'no-store'}).then(r => { (globalThis.kept ??= []).push(r); return r.clone().arrayBuffer(); }).catch(() => failed++); return failed; }"
     # Some may have come back while it asks.
     asked = "async n => { const all = []; for (let i = 0; i < n; i++) all.push(fetch('/?' + i, {cache: 'no-store'}).then(() => 0, () => 1)); return (await Promise.all(all)).includes(1); }"
     waiting = "n => { for (let i = 0; i < n; i++) try { setTimeout(() => {}, 1e8); } catch (e) { return e.message; } return 'set'; }"
@@ -607,7 +628,7 @@ def console(launcher, origin):
         check(flint.close() == 0, "close ends flint with 0")
 
 
-PARTS = [console, last_words, named, files, lines, requests, cookies, nodes, decoded, sources, sheets, depth, boxes, layers, stack, heap, canvases, many, raised]
+PARTS = [console, last_words, named, files, lines, requests, cookies, nodes, decoded, let_go, sources, sheets, depth, boxes, layers, stack, heap, canvases, many, raised]
 PICTURE = picture(1900)
 NOISE = picture(1900, noise=True)
 
