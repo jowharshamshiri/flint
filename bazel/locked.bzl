@@ -130,6 +130,7 @@ def _locked_impl(mctx):
             "wpt/dom",
             "wpt/domparsing",
             "wpt/custom-elements",
+            "wpt/shadow-dom",
             "wpt/html/syntax",
             "wpt/html/webappapis/dynamic-markup-insertion",
             "wpt/html/dom/elements/global-attributes",
@@ -137,6 +138,7 @@ def _locked_impl(mctx):
             # crate's data runner checks.
             "wpt/css/css-cascade",
             "wpt/css/css-conditional",
+            "wpt/css/css-shadow",
             "wpt/css/css-syntax",
             "wpt/css/css-variables",
             "wpt/css/cssom",
