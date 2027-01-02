@@ -134,6 +134,14 @@ class Tables:
                 f = self._function(f"{prefix}_{constant(name)}", number, F_OPERATION, required, 0)
                 self.members.append((name, OPERATION, f, required, ITERATOR if name == "entries" else 0))
             return 0
+        if kind == "setlike" and not m["readonly"]:
+            # Web IDL §3.7.12: what script has of a set, and what changes it.
+            self._attribute(number, prefix, {"name": "size", "type": {"name": "unsigned long", "generic": None, "nullable": False, "attributes": []}, "readonly": True, "stringifier": False, "inherit": False,
+                                             "static": False, "attributes": []}, flags)
+            for name, required in (("entries", 0), ("keys", 0), ("values", 0), ("forEach", 1), ("has", 1), ("add", 1), ("delete", 1), ("clear", 0)):
+                f = self._function(f"{prefix}_{constant(name)}", number, F_OPERATION, required, 0)
+                self.members.append((name, OPERATION, f, required, ITERATOR if name == "values" else 0))
+            return 0
         if kind == "stringifier":
             self._stringifier(number, prefix, flags)
             return 0

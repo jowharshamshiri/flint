@@ -2,6 +2,7 @@
 //! (Encoding §7), and Headers (Fetch §5.1), with the iterators of those that are iterable (Web IDL §3.7.10). What each
 //! does is its own module's; here are its object, its arguments and its results.
 
+use crate::internals::{self, States};
 use crate::blob::Blob;
 use crate::body::{self, FormData};
 use crate::clipboard::Transfer;
@@ -61,6 +62,9 @@ pub enum Thing {
     Response(ResponseState),
     /// The ValidityState of a control.
     Validity(NodeId),
+    /// The ElementInternals of a custom element, and its CustomStateSet.
+    Internals(NodeId),
+    States(NodeId, States),
     /// A DOMRect's or DOMRectReadOnly's x, y, width and height: the bits of doubles.
     Rect([u64; 4]),
     /// The 2D context of a `canvas` element.
@@ -94,6 +98,8 @@ pub struct Things {
     iterators: Vec<(u8, Value)>,
     /// The controls' ValidityStates and the canvases' contexts: the one object that an element keeps.
     kept: HashMap<NodeId, u64>,
+    /// The custom elements' ElementInternals, and with `true` their CustomStateSets.
+    inner: HashMap<(NodeId, bool), u64>,
 }
 
 /// Whether the objects of the interface at `class` are things.
@@ -103,12 +109,13 @@ pub fn is_thing(class: u32) -> bool {
         || class == I_FILE as u32 || class == I_FORM_DATA as u32 || class == I_REQUEST as u32 || class == I_RESPONSE as u32
         || class == I_DOM_RECT as u32 || class == I_DOM_RECT_READ_ONLY as u32 || class == I_VALIDITY_STATE as u32
         || class == I_CANVAS_RENDERING_CONTEXT_2D as u32 || class == I_IMAGE_DATA as u32 || class == I_TEXT_METRICS as u32
-        || class == I_DOM_MATRIX as u32 || class == I_DOM_MATRIX_READ_ONLY as u32 || class == I_DATA_TRANSFER as u32 || class == ITERATOR_CLASS
+        || class == I_DOM_MATRIX as u32 || class == I_DOM_MATRIX_READ_ONLY as u32 || class == I_DATA_TRANSFER as u32 || class == I_ELEMENT_INTERNALS as u32
+        || class == I_CUSTOM_STATE_SET as u32 || class == ITERATOR_CLASS
 }
 
 impl Things {
     pub fn new() -> Things {
-        Things { entries: Vec::new(), free: Vec::new(), iterators: Vec::new(), kept: HashMap::new() }
+        Things { entries: Vec::new(), free: Vec::new(), iterators: Vec::new(), kept: HashMap::new(), inner: HashMap::new() }
     }
 
     fn entry(&self, handle: u64) -> Option<&Entry> {
@@ -152,6 +159,50 @@ impl Things {
 
     pub fn keep(&mut self, element: NodeId, handle: u64) {
         self.kept.insert(element, handle);
+    }
+
+    /// The ElementInternals of a custom element, or its CustomStateSet, once it has one.
+    pub fn inner_of(&self, element: NodeId, states: bool) -> Option<Value> {
+        let handle = self.inner.get(&(element, states)).copied()?;
+        let entry = self.entry(handle)?;
+        let is_its = match &entry.thing {
+            Thing::Internals(of) => !states && *of == element,
+            Thing::States(of, _) => states && *of == element,
+            _ => false,
+        };
+        if is_its { Some(Value::Object(entry.object)) } else { None }
+    }
+
+    pub fn keep_inner(&mut self, element: NodeId, states: bool, handle: u64) {
+        self.inner.insert((element, states), handle);
+    }
+
+    pub fn states_mut(&mut self, handle: u64) -> Option<(NodeId, &mut States)> {
+        match &mut self.entry_mut(handle)?.thing {
+            Thing::States(of, states) => Some((*of, states)),
+            _ => None,
+        }
+    }
+
+    /// The states of each custom element that has any, for the selectors that ask of them.
+    pub fn custom_states(&self) -> Vec<(NodeId, Vec<Vec<u16>>)> {
+        let mut out: Vec<(NodeId, Vec<Vec<u16>>)> = Vec::new();
+        for (&(element, is_states), &handle) in &self.inner {
+            if let (true, Some(Thing::States(of, states))) = (is_states, self.thing(handle)) {
+                if *of == element && states.len() > 0 {
+                    out.push((element, states.list()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Where an iterator that is at `index` of a thing goes on: a set of states has places that stay, and the next may be further on.
+    fn place(&self, of: u64, index: usize) -> usize {
+        match self.thing(of) {
+            Some(Thing::States(_, states)) => states.next(index),
+            _ => index,
+        }
     }
 
     /// Sets a side of a DOMRect, by its place.
@@ -282,8 +333,8 @@ impl Things {
         for slot in &self.entries {
             if let Some(entry) = slot {
                 out.links.push((entry.object, entry.holds));
-                // A control has its ValidityState, and a canvas its context, for as long as it is there.
-                if let (Thing::Validity(_) | Thing::Context(_), Value::Object(element)) = (&entry.thing, entry.holds) {
+                // A control has its ValidityState, a canvas its context and a custom element what it has of itself, for as long as it is there.
+                if let (Thing::Validity(_) | Thing::Context(_) | Thing::Internals(_) | Thing::States(..), Value::Object(element)) = (&entry.thing, entry.holds) {
                     out.links.push((element, Value::Object(entry.object)));
                 }
                 if let Thing::Request(state) = &entry.thing {
@@ -823,6 +874,10 @@ fn headers_member(agent: &mut Agent<Window>, id: u32, handle: u64, arguments: &[
 #[unconfined]
 fn pair(agent: &mut Agent<Window>, handle: u64, index: usize, budget: u32) -> Completion<Option<(Value, Value)>> {
     let (name, value) = match agent.host.things.thing(handle) {
+        Some(Thing::States(_, states)) => match states.at(index) {
+            Some(name) => (name.to_vec(), Some(name.to_vec())),
+            None => return Ok(None),
+        },
         Some(Thing::Form(form)) => match form.entries.get(index) {
             Some(entry) => (entry.name.clone(), None),
             None => return Ok(None),
@@ -867,9 +922,11 @@ fn for_each(agent: &mut Agent<Window>, this: Value, handle: u64, arguments: &[Va
         return Err(agent.type_error(b"The callback is not a function"));
     }
     let round = agent.kept.len();
-    for index in 0..usize::MAX {
+    let mut index: usize = 0;
+    for _ in 0..usize::MAX {
         agent.kept.truncate(round);
         agent.charge(1)?;
+        index = agent.host.things.place(handle, index);
         let base = agent.roots.len();
         let found = pair(agent, handle, index, budget);
         let outcome = match found {
@@ -884,6 +941,7 @@ fn for_each(agent: &mut Agent<Window>, this: Value, handle: u64, arguments: &[Va
         if !outcome? {
             break;
         }
+        index = index.saturating_add(1);
     }
     Ok(Value::Undefined)
 }
@@ -929,7 +987,14 @@ pub fn next(agent: &mut Agent<Window>, this: Value, budget: u32) -> Completion<V
 /// `next`'s steps, what it makes rooted until it returns.
 #[unconfined]
 fn next_steps(agent: &mut Agent<Window>, handle: u64, of: u64, kind: u8, index: usize, budget: u32) -> Completion<Value> {
-    let Some((name, value)) = pair(agent, of, index, budget)? else { return agent.iter_result(Value::Undefined, true) };
+    let index = agent.host.things.place(of, index);
+    let Some((name, value)) = pair(agent, of, index, budget)? else {
+        // That of a set has ended once and for all, which its place says (§24.2.6 of ECMAScript); another goes on with what is added (Web IDL §3.7.10.2).
+        if let Some(Thing::Iterator { index: at, .. }) = agent.host.things.entry_mut(handle).map(|entry| &mut entry.thing) {
+            *at = index;
+        }
+        return agent.iter_result(Value::Undefined, true);
+    };
     if let Some(entry) = agent.host.things.entry_mut(handle) {
         if let Thing::Iterator { index: at, .. } = &mut entry.thing {
             *at = index.saturating_add(1);
@@ -947,9 +1012,9 @@ fn next_steps(agent: &mut Agent<Window>, handle: u64, of: u64, kind: u8, index: 
 /// The kind of iterator that a member of an iterable interface makes, None for another member.
 fn iterates(id: u32) -> Option<u8> {
     match id {
-        URL_SEARCH_PARAMS_ENTRIES | HEADERS_ENTRIES | FORM_DATA_ENTRIES => Some(ENTRIES),
-        URL_SEARCH_PARAMS_KEYS | HEADERS_KEYS | FORM_DATA_KEYS => Some(KEYS),
-        URL_SEARCH_PARAMS_VALUES | HEADERS_VALUES | FORM_DATA_VALUES => Some(VALUES),
+        URL_SEARCH_PARAMS_ENTRIES | HEADERS_ENTRIES | FORM_DATA_ENTRIES | CUSTOM_STATE_SET_ENTRIES => Some(ENTRIES),
+        URL_SEARCH_PARAMS_KEYS | HEADERS_KEYS | FORM_DATA_KEYS | CUSTOM_STATE_SET_KEYS => Some(KEYS),
+        URL_SEARCH_PARAMS_VALUES | HEADERS_VALUES | FORM_DATA_VALUES | CUSTOM_STATE_SET_VALUES => Some(VALUES),
         _ => None,
     }
 }
@@ -999,8 +1064,11 @@ pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Valu
         let (_, object) = add(agent, ITERATOR_CLASS, prototype, Thing::Iterator { of: handle, kind, index: 0 }, this)?;
         return Ok(Some(object));
     }
-    if id == URL_SEARCH_PARAMS_FOR_EACH || id == HEADERS_FOR_EACH || id == FORM_DATA_FOR_EACH {
+    if id == URL_SEARCH_PARAMS_FOR_EACH || id == HEADERS_FOR_EACH || id == FORM_DATA_FOR_EACH || id == CUSTOM_STATE_SET_FOR_EACH {
         return Ok(Some(for_each(agent, this, handle, arguments, budget)?));
+    }
+    if class == I_ELEMENT_INTERNALS as u32 || class == I_CUSTOM_STATE_SET as u32 {
+        return internals::member(agent, id, handle, arguments, budget);
     }
     let value = if class == I_URL as u32 {
         url_member(agent, id, handle, arguments, budget)?
