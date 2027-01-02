@@ -132,7 +132,8 @@ a drag, the wheel, or a page that listens to each key.
 **`evaluate`** takes a JavaScript function expression, calls it with `args`, and awaits a promise. The value is what `JSON.stringify` would
 write: undefined is null, and a function, a cycle or a number that is not finite is `SERIALIZATION`.
 
-**`wait`** looks again as the document changes. Its `TIMEOUT` leaves the page as it is.
+**`wait`** looks again as the document changes. Its `TIMEOUT` leaves the page as it is, also in the middle of a script that runs for long. Only a page that then answers
+nothing for 60 seconds is ended.
 
 **`console`** has the last 128 messages of the session, errors of scripts and of flint's own limits among them. After a limit has ended a page,
 it has what the page logged until then, and after that a line that names the limit: ask for it once the next `navigate` has left Failed. What a page logged since `console` was asked last is lost if
