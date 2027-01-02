@@ -1,0 +1,155 @@
+//! What a custom element has of itself (HTML §4.13.7, "Element internals"): its shadow root, whether or not that is open, and the states that
+//! `:state()` asks of (§4.13.8.5).
+
+use crate::custom;
+use crate::interfaces::*;
+use crate::nodes::{done, object, object_or_null};
+use crate::things::{self, Thing};
+use crate::window::{Window, text};
+use flint_js::agent::{Abrupt, Agent, Completion};
+use flint_js::builtins::argument;
+use flint_js::value::{Value, from_u32};
+use nest::node::NodeId;
+use std::collections::HashMap;
+use std::vec::Vec;
+
+/// A set of states in the order in which they were added. Each has a number that it keeps, so that what goes over them goes on where it was, whatever is
+/// added or taken away meanwhile.
+#[derive(Clone, Drop)]
+pub struct States {
+    names: HashMap<Vec<u16>, usize>,
+    /// By their numbers, which rise.
+    entries: Vec<(usize, Vec<u16>)>,
+    last: usize,
+}
+
+impl States {
+    pub fn new() -> States {
+        States { names: HashMap::new(), entries: Vec::new(), last: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn list(&self) -> Vec<Vec<u16>> {
+        self.entries.iter().map(|(_, name)| name.clone()).collect()
+    }
+
+    /// The number of the first at `from` or after it; `usize::MAX` if there is none.
+    pub fn next(&self, from: usize) -> usize {
+        let at = self.entries.partition_point(|&(number, _)| number < from);
+        self.entries.get(at).map_or(usize::MAX, |&(number, _)| number)
+    }
+
+    /// The one of this number.
+    pub fn at(&self, number: usize) -> Option<&[u16]> {
+        let at = self.entries.partition_point(|&(known, _)| known < number);
+        match self.entries.get(at) {
+            Some((known, name)) if *known == number => Some(name.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn has(&self, name: &[u16]) -> bool {
+        self.names.contains_key(name)
+    }
+
+    /// Whether it was not there.
+    fn add(&mut self, name: Vec<u16>) -> bool {
+        if self.has(&name) {
+            return false;
+        }
+        self.last = self.last.saturating_add(1);
+        self.names.insert(name.clone(), self.last);
+        self.entries.push((self.last, name));
+        true
+    }
+
+    /// Whether it was there.
+    fn delete(&mut self, name: &[u16]) -> bool {
+        let Some(number) = self.names.remove(name) else { return false };
+        self.entries.retain(|&(known, _)| known != number);
+        true
+    }
+
+    fn clear(&mut self) -> bool {
+        let had = self.entries.len() > 0;
+        self.names = HashMap::new();
+        self.entries = Vec::new();
+        had
+    }
+}
+
+/// `attachInternals()` (§4.13.7): once for an element, and only for an autonomous custom one that its constructor has made or is making.
+#[unconfined]
+pub fn attach(agent: &mut Agent<Window>, element: NodeId) -> Completion<Value> {
+    let refusal = match custom::refuses_internals(&agent.host, element) {
+        Some(why) => Some(why),
+        None => if agent.host.things.inner_of(element, false).is_some() { Some(b"The element has its internals already".as_slice()) } else { None },
+    };
+    if let Some(why) = refusal {
+        return Err(crate::exception::throw(agent, b"NotSupportedError", why));
+    }
+    made(agent, element, false)
+}
+
+/// The element's ElementInternals or its CustomStateSet, made and kept.
+#[unconfined]
+fn made(agent: &mut Agent<Window>, element: NodeId, states: bool) -> Completion<Value> {
+    let of = object(agent, element)?;
+    let (class, thing) = if states { (I_CUSTOM_STATE_SET, Thing::States(element, States::new())) } else { (I_ELEMENT_INTERNALS, Thing::Internals(element)) };
+    let prototype = agent.host.page.interfaces.prototype(class);
+    let (handle, made) = things::add(agent, class as u32, prototype, thing, of)?;
+    agent.host.things.keep_inner(element, states, handle);
+    Ok(made)
+}
+
+/// The members of ElementInternals and of CustomStateSet, but those that go over the set; None if `id` is another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, handle: u64, arguments: &[Value], budget: u32) -> Completion<Option<Value>> {
+    if let Some(&Thing::Internals(element)) = agent.host.things.thing(handle) {
+        return Ok(Some(match id {
+            ELEMENT_INTERNALS_SHADOW_ROOT => {
+                let root = match done!(agent, agent.host.nodes.dom.shadow_root(element)) {
+                    Some(root) => if done!(agent, agent.host.nodes.dom.shadow_data(root)).for_internals { Some(root) } else { None },
+                    None => None,
+                };
+                object_or_null(agent, root)?
+            }
+            ELEMENT_INTERNALS_STATES => match agent.host.things.inner_of(element, true) {
+                Some(known) => known,
+                None => made(agent, element, true)?,
+            },
+            _ => return Ok(None),
+        }));
+    }
+    if id == CUSTOM_STATE_SET_SIZE {
+        let count = agent.host.things.states_mut(handle).map_or(0, |(_, states)| states.len());
+        return Ok(Some(Value::Number(from_u32(u32::try_from(count).unwrap_or(u32::MAX)))));
+    }
+    let name = match id {
+        CUSTOM_STATE_SET_HAS | CUSTOM_STATE_SET_ADD | CUSTOM_STATE_SET_DELETE => text(agent, argument(arguments, 0), budget)?,
+        CUSTOM_STATE_SET_CLEAR => Vec::new(),
+        _ => return Ok(None),
+    };
+    agent.charge_text(name.len() as u64)?;
+    let Some((element, states)) = agent.host.things.states_mut(handle) else { return Err(Abrupt::Defect) };
+    // `add` gives the set, `delete` and `has` whether it was there.
+    let (is_changed, given) = match id {
+        CUSTOM_STATE_SET_HAS => (false, Some(states.has(&name))),
+        CUSTOM_STATE_SET_ADD => (states.add(name), None),
+        CUSTOM_STATE_SET_DELETE => {
+            let was = states.delete(&name);
+            (was, Some(was))
+        }
+        _ => (states.clear(), None),
+    };
+    if is_changed {
+        custom::shows_otherwise(&mut agent.host, element);
+    }
+    Ok(Some(match given {
+        Some(given) => Value::Boolean(given),
+        None => if id == CUSTOM_STATE_SET_ADD { agent.host.things.inner_of(element, true).unwrap_or(Value::Undefined) } else { Value::Undefined },
+    }))
+}
