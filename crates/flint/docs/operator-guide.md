@@ -18,8 +18,8 @@ needs a setting.
 
 ## Install
 
-flint is installed with [rack](https://rattlerack.com/install) 0.458 or later, which builds it on your computer from its source. The apt package of an older
-rack refuses `--system`. On Ubuntu 24.04, get the tools that the build needs:
+flint is installed with [rack](https://rattlerack.com/install) 0.492 or later, which builds it on your computer from its source. An older rack says
+that flint needs a newer one, and does not install it. On Ubuntu 24.04, get the tools that the build needs:
 
 ```sh
 sudo apt-get install --no-install-recommends curl make cmake pkg-config patch perl xz-utils

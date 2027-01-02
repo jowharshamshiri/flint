@@ -36,7 +36,7 @@ flint --self-test
 ## What it needs
 
 - An x86-64 processor with AVX2, and Linux 6.8 or later.
-- [rack](https://rattlerack.com/install) 0.458 or later.
+- [rack](https://rattlerack.com/install) 0.492 or later.
 - For the build, about ten minutes on 4 processors, 11 GiB of free memory, 5 GB of disk and 1.6 GB of downloads, beside rack's own toolchain.
 - 512 MiB of memory for each session, or what its configuration's `limits` says.
 
