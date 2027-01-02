@@ -18,6 +18,7 @@ use crate::child::{self, Broken, CODEC_GENERATION, Child, Ended, Launcher, PageL
 use crate::events::Events;
 use crate::group::{Group, Opened};
 use crate::os;
+use crate::shared::{Change, Shared};
 use crate::view::{Document, Ends, View};
 use flint_automation::console::MAX_ENTRIES;
 use flint_automation::reply;
@@ -44,6 +45,9 @@ use flint_wire::window::{self, FromPage};
 
 /// How many bytes may wait for a process that does not read before what fills its queue is no longer read.
 const MAX_BACKLOG: usize = 4 * 1024 * 1024;
+
+/// How many may before a page is told no more of what others change, until it has read.
+const MAX_UNREAD: usize = 1024 * 1024;
 
 /// How long the addresses of a name are used again, in milliseconds, and the most names kept. Each use checks them anew.
 const NAME_MS: u64 = 60_000;
@@ -170,6 +174,8 @@ struct Page {
     command: Option<Awaited>,
     /// What the page told of its history that the session has not taken, in order.
     news: Vec<News>,
+    /// What it has of the cookies and the storage that other pages change too.
+    shared: Shared,
     /// What a page that ended had for the console, until the session takes it: each entry's severity and message.
     words: Vec<(Vec<u8>, Vec<u8>)>,
     /// The worker has said that its page ended.
@@ -185,6 +191,7 @@ impl Page {
             worker: None,
             codec: None,
             url: None,
+            shared: Shared::new(&cookie::jar(), None),
             held: VecDeque::new(),
             decoded: 0,
             jobs: Vec::new(),
@@ -621,6 +628,8 @@ impl Hub {
                 }
             }
         }
+        // What responses set is told once for a round, however many they are.
+        self.tell_shared()?;
         Ok(readable)
     }
 
@@ -636,9 +645,58 @@ impl Hub {
         }
     }
 
+    /// The jar may have changed by a page, or by a navigation, which is None: the others are to be told.
+    fn share_jar(&mut self, by: Option<u32>) {
+        if !std::mem::replace(&mut self.broker.jar_changed, false) || !self.group.has_opened() {
+            return;
+        }
+        for page in std::iter::once(&mut self.pages.own).chain(self.pages.opened.iter_mut()) {
+            page.shared.jar_changed(by == Some(page.number), &self.broker.jar, page.url.as_ref());
+        }
+    }
+
+    /// A page changed the localStorage of its origin: the others that are of it are to be told.
+    fn share_change(&mut self, by: u32, origin: &[u8], change: &Change) {
+        for page in std::iter::once(&mut self.pages.own).chain(self.pages.opened.iter_mut()) {
+            if page.number != by && page.url.as_ref().and_then(url::origin).as_deref() == Some(origin) {
+                page.shared.changed(change.clone());
+            }
+        }
+    }
+
+    /// Tells the pages that have their documents what others changed of what they share. A page that does not read is told nothing but before it
+    /// hears something else of the others, which is to find the changes that came before.
+    #[unconfined]
+    fn tell_shared(&mut self) -> Result<(), (Who, Broken)> {
+        self.share_jar(None);
+        if !self.group.has_opened() {
+            return Ok(());
+        }
+        for number in self.pages.numbers() {
+            if !self.group.is_entered(number) || self.backlog(Side::Worker(number)) > MAX_UNREAD && !self.group.is_told(number) {
+                continue;
+            }
+            let jar = &self.broker.jar;
+            let Some(page) = self.pages.get_mut(number) else { continue };
+            if !page.shared.waits() {
+                continue;
+            }
+            let told = page.shared.take(jar, page.url.as_ref());
+            let Some(worker) = page.worker.as_mut() else { continue };
+            for words in told {
+                let Some(framed) = ipc::framed(FrameKind::Window, 0, worker.generation, &words) else { continue };
+                if !worker.port.send(&framed) {
+                    return Err((Who::Worker(number), Broken::Ended));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Tells pages what they are to hear of each other.
     #[unconfined]
     pub fn tell_group(&mut self) -> Result<(), (Who, Broken)> {
+        self.tell_shared()?;
         for (number, told) in self.group.take_tellings() {
             let Some(worker) = self.pages.get_mut(number).and_then(|page| page.worker.as_mut()) else { continue };
             let Some(framed) = ipc::framed(FrameKind::Window, 0, worker.generation, &window::tell(&told)) else { continue };
@@ -817,7 +875,7 @@ impl Hub {
                 };
             }
             Event::Window => return if self.window_says(number, &frame) { self.tell_group() } else { Err(violation(Violation::Malformed)) },
-            Event::Write => return if self.write(number, &frame) { Ok(()) } else { Err(violation(Violation::Malformed)) },
+            Event::Write => return if self.write(number, &frame) { self.tell_group() } else { Err(violation(Violation::Malformed)) },
         };
         match page.command.as_mut() {
             Some(command) if command.id == id => command.take(frame, event).map_err(violation),
@@ -885,15 +943,17 @@ impl Hub {
         Ok(true)
     }
 
-    /// What the page wrote to its origin's storage or its host's cookies (ipc-v1.json, storageWrite): false for one that is none of
-    /// the protocol's, or that the session has no room for, which the page's own copy would have refused.
+    /// What the page wrote to its origin's storage or its host's cookies (ipc-v1.json, storageWrite): false for one that is none of the protocol's. One
+    /// that fits the page's own copy, and the session has no room for by what other pages wrote, is taken back there.
     #[unconfined]
     fn write(&mut self, number: u32, frame: &Frame) -> bool {
         let Some(payload) = frame.payload() else { return false };
         let text = |name: &str| -> Option<&[u8]> { Some(payload.get(name)?.as_str()?.as_bytes()) };
         let bytes = |name: &str| -> Option<Vec<u8>> { flint_transport::base64::decode(text(name)?) };
         let count = payload.len();
-        let Some(page) = self.pages.get(number).and_then(|page| page.url.clone()) else { return false };
+        let Some(known) = self.pages.get_mut(number) else { return false };
+        known.shared.wrote();
+        let Some(page) = known.url.clone() else { return false };
         let (Some(op), Some(origin)) = (text("op"), url::origin(&page)) else { return false };
         // The page speaks for its own document alone.
         if text("origin") != Some(origin.as_slice()) {
@@ -903,6 +963,7 @@ impl Hub {
             let Some(header) = bytes("value") else { return false };
             // The jar decides, as it does for a response.
             self.broker.keep(&page, &header, os::now_s(), Context::Script { is_same_site: true });
+            self.share_jar(Some(number));
             return count == 3;
         }
         let area = match text("storage") {
@@ -910,12 +971,20 @@ impl Hub {
             Some(b"session") => Area::Session,
             _ => return false,
         };
+        let address = page.to_string().into_bytes();
         if op == b"clear" {
+            if area == Area::Local && self.storage.length(&origin, area) > 0 {
+                self.share_change(number, &origin, &Change { area, key: None, value: None, old: None, url: address, is_told: true });
+            }
             self.storage.clear(&origin, area);
             return count == 3;
         }
         let Some(key) = bytes("key") else { return false };
+        let old = self.storage.get(&origin, area, &key);
         if op == b"remove" {
+            if area == Area::Local && old.is_some() {
+                self.share_change(number, &origin, &Change { area, key: Some(key.clone()), value: None, old, url: address, is_told: true });
+            }
             self.storage.remove(&origin, area, &key);
             return count == 4;
         }
@@ -923,7 +992,15 @@ impl Hub {
         if op != b"set" || count != 5 || whole::units_of(&key).is_none() || whole::units_of(&value).is_none() {
             return false;
         }
-        self.storage.set(&origin, area, &key, &value).is_ok()
+        if self.storage.set(&origin, area, &key, &value).is_err() {
+            self.broker.note([b"The storage of ".as_slice(), &origin, b" has no room for what a page wrote, by what others wrote since: it is as it was"].concat());
+            if let Some(page) = self.pages.get_mut(number) {
+                page.shared.changed(Change { area, key: Some(key), value: old, old: None, url: address, is_told: false });
+            }
+        } else if area == Area::Local && old.as_ref() != Some(&value) {
+            self.share_change(number, &origin, &Change { area, key: Some(key), value: Some(value), old, url: address, is_told: true });
+        }
+        true
     }
 
     /// Asks a page's worker something: `answered` gives the answer once all of it is here.
@@ -1334,11 +1411,17 @@ impl Hub {
                 if frame.kind == FrameKind::Reply && ok {
                     match exchange::response(frame) {
                         Ok(response) => if credentials {
+                            let mut sets = false;
                             for header in &response.headers {
                                 if route::same_name(&header.name, b"set-cookie") {
                                     self.broker.keep(&target, &header.value, os::now_s(), context);
+                                    sets = true;
                                 }
                             }
+                            if let (true, Some(page)) = (sets, self.pages.get_mut(number)) {
+                                page.shared.answered();
+                            }
+                            self.share_jar(Some(number));
                         },
                         Err(exchange::Unbelievable::Headers | exchange::Unbelievable::Value) => {}
                         Err(exchange::Unbelievable::Malformed) => return Err(violation(Violation::Malformed)),
@@ -1699,6 +1782,7 @@ impl Hub {
         page.url = url;
         page.decoded = 0;
         page.news = Vec::new();
+        page.shared = Shared::new(&self.broker.jar, page.url.as_ref());
         page.words = Vec::new();
         page.has_ended = false;
         let document = page.url.as_ref().map(|url| Document::of(generation, url));
@@ -1726,7 +1810,7 @@ impl Hub {
 /// Ends a page's processes; false if the launcher could not end one.
 #[unconfined]
 fn stop_page(launcher: &mut Launcher, page: Page) -> bool {
-    let Page { number: _, worker, codec, url: _, held: _, decoded: _, jobs: _, sent: _, command: _, news: _, words: _, has_ended: _, starved: _ } = page;
+    let Page { number: _, worker, codec, url: _, held: _, decoded: _, jobs: _, sent: _, command: _, news: _, shared: _, words: _, has_ended: _, starved: _ } = page;
     let worker = end(launcher, worker);
     end(launcher, codec) && worker
 }

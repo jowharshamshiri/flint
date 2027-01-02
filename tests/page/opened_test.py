@@ -46,6 +46,18 @@ PAGES = {
         two.eval("var tries = () => { got = open('SERVICE/other'); return got; }");
         onload = () => { one.document.body.innerHTML = '<button style="width:200px;height:40px">x</button>'; one.document.body.style.margin = 0;
             one.document.querySelector('button').onclick = () => { got = [two.tries(), open('', 'nowhere')]; }; };</script>""",
+    ("app", "/shop"): STYLE + """<title>Shop</title><button id=in>Sign in</button><iframe></iframe><script>
+        var seen = [], events = []; const inner = frames[0]; const read = () => [document.cookie.split('; ').sort(), localStorage.getItem('user'), localStorage.length, inner.localStorage.getItem('user')];
+        for (const [name, w] of [['page', window], ['frame', inner]]) w.onstorage = e => events.push([name, e.key, e.oldValue, e.newValue, e.url, e.storageArea === w.localStorage]);
+        onmessage = e => { seen.push([e.data, read()]); };
+        document.getElementById('in').onclick = () => { window.w = open('/enter'); const late = setInterval(() => { if (w.closed) { clearInterval(late); window.last = read(); } }, 1); };</script>""",
+    ("app", "/enter"): STYLE + """<title>Enter</title><button>Go on</button><script>onclick = async () => {
+        document.cookie = 'session=ada; Path=/'; localStorage.user = 'ada'; opener.postMessage('in', '*');
+        localStorage.user = 'ada'; await (await fetch('/sets')).text(); localStorage.user = 'bob'; localStorage.removeItem('none'); opener.postMessage('again', '*');
+        // What a task writes behind a message may be there with it.
+        await new Promise(r => setTimeout(r, 100)); localStorage.clear(); localStorage.clear(); document.cookie = 'session=; Path=/; Max-Age=0'; close(); };</script>""",
+    ("app", "/sets"): "x",
+    ("app", "/room"): STYLE + "<title>Room</title><button>x</button><script>window.write = (k, n) => { try { localStorage.setItem(k, 'x'.repeat(n)); return true; } catch (e) { return e.name; } }; onmessage = e => { const [k, n] = e.data; e.source.postMessage([write(k, n), localStorage.length], '*'); }</script>",
     ("app", "/frame"): STYLE + """<title>Frame</title><style>iframe{display:block;border:0;width:200px;height:120px}</style><script>
         const f = document.createElement('iframe'); f.sandbox = 'allow-same-origin allow-scripts ' + decodeURIComponent(location.search.slice(1));
         f.srcdoc = '<style>body{margin:0}button,a{display:block;width:200px;height:40px}</style><button>x</button><a target=_blank rel=opener href="SERVICE/other">y</a>'; document.documentElement.append(f);
@@ -428,6 +440,43 @@ def sandboxes(host, app, service):
                 host.until(lambda: host.newest() not in host.pages)
 
 
+def shares(host, app, service):
+    """What one page writes to cookies and storage another of its site reads, in the order in which it was written."""
+    host.servers["app"].more["/sets"] = {"Set-Cookie": "token=t1; Path=/", "Cache-Control": "no-store"}
+    host.ask("navigate", url=app + "/shop")
+    host.at(0, "Shop")
+    host.click(0, 20, 20)
+    host.at(1, "Enter")
+    host.click(1, 20, 20)
+    got = host.until(lambda: host.run("() => window.last && seen.length === 2 ? [seen, last] : null"))
+    check(got and got[0][0] == ["in", [["session=ada"], "ada", 1, "ada"]], "a window signs its user in at the site, and the opener has it in its handler", got)
+    check(got and got[0][1] == ["again", [["session=ada", "token=t1"], "bob", 1, "bob"]], "and what a response set there", got)
+    check(got and got[1] == [["token=t1"], None, 0, None], "what it wrote before it closed is there as it is closed", got)
+    enter = app + "/enter"
+    wanted = [["user", None, "ada", enter, True], ["user", "ada", "bob", enter, True], [None, None, None, enter, True]]
+    events = host.run("() => events")
+    check([e[1:] for e in events if e[0] == "page"] == wanted and [e[1:] for e in events if e[0] == "frame"] == wanted, "each change that is one is told to every document of the origin", events)
+    del host.servers["app"].more["/sets"]
+    # A page that reads again and again what it writes itself finds that, whatever the other writes meanwhile.
+    page = None
+    host.ask("navigate", url=app + "/room")
+    host.at(0, "Room")
+    host.run("() => { localStorage.clear(); document.querySelector('button').onclick = () => { window.w = open('/room'); }; }")
+    host.click(0, 20, 20)
+    page = host.until(lambda: host.newest() if len(host.told("opens")) == 2 else None)
+    host.at(page, "Room")
+    got = host.run(r"""async () => { let lost = 0, answers = 0; const more = new Promise(r => { onmessage = () => { if (++answers === 300) r(); }; });
+        for (let i = 0; i < 300; i++) { w.postMessage(['theirs' + i % 7, i], '*'); localStorage.mine = i; document.cookie = 'n=' + i;
+            do await new Promise(r => setTimeout(r)); while (i - answers > 50); if (localStorage.mine !== String(i) || /n=(\d+)/.exec(document.cookie)[1] !== String(i)) lost++; }
+        await more; return [lost, localStorage.length, localStorage.mine, /n=(\d+)/.exec(document.cookie)[1]]; }""")
+    check(got == [0, 8, "299", "299"], "no write of a page's own is undone by what comes of another", got)
+    # Both have room for it in their own copies, and the session has for one.
+    got = host.run("""async () => { localStorage.clear(); const say = m => new Promise(r => { onmessage = e => r(e.data); w.postMessage(m, '*'); });
+        const mine = write('a', 3e6), theirs = await say(['b', 3e6]); const length = localStorage.length, both = []; for (let i = 0; i < 50; i++) { both.push(await say(['c', i % 2])); await new Promise(r => setTimeout(r, 5)); }
+        return [mine, theirs[0], localStorage.getItem('a')?.length, localStorage.getItem('b')?.length, localStorage.length, both.at(-1)[1]]; }""")
+    check(got and got[0] is True and got[4] == got[5] and (got[2], got[3]) in ((3000000, None), (None, 3000000)), "where the session has no room the copies agree again", got)
+
+
 def busy(host, app, service):
     """A page that does not read keeps nobody from the others, nor from its end."""
     host.ask("navigate", url=app + "/")
@@ -462,7 +511,7 @@ def unseen(host, app, service):
     check(workers() == 1 and host.run("() => opened.closed") is True, "the opened page ends, and its memory with it", host.memory())
 
 
-PARTS = [signs_in, reaches, blocks, links, policies, outlives, deeds, sandboxes, busy, unseen]
+PARTS = [signs_in, reaches, blocks, links, policies, outlives, deeds, sandboxes, shares, busy, unseen]
 
 
 def main():
