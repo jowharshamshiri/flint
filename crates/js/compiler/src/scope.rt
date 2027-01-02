@@ -106,16 +106,68 @@ pub enum Resolution {
     Dynamic,
 }
 
+/// An identifier reference: its node, the scope that it stands in, and what it resolves to.
+#[derive(Clone, Copy)]
+struct Reference {
+    node: u32,
+    scope: u32,
+    /// The scope and the index of the declaration, or `UNRESOLVED` or `DYNAMIC` for the scope.
+    bound: (u32, u32),
+}
+
+const UNRESOLVED: u32 = u32::MAX;
+const DYNAMIC: u32 = u32::MAX - 1;
+
+/// The most nodes of a source that is compiled: the scopes and the references, of which there are at most three for a node, have marks of 32 bits.
+const MAX_NODES: usize = 1 << 29;
+
 #[derive(Drop)]
 pub struct Analysis<'a> {
     pub scopes: Vec<ScopeInfo<'a>>,
-    /// For each node, by its index: the scope it opens (functions, blocks, …), or NONE.
-    pub opens: Vec<usize>,
-    /// For each identifier reference node: the scope it stands in, or NONE.
-    pub reference_scope: Vec<usize>,
-    pub resolution: Vec<Resolution>,
+    /// For each node, by its index: twice the scope that it opens (functions, blocks, …) and 2, or for an identifier reference twice its index among the
+    /// references and 1, or 0. A script of a megabyte has a quarter of a million nodes.
+    marks: Vec<u32>,
+    references: Vec<Reference>,
     /// For each Annex B.3.3 block function: (block scope, decl index, function scope var decl index).
     pub annex_b: Vec<(usize, usize, usize, usize)>,
+}
+
+impl<'a> Analysis<'a> {
+    /// The scope that the node `index` opens, or NONE.
+    pub fn opens(&self, index: usize) -> usize {
+        match self.marks.get(index) {
+            Some(&mark) => if mark > 0 && mark % 2 == 0 { (mark / 2 - 1) as usize } else { NONE },
+            None => NONE,
+        }
+    }
+
+    fn reference(&self, index: usize) -> Option<&Reference> {
+        let mark = *self.marks.get(index)?;
+        if mark % 2 == 0 {
+            return None;
+        }
+        self.references.get((mark / 2) as usize)
+    }
+
+    /// The scope that the identifier reference `index` stands in, or NONE for another node.
+    pub fn reference_scope(&self, index: usize) -> usize {
+        match self.reference(index) {
+            Some(reference) => reference.scope as usize,
+            None => NONE,
+        }
+    }
+
+    /// What the identifier reference `index` resolves to; `Unresolved` for another node.
+    pub fn resolution(&self, index: usize) -> Resolution {
+        match self.reference(index) {
+            Some(reference) => match reference.bound {
+                (UNRESOLVED, _) => Resolution::Unresolved,
+                (DYNAMIC, _) => Resolution::Dynamic,
+                (scope, declaration) => Resolution::Binding(scope as usize, declaration as usize),
+            },
+            None => Resolution::Unresolved,
+        }
+    }
 }
 
 #[derive(Drop)]
@@ -192,9 +244,10 @@ impl<'a> Walker<'a> {
             locals: 0,
         });
         let index = self.analysis.scopes.len() - 1;
-        if let Some(slot) = self.analysis.opens.get_mut(node) {
-            if *slot == NONE {
-                *slot = index;
+        if let Some(mark) = self.analysis.marks.get_mut(node) {
+            if *mark == 0 {
+                // `MAX_NODES` bounds it.
+                *mark = u32::try_from(index).unwrap_or(0).saturating_mul(2).saturating_add(2);
             }
         }
         index
@@ -314,8 +367,20 @@ impl<'a> Walker<'a> {
 
     /// Records an identifier reference node in `scope`.
     fn reference(&mut self, node: Node<'a>, scope: usize) -> Result<(), CompileError> {
-        if let Some(slot) = self.analysis.reference_scope.get_mut(node.index()) {
-            *slot = scope;
+        let (at, stands) = (crate::index32(node.index())?, crate::index32(scope)?);
+        let next = crate::index32(self.analysis.references.len())?;
+        let Some(mark) = self.analysis.marks.get_mut(node.index()) else { return fail(node.start(), Problem::Internal) };
+        if *mark % 2 == 1 {
+            // Seen before, in a scope that another has taken the place of.
+            if let Some(known) = self.analysis.references.get_mut((*mark / 2) as usize) {
+                known.scope = stands;
+            }
+        } else {
+            if *mark != 0 {
+                return fail(node.start(), Problem::Internal);
+            }
+            *mark = next.saturating_mul(2).saturating_add(1);
+            self.analysis.references.push(Reference { node: at, scope: stands, bound: (UNRESOLVED, 0) });
         }
         if name_of(node)? == "arguments" {
             let function = self.arguments_function(scope);
@@ -964,16 +1029,15 @@ pub enum Goal {
 /// Analyzes the parsed `source`: its scopes, and where every binding lives.
 pub fn analyze<'a>(source: &'a [u8], tree: &'a Tree, goal: Goal, strict: bool) -> Result<Analysis<'a>, CompileError> {
     let count = tree.len();
-    let mut opens: Vec<usize> = Vec::new();
-    let mut reference_scope: Vec<usize> = Vec::new();
-    let mut resolution: Vec<Resolution> = Vec::new();
-    opens.resize(count, NONE);
-    reference_scope.resize(count, NONE);
-    resolution.resize(count, Resolution::Unresolved);
+    if count > MAX_NODES {
+        return fail(0, Problem::Limit);
+    }
+    let mut marks: Vec<u32> = Vec::new();
+    marks.resize(count, 0);
     let mut walker = Walker {
         tree,
         source,
-        analysis: Analysis { scopes: Vec::new(), opens, reference_scope, resolution, annex_b: Vec::new() },
+        analysis: Analysis { scopes: Vec::new(), marks, references: Vec::new(), annex_b: Vec::new() },
     };
     let root = tree.root();
     let kind = match goal {
@@ -1142,20 +1206,19 @@ fn adds_eval_vars(info: &ScopeInfo) -> bool {
 /// Resolves each identifier reference to its declaration, marking the declarations that a nested function
 /// captures, or to a lookup by name at run time where a `with`, a non-strict eval or the global scope may answer.
 fn resolve(walker: &mut Walker) -> Result<(), CompileError> {
-    let count = walker.analysis.reference_scope.len();
+    let count = walker.analysis.references.len();
     let mut index = 0;
     while index < count {
-        let scope = match walker.analysis.reference_scope.get(index) {
-            Some(&scope) => scope,
-            None => return fail(0, Problem::Internal),
+        let Some(&reference) = walker.analysis.references.get(index) else { return fail(0, Problem::Internal) };
+        let Some(node) = walker.tree.node(reference.node as usize) else { return fail(0, Problem::Internal) };
+        let name = name_of(node)?;
+        let bound = match resolve_name(walker, reference.scope as usize, name)? {
+            Resolution::Unresolved => (UNRESOLVED, 0),
+            Resolution::Dynamic => (DYNAMIC, 0),
+            Resolution::Binding(scope, declaration) => (crate::index32(scope)?, crate::index32(declaration)?),
         };
-        if scope != NONE {
-            let Some(node) = walker.tree.node(index) else { return fail(0, Problem::Internal) };
-            let name = name_of(node)?;
-            let found = resolve_name(walker, scope, name)?;
-            if let Some(slot) = walker.analysis.resolution.get_mut(index) {
-                *slot = found;
-            }
+        if let Some(known) = walker.analysis.references.get_mut(index) {
+            known.bound = bound;
         }
         index += 1;
     }
