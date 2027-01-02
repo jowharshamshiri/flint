@@ -408,6 +408,8 @@ def moved_scripts(page):
             // The parser stops at the script, which waits for the sheet: once the script is in the frame it has been prepared and has not run.
             if (when === 'before') await wait(150); else for (let i = 0; i < 1000 && !(there = source.contentDocument?.querySelector('#s > script')); i++) await wait(5);
             if (when === 'after') move(source.contentDocument);
+            // What is left where it is runs, however late; what was moved gets as long as the others take, and runs never.
+            if (when === 'never') for (let i = 0; i < 2000 && !told[which].includes(external ? 'load' : 'ran'); i++) await wait(5);
             await wait(900); told[which].push(when === 'never' ? !!there : into.getElementById('s') !== null); };
         for (const type of ['classic', 'module']) for (const external of [false, true]) { done.push(once(type, external, 'never', 'made')); for (const when of ['before', 'after']) for (const to of ['frame', 'made']) done.push(once(type, external, when, to)); }
         await Promise.all(done); return told; }""")
