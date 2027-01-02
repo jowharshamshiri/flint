@@ -659,6 +659,13 @@ host is asked. `run_module` loads, links and evaluates a module the host parsed 
 it is evaluated: the host then answers requests and runs jobs until it is settled. `import.meta` is an object with no
 properties.
 
+What is compiled is a unit, and the agent has each by a number (`Units`). A unit, and a module's record, lives as long as the realm that it was loaded in, whose
+objects its functions are: once the host has let go of a realm's window (`retire_realm`), and a collection finds no object that was made in the realm, `take_dead_realms`
+lets go of its units and modules with it. The number of one that is gone is given to no other. What runs or waits keeps its realm by its environments, which end at the
+realm's global object. So a page that keeps one object of a frame's document keeps the scripts of that document. Texts and code are not in the heap, so the host asks for
+a collection itself where a window is gone: once a quarter of the texts that the page may have came, or the heap grew by a quarter of its budget, since the last
+(`flint_webapi::window::step`).
+
 ### Limits
 
 Each task runs within docs/specification.md §11's limits, which the `flint_js` crate's agent enforces. A task is one call
