@@ -21,7 +21,7 @@ use flint_js::heap::Roots;
 use flint_js::value::{Ref, Value};
 use nest::mutate::Effect;
 use nest::name::{self, Namespace};
-use nest::node::{NodeId, ScriptState};
+use nest::node::{Dom, NodeId, ScriptState};
 use std::collections::{HashMap, VecDeque};
 use std::vec::Vec;
 
@@ -53,6 +53,8 @@ struct Definition {
     /// Undefined where it has none.
     callbacks: [Value; 5],
     observed: Vec<Vec<u16>>,
+    /// Its elements may have no shadow root by script.
+    no_shadow: bool,
     /// The elements that its constructor is upgrading, the innermost last; None once the constructor of HTMLElement gave one out.
     building: Vec<Option<NodeId>>,
 }
@@ -221,6 +223,11 @@ fn lookup(host: &Window, node: NodeId) -> Option<Place> {
     Some((realm, host.local(realm)?.registry.find(&element.local, element.is.as_ref().map(|is| is.as_slice()))?))
 }
 
+/// Whether an element's definition lets no script give it a shadow root.
+pub fn refuses_shadow(host: &Window, node: NodeId) -> bool {
+    lookup(host, node).and_then(|place| definition(host, place)).map_or(false, |definition| definition.no_shadow)
+}
+
 /// Whether an element's `is` value is this.
 fn element_is(host: &Window, node: NodeId, wanted: &[u16]) -> bool {
     host.nodes.dom.element(node).map_or(false, |element| element.is.as_ref().map_or(false, |is| is.as_slice() == wanted))
@@ -257,13 +264,17 @@ pub fn parsed(host: &mut Window) {
 /// The elements of a copy that are of a defined name are to be upgraded (DOM §4.4, "clone a single node").
 pub fn cloned(host: &mut Window, to: NodeId) -> Result<(), nest::node::Exception> {
     if host.customs.active {
-        if host.nodes.dom.node(to)?.is_element() {
-            host.customs.arrived.push(to);
-        }
-        let below = host.nodes.dom.descendant_elements(to)?;
-        host.customs.arrived.extend(below);
+        let all = elements_within(&host.nodes.dom, to)?;
+        host.customs.arrived.extend(all);
     }
     Ok(())
+}
+
+/// The elements of a tree and of the shadow trees in it, in order, its own node among them.
+fn elements_within(dom: &Dom, root: NodeId) -> Result<Vec<NodeId>, nest::node::Exception> {
+    let mut out = dom.shadow_including_subtree(root)?;
+    out.retain(|&node| dom.node(node).map_or(false, |node| node.is_element()));
+    Ok(out)
 }
 
 // ---- Reactions
@@ -717,7 +728,7 @@ fn strings_of(agent: &mut Agent<Window>, constructor: Value, name: &[u8], budget
 
 /// What `define` reads of a constructor, which its getters may make throw: its callbacks, which are rooted, and the attributes it observes.
 #[unconfined]
-fn read(agent: &mut Agent<Window>, constructor: Value, budget: u32) -> Completion<([Value; 5], Vec<Vec<u16>>)> {
+fn read(agent: &mut Agent<Window>, constructor: Value, budget: u32) -> Completion<([Value; 5], Vec<Vec<u16>>, bool)> {
     let prototype = member_value(agent, constructor, b"prototype", budget)?;
     if !prototype.is_object() {
         return Err(agent.type_error(b"The custom element constructor's prototype is no object"));
@@ -731,14 +742,14 @@ fn read(agent: &mut Agent<Window>, constructor: Value, budget: u32) -> Completio
     }
     let hears = callbacks.get(Callback::AttributeChanged as usize).map_or(false, |callback| callback.is_object());
     let observed = if !hears { Vec::new() } else { strings_of(agent, constructor, b"observedAttributes", budget)? };
-    // What it asks not to have, attachInternals and attachShadow, no element has yet.
-    strings_of(agent, constructor, b"disabledFeatures", budget)?;
+    // What it asks not to have: `internals`, which no element has yet, and `shadow`.
+    let no_shadow = strings_of(agent, constructor, b"disabledFeatures", budget)?.iter().any(|feature| name::is(feature, b"shadow"));
     if member_flag(agent, constructor, b"formAssociated", budget)? == Some(true) {
         for name in FORM_CALLBACKS {
             callback_of(agent, prototype, name, budget)?;
         }
     }
-    Ok((callbacks, observed))
+    Ok((callbacks, observed, no_shadow))
 }
 
 /// `define(name, constructor, options)`.
@@ -791,10 +802,10 @@ fn define(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Comple
     // What was read may have run script, which left this window entered again.
     agent.host.page.registry.defining = false;
     agent.roots.truncate(base);
-    let (callbacks, observed) = read?;
+    let (callbacks, observed, no_shadow) = read?;
     let is_builtin = local != wanted;
     let index = agent.host.page.registry.definitions.len();
-    agent.host.page.registry.definitions.push(Definition { name: wanted.clone(), local: local.clone(), constructor: function, callbacks, observed, building: Vec::new() });
+    agent.host.page.registry.definitions.push(Definition { name: wanted.clone(), local: local.clone(), constructor: function, callbacks, observed, no_shadow, building: Vec::new() });
     agent.host.page.registry.names.insert(wanted.clone(), index);
     agent.host.page.registry.constructors.insert(function, index);
     if !agent.host.customs.active {
@@ -802,7 +813,7 @@ fn define(agent: &mut Agent<Window>, arguments: &[Value], budget: u32) -> Comple
         agent.host.customs.stack.push(Vec::new());
     }
     // The elements of the document that were waiting for it, in tree order.
-    let elements = done!(agent, agent.host.nodes.dom.descendant_elements(agent.host.page.document));
+    let elements = done!(agent, elements_within(&agent.host.nodes.dom, agent.host.page.document));
     agent.charge(elements.len() as u64)?;
     for node in elements {
         let is_one = agent.host.nodes.dom.element(node).map_or(false, |element| element.namespace.is_html() && element.local == local)
@@ -890,10 +901,9 @@ pub fn member(agent: &mut Agent<Window>, id: u32, arguments: &[Value], budget: u
 #[unconfined]
 fn upgrade_below(agent: &mut Agent<Window>, root: Value) -> Completion<()> {
     let root = node_argument(agent, root)?;
-    let below = done!(agent, agent.host.nodes.dom.descendant_elements(root));
-    agent.charge(below.len() as u64)?;
-    try_upgrade(&mut agent.host, root);
-    for node in below {
+    let all = done!(agent, elements_within(&agent.host.nodes.dom, root));
+    agent.charge(all.len() as u64)?;
+    for node in all {
         try_upgrade(&mut agent.host, node);
     }
     Ok(())
