@@ -1,0 +1,454 @@
+//! BroadcastChannel (HTML §9.5, "broadcasting to other browsing contexts"): what one says, every other of its name hears, in the documents of its
+//! origin, here and in the session's other pages, whether or not they know each other. The other pages are told by way of the supervisor, which says
+//! whose origin it is.
+//!
+//! A document of an opaque origin has nobody else of that: its channels hear each other alone.
+
+use crate::clone::{self, Parts};
+use crate::collections::platform;
+use crate::events::member_value;
+use crate::exception;
+use crate::frames;
+use crate::interfaces::*;
+use crate::messages::{self, Due, MESSAGE};
+use crate::nodes::forget_freed;
+use crate::packed;
+use crate::pages;
+use crate::realm::Interfaces;
+use crate::text as units;
+use crate::window::{Window, text};
+use flint_js::agent::{Abrupt, Agent, Completion};
+use flint_js::builtins::argument;
+use flint_js::heap::Roots;
+use flint_js::value::{Ref, Value};
+use nest::events::Target;
+use nest::name;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::vec::Vec;
+
+/// The most channels that a page and its frames have open.
+pub const MAX_CHANNELS: usize = 1024;
+
+/// An open channel.
+#[derive(Drop)]
+struct Channel {
+    shown: Shown,
+    /// Its name, by its number among `names`.
+    name: u64,
+    /// How many messages wait for it.
+    due: u32,
+}
+
+/// What script has of a channel, one that is closed too: its object, its name as a string of the heap, and its document's realm.
+#[derive(Clone, Copy)]
+struct Shown {
+    object: Ref,
+    text: Value,
+    realm: u32,
+}
+
+/// A name that open channels have: each is kept once, so that what is looked for is compared with each name and not with each channel.
+#[derive(Drop)]
+struct Name {
+    number: u64,
+    units: Vec<u16>,
+    users: u32,
+}
+
+/// A message that waits for channels here: it is kept once, and each makes its copy in its own task.
+#[derive(Drop)]
+struct Word {
+    /// None where another page's bytes were those of no value.
+    parts: Option<Rc<Parts>>,
+    /// How many bytes are counted for it.
+    bytes: usize,
+    /// How many channels have not done with it.
+    left: usize,
+    is_foreign: bool,
+}
+
+/// The channels of a page and its frames, by their numbers among the event targets: these rise in the order in which the channels were made. No more than
+/// MAX_CHANNELS are open, and as many as the heap has are closed.
+#[derive(Drop)]
+pub struct Channels {
+    open: HashMap<u64, Channel>,
+    closed: HashMap<u64, Shown>,
+    names: Vec<Name>,
+    /// The messages that wait, by their numbers.
+    words: HashMap<u64, Word>,
+    /// The number of the next name or word.
+    next: u64,
+}
+
+impl Channels {
+    pub fn new() -> Channels {
+        Channels { open: HashMap::new(), closed: HashMap::new(), names: Vec::new(), words: HashMap::new(), next: 0 }
+    }
+
+    /// What script has of a channel, open or closed.
+    fn shown(&self, number: u64) -> Option<Shown> {
+        match self.open.get(&number) {
+            Some(channel) => Some(channel.shown),
+            None => self.closed.get(&number).copied(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn names(&self) -> usize {
+        self.names.len()
+    }
+
+    /// How many channels are open, and how many closed.
+    #[cfg(test)]
+    pub fn count(&self) -> (usize, usize) {
+        (self.open.len(), self.closed.len())
+    }
+
+    fn number(&mut self) -> u64 {
+        let number = self.next;
+        self.next = self.next.saturating_add(1);
+        number
+    }
+
+    /// How many units are compared to find a name.
+    fn cost(&self, units: &[u16]) -> u64 {
+        let mut cost: u64 = 0;
+        for name in &self.names {
+            if name.units.len() == units.len() {
+                cost = cost.saturating_add(units.len() as u64);
+            }
+        }
+        cost
+    }
+
+    fn named(&self, units: &[u16]) -> Option<u64> {
+        for name in &self.names {
+            if name.units.len() == units.len() && name.units.as_slice() == units {
+                return Some(name.number);
+            }
+        }
+        None
+    }
+
+    /// The number of a name that one channel more has.
+    fn use_name(&mut self, units: Vec<u16>) -> u64 {
+        if let Some(number) = self.named(&units) {
+            for name in &mut self.names {
+                if name.number == number {
+                    name.users = name.users.saturating_add(1);
+                }
+            }
+            return number;
+        }
+        let number = self.number();
+        self.names.push(Name { number, units, users: 1 });
+        number
+    }
+
+    /// Closes a channel, if it is open: its name goes with the last open one that has it.
+    fn close(&mut self, number: u64) {
+        let Some(channel) = self.open.remove(&number) else { return };
+        self.closed.insert(number, channel.shown);
+        for name in &mut self.names {
+            if name.number == channel.name {
+                name.users = name.users.saturating_sub(1);
+            }
+        }
+        self.names.retain(|name| name.users > 0);
+    }
+
+    /// Forgets the event target whose object a collection freed, if it was a channel.
+    pub fn forget(&mut self, number: u64) {
+        self.close(number);
+        self.closed.remove(&number);
+    }
+
+    fn word(&self, number: u64) -> Option<(Option<Rc<Parts>>, bool)> {
+        match self.words.get(&number) {
+            Some(word) => Some((word.parts.clone(), word.is_foreign)),
+            None => None,
+        }
+    }
+
+    /// The collector's roots: a channel that is open lives while somebody listens there, and while a message waits for it; and its name as long as it does.
+    pub fn trace(&self, host: &Window, out: &mut Roots) {
+        for (_, shown) in &self.closed {
+            out.links.push((shown.object, shown.text));
+        }
+        if self.open.len() == 0 {
+            return;
+        }
+        let mut heard: HashSet<u64> = HashSet::new();
+        for (target, listeners) in host.nodes.dom.all_listeners() {
+            let Target::Host(number) = target else { continue };
+            for listener in listeners {
+                if name::is(&listener.event_type, b"message") || name::is(&listener.event_type, b"messageerror") {
+                    heard.insert(*number);
+                }
+            }
+        }
+        for (number, channel) in &self.open {
+            out.links.push((channel.shown.object, channel.shown.text));
+            let is_shown = host.local(channel.shown.realm).map_or(false, |local| local.active);
+            if is_shown && (channel.due > 0 || heard.contains(number)) {
+                out.values.push(Value::Object(channel.shown.object));
+            }
+        }
+    }
+}
+
+/// `new BroadcastChannel(name)`.
+#[unconfined]
+fn make(agent: &mut Agent<Window>, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Value> {
+    let name = text(agent, argument(arguments, 0), budget)?;
+    let given = member_value(agent, new_target, b"prototype", budget)?;
+    let prototype = if given.is_object() { given } else { agent.host.page.interfaces.prototype(I_BROADCAST_CHANNEL) };
+    if agent.host.channels.open.len() >= MAX_CHANNELS {
+        // Those that nobody has any more go first. The collection is the script's to pay for: it goes over each cell, and through what they hold.
+        agent.charge(agent.heap.cells.len() as u64)?;
+        agent.charge_text(agent.heap.bytes as u64)?;
+        let base = agent.roots.len();
+        agent.roots.push(prototype);
+        agent.collect();
+        agent.roots.truncate(base);
+        forget_freed(agent)?;
+        frames::forget_dead(agent);
+        if agent.host.channels.open.len() >= MAX_CHANNELS {
+            return Err(exception::quota_exceeded(agent, b"A page has 1024 BroadcastChannels open, the most it may"));
+        }
+    }
+    let base = agent.roots.len();
+    agent.roots.push(prototype);
+    let made = made_with(agent, prototype, name);
+    agent.roots.truncate(base);
+    made
+}
+
+#[unconfined]
+fn made_with(agent: &mut Agent<Window>, prototype: Value, units: Vec<u16>) -> Completion<Value> {
+    // The name is looked for among those that there are.
+    agent.charge(agent.host.channels.names.len() as u64)?;
+    agent.charge_text(agent.host.channels.cost(&units))?;
+    let text = agent.string(&units)?;
+    agent.roots.push(text);
+    let number = agent.host.targets.new_target();
+    let made = Interfaces::create(agent, I_BROADCAST_CHANNEL, number, prototype, &[])?;
+    let Value::Object(object) = made else { return Err(Abrupt::Defect) };
+    agent.host.targets.set_target(number, object);
+    let realm = agent.host.page.realm;
+    let name = agent.host.channels.use_name(units);
+    agent.host.channels.open.insert(number, Channel { shown: Shown { object, text, realm }, name, due: 0 });
+    Ok(made)
+}
+
+/// The open channels of this name in the documents of an origin, but for the one that speaks, in the order in which they were made.
+fn hearers(host: &Window, own: Option<(u64, u32)>, origin: &[u8], name: u64) -> Vec<(u64, u32)> {
+    let mut out: Vec<(u64, u32)> = Vec::new();
+    for (&number, channel) in &host.channels.open {
+        if channel.name != name {
+            continue;
+        }
+        let Some(local) = host.local(channel.shown.realm) else { continue };
+        let is_of = match (local.origin.tuple().is_some(), own) {
+            (true, _) => local.origin.serialize() == origin,
+            (false, Some((_, speaks))) => speaks == channel.shown.realm,
+            (false, None) => false,
+        };
+        let is_own = match own {
+            Some((speaks, _)) => speaks == number,
+            None => false,
+        };
+        if is_of && !is_own && local.active {
+            out.push((number, channel.shown.realm));
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// `postMessage(message)`.
+#[unconfined]
+fn post(agent: &mut Agent<Window>, number: u64, message: Value, budget: u32) -> Completion<()> {
+    let Some(shown) = agent.host.channels.shown(number) else { return Err(Abrupt::Defect) };
+    let realm = shown.realm;
+    let Some(local) = agent.host.local(realm) else { return Ok(()) };
+    if !local.active {
+        return Ok(());
+    }
+    let (origin, is_opaque) = (local.origin.serialize(), local.origin.tuple().is_none());
+    let Some(channel) = agent.host.channels.open.get(&number) else {
+        return Err(exception::throw(agent, b"InvalidStateError", b"The channel is closed"));
+    };
+    let name = channel.name;
+    // Each open channel is looked at, and each that hears is given a task.
+    agent.charge(agent.host.channels.open.len() as u64)?;
+    let parts = clone::serialize(agent, message, &HashMap::new(), budget)?;
+    let bytes = parts.bytes;
+    let sent = post_parts(agent, (number, realm), name, &origin, is_opaque, parts);
+    agent.host.ports.give_back(bytes);
+    sent
+}
+
+/// Sends a message to all that hear it, or to none if there is no room for it.
+#[unconfined]
+fn post_parts(agent: &mut Agent<Window>, own: (u64, u32), name: u64, origin: &[u8], is_opaque: bool, parts: Parts) -> Completion<()> {
+    let hearers = hearers(&agent.host, Some(own), origin, name);
+    let written = if is_opaque || !agent.host.lately.is_shared { None } else { Some(messages::packed_parts(agent, &parts)?) };
+    let bytes = if hearers.len() == 0 { 0 } else { parts.bytes.saturating_add(hearers.len().saturating_mul(MESSAGE)) };
+    if !agent.host.ports.take_room(bytes) {
+        return Err(messages::refused(agent, b"Messages that wait hold 64 MiB, the most they may"));
+    }
+    if let Some(written) = written {
+        let mut units: Vec<u16> = Vec::new();
+        for known in &agent.host.channels.names {
+            if known.number == name {
+                units = known.units.clone();
+            }
+        }
+        let said = match agent.charge_text(units.len() as u64) {
+            Ok(()) => pages::broadcast(agent, &units, &written),
+            Err(abrupt) => Err(abrupt),
+        };
+        if let Err(abrupt) = said {
+            agent.host.ports.give_back(bytes);
+            return Err(abrupt);
+        }
+    }
+    send(agent, &hearers, Some(parts), bytes, origin, false)
+}
+
+/// Gives each of these channels a task for the message, which has so many bytes counted for it.
+#[unconfined]
+fn send(agent: &mut Agent<Window>, hearers: &[(u64, u32)], parts: Option<Parts>, bytes: usize, origin: &[u8], is_foreign: bool) -> Completion<()> {
+    if hearers.len() == 0 {
+        return Ok(());
+    }
+    let word = agent.host.channels.number();
+    let parts = match parts {
+        Some(parts) => Some(Rc::new(parts)),
+        None => None,
+    };
+    agent.host.channels.words.insert(word, Word { parts, bytes, left: hearers.len(), is_foreign });
+    for &(number, realm) in hearers {
+        if let Some(channel) = agent.host.channels.open.get_mut(&number) {
+            channel.due = channel.due.saturating_add(1);
+        }
+        messages::queue(agent, realm, Due::Broadcast { channel: number, word, origin: origin.to_vec() })?;
+    }
+    Ok(())
+}
+
+/// Another page of this origin says something to all that have a channel of this name.
+#[unconfined]
+pub fn told(agent: &mut Agent<Window>, origin: &[u8], name: &[u16], written: &[u8]) -> Completion<()> {
+    let hearers = match agent.host.channels.named(name) {
+        Some(name) => hearers(&agent.host, None, origin, name),
+        None => Vec::new(),
+    };
+    if hearers.len() == 0 {
+        agent.host.ports.note_heard();
+        return Ok(());
+    }
+    let read = match flint_transport::base64::decode(written) {
+        Some(bytes) => packed::unpack(&bytes),
+        None => None,
+    };
+    // What does not fit beside what waits here is heard of as one that cannot be read.
+    let (parts, bytes) = match read {
+        Some(read) => {
+            let bytes = read.bytes.saturating_add(hearers.len().saturating_mul(MESSAGE));
+            if agent.host.ports.take_room(bytes) { (Some(read), bytes) } else { (None, 0) }
+        }
+        None => (None, 0),
+    };
+    send(agent, &hearers, parts, bytes, origin, true)
+}
+
+/// A message is done with at one of those that it was for, heard or not: with the last of them it is gone.
+pub fn done(host: &mut Window, channel: u64, word: u64) {
+    if let Some(channel) = host.channels.open.get_mut(&channel) {
+        channel.due = channel.due.saturating_sub(1);
+    }
+    let Some(known) = host.channels.words.get_mut(&word) else { return };
+    known.left = known.left.saturating_sub(1);
+    if known.left > 0 {
+        return;
+    }
+    let Some(gone) = host.channels.words.remove(&word) else { return };
+    host.ports.give_back(gone.bytes);
+    if gone.is_foreign {
+        host.ports.note_heard();
+    }
+}
+
+/// Gives a channel of the entered document its message, if it is open still.
+#[unconfined]
+pub fn hear(agent: &mut Agent<Window>, number: u64, word: u64, origin: &[u8], budget: u32) -> Completion<()> {
+    let object = match agent.host.channels.open.get(&number) {
+        Some(channel) => Some(channel.shown.object),
+        None => None,
+    };
+    let given = agent.host.channels.word(word);
+    done(&mut agent.host, number, word);
+    let (Some(object), Some((parts, is_foreign))) = (object, given) else { return Ok(()) };
+    let base = agent.roots.len();
+    agent.roots.push(Value::Object(object));
+    // Its copy is this task's to pay for.
+    let copied = match &parts {
+        Some(parts) => match agent.charge_text(parts.bytes as u64) {
+            Ok(()) => Ok(Some(Parts { parts: parts.parts.clone(), bytes: parts.bytes })),
+            Err(abrupt) => Err(abrupt),
+        },
+        None => Ok(None),
+    };
+    let heard = match copied {
+        Ok(copy) => hear_parts(agent, number, copy, origin, is_foreign, budget),
+        Err(abrupt) => Err(abrupt),
+    };
+    agent.roots.truncate(base);
+    heard
+}
+
+#[unconfined]
+fn hear_parts(agent: &mut Agent<Window>, number: u64, parts: Option<Parts>, origin: &[u8], is_foreign: bool, budget: u32) -> Completion<()> {
+    let made = match parts {
+        Some(parts) => if is_foreign {
+            clone::deserialize_foreign(agent, parts, budget)
+        } else {
+            match clone::deserialize(agent, parts, &[], budget) {
+                Ok(value) => Ok(Some(value)),
+                Err(abrupt) => Err(abrupt),
+            }
+        },
+        None => Ok(None),
+    };
+    let given = match made {
+        Ok(given) => given,
+        Err(Abrupt::Throw(_)) => None,
+        Err(abrupt) => return Err(abrupt),
+    };
+    messages::tell(agent, Target::Host(number), given, &[], origin, Value::Null, budget)
+}
+
+/// The constructor of BroadcastChannel and its members; None if `id` is another.
+#[unconfined]
+pub fn member(agent: &mut Agent<Window>, id: u32, this: Value, arguments: &[Value], new_target: Value, budget: u32) -> Completion<Option<Value>> {
+    if id == NEW_BROADCAST_CHANNEL {
+        return Ok(Some(make(agent, arguments, new_target, budget)?));
+    }
+    if id != BROADCAST_CHANNEL_NAME && id != BROADCAST_CHANNEL_POST_MESSAGE && id != BROADCAST_CHANNEL_CLOSE {
+        return Ok(None);
+    }
+    let Some((_, number)) = platform(agent, this) else { return Err(Abrupt::Defect) };
+    if id == BROADCAST_CHANNEL_POST_MESSAGE {
+        post(agent, number, argument(arguments, 0), budget)?;
+        return Ok(Some(Value::Undefined));
+    }
+    if id == BROADCAST_CHANNEL_NAME {
+        let Some(shown) = agent.host.channels.shown(number) else { return Err(Abrupt::Defect) };
+        return Ok(Some(shown.text));
+    }
+    agent.host.channels.close(number);
+    Ok(Some(Value::Undefined))
+}
