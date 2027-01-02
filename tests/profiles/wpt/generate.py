@@ -78,6 +78,9 @@ that must have run, an uncaught error for the absent name does not fail the page
 that the feature costs the case. `ends_in`, beside `required`, is the uncaught error of another kind, exactly as testharness.js
 reports it, that the feature costs the page. `needs` is what the case runs to need the feature, checked as it is for a rule.
 
+The rules file's `hosted` names cases that an exclusion's rules match and that do run where a host shows the page and those that it opens: the page
+gate (tests/page/wpt_test.py) gives each of them one. Any other rule takes them out as it does the rest.
+
 A rule with `superseded`, `default_font_metrics`, `linguistic_analysis`, `bundled_font_coverage`, `ua_defined` or
 `outside_profile` excludes the one case it names; docs/conformance.md says when each may.
 """
@@ -1049,6 +1052,7 @@ def generate(wpt, rules, rules_name, rules_dir):
     content_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules["content"]]
     script_apis = set(rules.get("script_apis", []))
     follow = rules.get("follow_scripts", False)
+    hosted = rules.get("hosted", {})
     subtest_rules = [(re.compile(r["pattern"]), r["exclusion"]) for r in rules.get("subtests", [])]
     for name in [r[-1] for r in id_rules + content_rules + subtest_rules]:
         if name not in rules["exclusions"]:
@@ -1109,6 +1113,8 @@ def generate(wpt, rules, rules_name, rules_dir):
         page_declarations = None
         page_linked = None
         for kind, patterns, name in id_rules:
+            if name == hosted.get("exclusion") and case_id in hosted["cases"]:
+                continue
             if kind == "loads":
                 found = scenarios_matching(patterns, pages[0][1])
                 if found is not None and not found[1]:
@@ -1243,12 +1249,17 @@ def generate(wpt, rules, rules_name, rules_dir):
                 if required:
                     case["required"] = required
                 case["run"] = gate
+                if item.id in hosted.get("cases", []):
+                    case["hosted"] = True
             if wrapper is not None:
                 case["subtests"] = html5lib_subtests(wpt, wrapper.group(1), wrapper.group(2))
             if calls is not None:
                 case["subtests"] = css_subtests(item.id, calls, subtest_rules)
             cases.append(case)
 
+    lost = set(hosted.get("cases", [])) - {case["id"] for case in cases if case.get("hosted") and case["run"] == "page"}
+    if lost:
+        fail("hosted names cases that no host is for: %s" % sorted(lost))
     for pattern, r, taken in set_aside_rules:
         if taken == 0:
             fail("the set_aside rule %r matches no included case" % r["id"])

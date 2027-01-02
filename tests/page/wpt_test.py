@@ -28,12 +28,14 @@ An action of a touch or a pen is refused.
 
 import base64
 import concurrent.futures
+import fcntl
 import importlib.util
 import itertools
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -253,14 +255,72 @@ class Gone(Exception):
         self.code = code
 
 
+class Host:
+    """Shows a session's page and those that it opens (schemas/view-v1.json), which a page opens no other without, and looks at none of their
+    pictures. The window that was opened or raised last has the focus, as on a desktop, and the one before it once that is closed."""
+
+    def __init__(self):
+        theirs, self.to = os.pipe()
+        self.of, ours = os.pipe()
+        self.given = (theirs, ours)
+        # The pages in the order of their windows, the one that has the focus last.
+        self.pages = [0]
+
+    def place(self):
+        """In the process that is started: flint has its ends at 3 and 4, where either may be another's until then."""
+        ends = [fcntl.fcntl(end, fcntl.F_DUPFD, 10) for end in self.given]
+        os.dup2(ends[0], 3)
+        os.dup2(ends[1], 4)
+        for end in ends:
+            os.close(end)
+
+    def start(self):
+        for end in self.given:
+            os.close(end)
+        self.show(0, *VIEWPORT)
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def say(self, **words):
+        body = b"\x01" + json.dumps(words).encode()
+        os.write(self.to, struct.pack(">I", len(body)) + body)
+
+    def show(self, page, width, height):
+        self.say(show={"page": page, "width": width, "height": height, "scale": 1, "pages": page == 0})
+
+    def order(self, pages):
+        """Has the last of `pages` the focus, and tells it and the one that had it."""
+        before, self.pages = self.pages[-1], pages
+        if before != pages[-1]:
+            if before in pages:
+                self.say(focus={"page": before, "has": False})
+            self.say(focus={"page": pages[-1], "has": True})
+
+    def serve(self):
+        with os.fdopen(self.of, "rb") as said, os.fdopen(self.to, "wb", 0):
+            while len(head := said.read(4)) == 4:
+                body = said.read(struct.unpack(">I", head)[0])
+                words = json.loads(body[1:]) if body[:1] == b"\x01" else {}
+                try:
+                    if opens := words.get("opens"):
+                        self.show(opens["page"], min(opens["width"] or VIEWPORT[0], 3840), min(opens["height"] or VIEWPORT[1], 2160))
+                    for name in {"opens", "raise", "closes"} & words.keys():
+                        page = words[name]["page"]
+                        self.order([other for other in self.pages if other != page] + [page] * (name != "closes"))
+                except BrokenPipeError:
+                    return
+
+
 class Session:
-    def __init__(self, launcher, folder, origins, ca, env, timeout, viewport=VIEWPORT):
+    def __init__(self, launcher, folder, origins, ca, env, timeout, viewport=VIEWPORT, hosted=False):
         path = os.path.join(folder, "flint-%d.json" % threading.get_ident())
         with open(path, "w", encoding="utf-8") as out:
             json.dump({"version": 1, "allowOrigins": origins, "caBundle": ca, "timeoutMs": int(timeout * 1000),
                        "viewport": {"width": viewport[0], "height": viewport[1]}}, out)
-        self.process = subprocess.Popen([launcher, "run", "--config", path], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, env=env)
+        host = Host() if hosted else None
+        self.process = subprocess.Popen([launcher, "run", "--config", path] + ["--view"] * hosted, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, env=env, preexec_fn=host and host.place, pass_fds=(3, 4) if hosted else ())
+        if host:
+            host.start()
         self.last = 0
         # The last console entry that the page was told of, once it listens, and those whose call is not known yet.
         self.heard, self.unmarked = None, []
@@ -604,7 +664,7 @@ def main(argv):
                 session, _ = page_of(url, VIEWPORT, limit)
                 harness, subtests = {"status": "OK", "message": None}, []
             else:
-                session = Session(launcher, folder, origins, ca, env, limit)
+                session = Session(launcher, folder, origins, ca, env, limit, hosted=case.get("hosted", False))
                 report = report_of(session, url, limit)
                 if report is None:
                     harness, subtests = {"status": "TIMEOUT", "message": "testharness.js did not end"}, []
