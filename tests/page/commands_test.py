@@ -184,6 +184,10 @@ def commands(flint, origin):
         check(flint.ask(method, selector="p[", within=hosts["open"]) == "INVALID_SELECTOR", f"{method} within a host refuses a selector that does not parse")
     late = flint.ask("wait", selector=".x", within=hosts["later"], state="visible")
     check(isinstance(late, dict) and flint.ask("text", node=late["node"]) == {"text": "late"}, "wait within a host lets it make its shadow tree first", late)
+    heights = flint.ask("evaluate", source="() => { const h = document.body.appendChild(document.createElement('div')); h.textContent = 'x'; const before = h.offsetHeight > 0; "
+                        "const root = h.attachShadow({ mode: 'open', slotAssignment: 'manual' }); const bare = h.offsetHeight; const slot = root.appendChild(document.createElement('slot')); "
+                        "const empty = h.offsetHeight; slot.assign(h.firstChild); return [before, bare, empty, h.offsetHeight > 0]; }")
+    check(heights == {"value": [True, 0, 0, True]}, "what a host has is shown where its slots take it", heights)
     button = flint.ask("query", selector="button", within=hosts["open"])["node"]
     check(flint.ask("rect", node=button) == {"rect": {"x": 30, "y": 40, "width": 50, "height": 20}}, "what a shadow tree's sheet styles is laid out so", flint.ask("rect", node=button))
     flint.ask("click", node=button)
