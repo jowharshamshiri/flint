@@ -20,7 +20,8 @@ a page may use. What is left out is absent, or fails as the standards say: flint
 | Supported | Not supported |
 |---|---|
 | ECMAScript 2026: classes, modules with import maps, async functions, generators, regular expressions, BigInt, typed arrays, Proxy | SharedArrayBuffer and Atomics, WeakRef and FinalizationRegistry, Intl beyond neutral defaults, WebAssembly |
-| Custom elements: `customElements`, upgrades and callbacks, and elements that extend HTML's own by `is` | `attachInternals` and form-associated elements, registries other than the window's, `:defined` and `:state()`, shadow DOM |
+| Custom elements: `customElements`, upgrades and callbacks, and elements that extend HTML's own by `is` | `attachInternals` and form-associated elements, registries other than the window's, `:state()` |
+| Shadow trees that script makes, open and closed: slots, `slotchange`, events across them, sheets of their own, adopted ones too, `:host`, `:host()` and `::slotted()` | Shadow roots in markup, `getHTML`, `delegatesFocus`, `::part()` |
 | DOM, events, `DOMParser`, MutationObserver, timers, `requestAnimationFrame`, `matchMedia` for the width, height, orientation and color scheme, `IntersectionObserver` with a root, a root margin and thresholds, `ResizeObserver` | Workers of every kind, custom rendering APIs |
 | `performance`: `now`, `mark`, `measure`, `timing`, `getEntries` and its like, and `PerformanceObserver`, for marks, measures and the entry of the navigation | Entries of resources, paints, long tasks and input. What was before the response came, such as the connection: it is 0 |
 | `fetch`, XMLHttpRequest, FormData, Blob, FileReader, URL, TextEncoder and TextDecoder. `AbortController` and `AbortSignal`, with `timeout` and `any`, for `fetch`, `Request` and listeners | Streams: the `body` of a request or a response. WebRTC, push, notifications |
