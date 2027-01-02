@@ -112,9 +112,11 @@ gets no verdict, so what ships rests on none.
 | `@flint_supervisor`: `os::write_all`, `os::line`, `cli::fail` | `clock_gettime`, `poll`, `write` | They write to the operator or to the launcher, and wait for room until a deadline |
 | `@flint_supervisor`: `os::write_some` | `write` | It writes to a child what there is room for |
 | `@flint_supervisor`: `os::read` | `read` | It reads what the operator or a child wrote |
-| `@flint_supervisor`: `os::close` | `close` | It closes a descriptor that `open_read` or `open_fifo` opened |
+| `@flint_supervisor`: `os::close` | `close` | It closes a descriptor that `open_read` or `open_fifo` opened, or the packaged file of languages and time zones |
 | `@flint_supervisor`: `os::open_read`, `os::open_fifo` | `openat` | They open a file for reading, and a channel in the launcher's private folder |
 | `@flint_supervisor`: `os::read_file`, `os::read_packaged_ca` | `close`, `openat`, `read` | They read the configuration and the certificate authorities |
+| `@flint_supervisor`: `os::read_intl` | `read` | It reads the packaged file of languages and time zones, which the launcher gives it open |
+| `@flint_supervisor`: `os::read_packaged_intl` | `close`, `read` | It reads that file's index, by which a configuration's `timeZone` and `locale` are checked, and closes the file |
 | `@flint_supervisor`: `os::session_id` | `getrandom` | It makes the session's id |
 | `@flint_supervisor`: `events::impl-Events::flush` | `poll`, `write` | It writes the events that the program asked for, as far as there is room |
 | `@flint_supervisor`: `events::impl-Events::finish` | `clock_gettime`, `poll`, `write` | It writes the rest of an event's line that was begun, and waits for room until a deadline |
@@ -128,7 +130,8 @@ gets no verdict, so what ships rests on none.
 | `@flint_worker` | `#[unconfined]` | It is a program that does IO: it reads the supervisor's frames and answers them. Its calls are the rows below and those that `main` makes itself (`read`, `flint_wire`'s `pipe`'s `poll` and `clock_gettime`, and `prctl_set_dumpable`, by which it leaves no core dump: "The launcher boundary"), and `main` is limited to them all |
 | `@flint_worker`: `write_all`, `reply`, `send`, `send_writes` | `write` | They answer the supervisor on standard output |
 | `@flint_worker`: `screen::impl-Screen::flush` | `write` | It writes the page's pictures to the pipe that they have of their own |
-| `@flint_worker`: `self_test` | `getpid`, `getppid`, `getuid`, `openat`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `socket` | It tries what its sandbox has to refuse, and says who it is |
+| `@flint_worker`: `self_test` | `getpid`, `getppid`, `getuid`, `openat`, `prctl_get_dumpable`, `prctl_get_no_new_privs`, `preadv2`, `socket` | It tries what its sandbox has to refuse, reads the packaged file of languages and time zones, and says who it is |
+| `@flint_worker`: `intl` | `preadv2` | It reads the index of that file, and the parts that a page needs, at places that the index names |
 | `@flint_worker`: `command`, `page`, `screen` | `clock_gettime`, `getrandom`, `poll`, `preadv2`, `pwritev2` | The calls of the page's `Window` ("`flint_webapi`'s clock reads") |
 
 ## What the proof model leaves out
