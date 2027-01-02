@@ -438,21 +438,21 @@ flint enforces each of these. Where a row names a member, the configuration's `l
 | Value of `evaluate` | 1 MiB | `RESOURCE_LIMIT`; the page stays |
 | Console message; messages kept | 4096 bytes; 128 | Cut short; the oldest goes |
 
-**The first limit that a page reaches ends it.** For large pages that is often memory. Measured on this release's code on 2026-12-26, as a
-guide and not a promise:
+**The first limit that a page reaches ends it.** For large pages that is often memory. Measured on this release's code on 2027-01-02 with
+pages that `tests/budgets/large_pages.py` in flint's repository makes, as a guide and not a promise:
 
 | Page | Memory of the session |
 |---|---|
-| 5,000 short `div` elements, shown | 53 MiB, and 103 with a picture |
-| 10,000 shown | 79 MiB, and 128 with a picture |
-| 20,000 shown | 126 MiB, and 172 with a picture |
-| 49,990 shown, as many as a document may have with their texts | 296 MiB, and 328 with a picture |
-| 99,800 nodes that are not displayed | 100 MiB |
-| 3,200 shown, each with a style of its own and 200 custom properties that it inherits | 236 MiB, and 286 with a picture |
-| 58,000 CSS rules that are alike, 17 declarations each | 283 MiB |
-| 100,000 that are alike, 7 declarations each | 305 MiB |
-| 100,000 that all differ, 5 declarations each | 340 MiB |
-| One script of 9.1 MB, TypeScript's compiler 5.9.3 | 157 MiB while it is compiled and runs, 105 after. Measured on 2027-01-02 |
+| 5,000 short `div` elements, shown | 42 MiB, and 95 with a picture |
+| 10,000 shown | 66 MiB, and 117 with a picture |
+| 20,000 shown | 119 MiB, and 168 with a picture |
+| 49,990 shown, as many as a document may have with their texts | 285 MiB, and 309 with a picture |
+| 99,800 nodes within an element that is not displayed | 81 MiB |
+| 3,200 shown, each with a style of its own and 200 custom properties that it inherits | 67 MiB, and 115 with a picture |
+| 58,000 CSS rules that differ by their selectors alone, 17 declarations each | 384 MiB |
+| 100,000 of those, 7 declarations each | 322 MiB |
+| 100,000 that all differ, 5 declarations each | 417 MiB |
+| One script of 9.1 MB, TypeScript's compiler 5.9.3 | 160 MiB while it is compiled and runs, 108 after |
 
 **A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text. `navigate` with
 `wait` `domcontentloaded` leaves the layout to the first command that needs it.
@@ -463,6 +463,10 @@ each, and pass a second at 17. Wrapping columns in one another pass a second at 
 
 Drawing on a canvas counts toward the steps of its task: one for each 1,024 pixels that it could touch, and through a clip the whole canvas
 counts.
+
+**A task of many steps takes long.** A plain loop takes 1.3 to 2.6 seconds for each 10,000,000 steps on one processor, measured on 2027-01-02, and so 12 to 26 for
+the 100,000,000 that `taskSteps` may allow. Other steps may take longer. The page answers nothing in that time, and a command that waits for it ends at its
+`timeoutMs`, 30 seconds if you say nothing.
 
 What a page compiles with `eval` counts toward its steps, its heap and its memory, not toward the limit of scripts.
 

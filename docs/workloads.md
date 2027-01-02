@@ -19,6 +19,17 @@ command fails if a figure is over its bound. `--runs 1` tries a workload; the nu
 The memory is `memory.peak` of a systemd scope that holds one session and nothing else: the most that all of its processes had together, as the
 kernel counts it. The fixture's server and the measuring program are outside of it.
 
+## Large pages
+
+The table of large pages in [the API reference](../crates/flint/docs/api-reference.md#limits) is made by `tests/budgets/large_pages.py`, which makes each page too. It bounds
+nothing. Give it a `flint` by its whole path, and copy the rows that it prints:
+
+```sh
+scripts/bazel run //tests/budgets:large_pages -- /path/to/flint
+```
+
+`--script FILE` adds a page of one script, for which the table has TypeScript's compiler.
+
 ## N04: the scripted fixture
 
 `tests/budgets/app_page.py` makes an application that shows orders. Its bytes are the same in every run, and each result has their SHA-256. A
