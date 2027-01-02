@@ -238,7 +238,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `xml-documents` | §2: supported documents are UTF-8 HTML | XHTML, SVG and XML documents; the XML parser and serializer |
 | `encodings` | F03: encoding UTF-8 only | Decoding, sniffing or inheriting other encodings |
 | `document-open` | F03: document.write for active synchronous parser scripts only | `document.open`, and writes into a document with no active parser, including the `html5lib_write` wrappers |
-| `cross-origin-documents` | §2 Excluded; F14: no cross-origin frame embedding | Documents of another origin |
+| `cross-origin-documents` | §2 Excluded; F14: no cross-origin frame embedding | Documents of another origin. `declarative-shadow-dom-opt-in.html` is out with them: one of its 119 subtests waits for a message of a frame whose sandbox gives it an origin of its own, until the time of the page is up, which takes the page with it. Of the others 114 hold, and four write into a document with no active parser |
 | `window-open` | F07: APIs outside profile absent | Cases that open another window, by `window.open` or a link or form with `target=_blank`, and need more of it than flint has; the page gate runs the others, which are `hosted`, with a host that shows their windows ([below](#cases-that-open-a-window)) |
 | `range` | F04, F07: APIs outside profile absent | Range, StaticRange, Selection |
 | `shadow-dom` | the same | `::part()` with `part` and `exportparts`, `:host-context()`, `:has-slotted` |
@@ -257,7 +257,6 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `either-outcome` | §14: correcting objectively erroneous inclusion | `Node-appendChild-script-and-default-style-meta-from-fragment.html`: an alternate style sheet blocks no script, so the standard does not say whether it has loaded when the case looks |
 | `over-budget` | §11: 10 million steps a task; DOM depth 256; 100,000 live DOM nodes | The six `NodeList-static-length-getter-tampered` cases: 50 calls of 50,000 rounds in one task, over up to 51 entries. `many-slots-crash.html` and `build-deep-detached-shadow-then-append-text.html`, which nest hosts without end or 999 deep: the page ends with RESOURCE_LIMIT, as `ElementInternals-target-element-is-held-strongly.html` does, whose 100,000 hosts with their roots are twice the live nodes that a page may have. `declarative/gethtml.html`: its 6,908 subtests hold, in some four seconds, but testharness.js has not written them down when the time of the page is up |
 | `web-animations` | the same | `Element.animate` and `getAnimations`, also as WPT's helper for scrolling uses them |
-| `waits-for-postmessage` | F07: APIs outside profile absent | `declarative-shadow-dom-opt-in.html`: two of its 119 subtests wait for a message of a frame until the time of the page is up, which takes the page with them. Of the others 113 hold, and four write into a document with no active parser |
 | `image-maps` | §9: the profile is finite, and names no image map | `moveBefore-image-map.html` |
 | `pointer-events-extended` | F07: APIs outside profile absent | By subtest: coalesced and predicted events, and `pointerrawupdate` |
 | `printing` | §2 Excluded: printing | Print reftests |
