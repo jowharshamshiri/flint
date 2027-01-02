@@ -798,6 +798,8 @@ others need, by what each was seen to stop at:
   of them, those among them that call a function of `opener`;
 - a window that has the sandbox of the frame which opens it, or a frame of another origin in it;
 - a `javascript:` URL, or the navigation API;
+- a `blob:` URL: flint opens no window for one, and a link to it goes to the case's own page (`url-in-tags-revoke.window.html`, whose other subtests are
+  tests of flint's own);
 - testdriver.js within an opened window: the runner serves the session's own page.
 
 ### Properties that only a script names
