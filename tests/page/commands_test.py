@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import zlib
 
 FAILURES = []
 
@@ -39,13 +40,36 @@ setTimeout(() => { document.querySelector('#box').style.display = 'none'; }, 400
     "/exact": "<p>" + "<i></i>" * 1000,
     "/shadow": """<style>body{margin:0} button{width:10px}</style><b id=plain></b><div id=open><i class=x>light</i></div><div id=closed></div><div id=later></div><script>
 const grow = (host, mode, markup) => { const root = host.attachShadow({ mode }); root.innerHTML = markup; return root; };
-const own = grow(document.querySelector('#open'), 'open', '<style>button{position:absolute;left:30px;top:40px;width:50px;height:20px}</style><button class=x>in</button><div id=inner></div><slot></slot>');
+const own = grow(document.querySelector('#open'), 'open', '<style>button{position:absolute;left:30px;top:40px;width:50px;height:20px}</style><button class=x>in</button><input id=field style="position:absolute;left:100px;top:40px;width:150px;height:20px;border:0;padding:0;background:#ff0;color:#000;font:16px sans-serif"><select id=choice style="position:absolute;left:300px;top:40px"><option>short<option>much longer than that</select><div id=inner></div><slot></slot>');
 own.querySelector('button').onclick = e => { document.title = 'clicked ' + e.composedPath().length + e.isTrusted; };
 grow(own.querySelector('#inner'), 'closed', '<p class=x>deep</p>'); grow(document.querySelector('#closed'), 'closed', '<p class=x>shut</p>');
 setTimeout(() => grow(document.querySelector('#later'), 'open', '<p class=x>late</p>'), 200);</script>""",
     "/tall": "<body style='margin:0'><div style='height:2000px;background:#0f0'></div>",
     "/taller": "<body style='margin:0'><div style='height:4097px'></div>",
 }
+
+
+def first_rows(shot, count):
+    """The first rows of a picture, each as the bytes of its pixels: four a pixel (PNG §9, the filters)."""
+    png, at, data = base64.b64decode(shot["base64"]), 8, b""
+    while at < len(png):
+        length = int.from_bytes(png[at:at + 4], "big")
+        if png[at + 4:at + 8] == b"IDAT":
+            data += png[at + 8:at + 8 + length]
+        at += 12 + length
+    stride = 4 * shot["width"]
+    raw = zlib.decompressobj().decompress(data, count * (stride + 1))
+    rows, above = [], bytes(stride)
+    for start in range(0, len(raw), stride + 1):
+        kind, row = raw[start], bytearray(raw[start + 1:start + 1 + stride])
+        for i in range(stride if kind else 0):
+            left, up, corner = (row[i - 4], above[i], above[i - 4]) if i >= 4 else (0, above[i], 0)
+            guess = left + up - corner
+            nearest = min((abs(guess - left), 0, left), (abs(guess - up), 1, up), (abs(guess - corner), 2, corner))[2]
+            row[i] = (row[i] + [0, left, up, (left + up) // 2, nearest][kind]) & 255
+        rows.append(bytes(row))
+        above = row
+    return rows
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -184,6 +208,19 @@ def commands(flint, origin):
         check(flint.ask(method, selector="p[", within=hosts["open"]) == "INVALID_SELECTOR", f"{method} within a host refuses a selector that does not parse")
     late = flint.ask("wait", selector=".x", within=hosts["later"], state="visible")
     check(isinstance(late, dict) and flint.ask("text", node=late["node"]) == {"text": "late"}, "wait within a host lets it make its shadow tree first", late)
+    field = flint.ask("query", selector="#field", within=hosts["open"])["node"]
+    check(flint.ask("rect", node=field) == {"rect": {"x": 100, "y": 40, "width": 150, "height": 20}}, "a field in a shadow tree has its place")
+    width = flint.ask("rect", node=flint.ask("query", selector="#choice", within=hosts["open"])["node"])["rect"]["width"]
+    check(width > 100, "a select in a shadow tree is as wide as its options", width)
+    empty = flint.ask("screenshot")
+    flint.ask("click", node=field)
+    check(flint.ask("type", text="typed") == {}, "a click gives a field in a shadow tree the focus, and text goes there")
+    value = flint.ask("evaluate", source="() => document.querySelector('#open').shadowRoot.querySelector('#field').value")
+    check(value == {"value": "typed"}, "the field has the text", value)
+    flint.ask("evaluate", source="() => document.querySelector('#open').shadowRoot.activeElement.blur()")
+    dark = lambda shot: sum(1 for row in first_rows(shot, 60)[40:] for x in range(100, 250) if max(row[4 * x:4 * x + 3]) < 100)
+    drawn = flint.ask("screenshot")
+    check(dark(empty) == 0 and dark(drawn) > 30, "the picture shows the text that was typed", (dark(empty), dark(drawn)))
     heights = flint.ask("evaluate", source="() => { const h = document.body.appendChild(document.createElement('div')); h.textContent = 'x'; const before = h.offsetHeight > 0; "
                         "const root = h.attachShadow({ mode: 'open', slotAssignment: 'manual' }); const bare = h.offsetHeight; const slot = root.appendChild(document.createElement('slot')); "
                         "const empty = h.offsetHeight; slot.assign(h.firstChild); return [before, bare, empty, h.offsetHeight > 0]; }")

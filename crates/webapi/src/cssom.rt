@@ -88,6 +88,8 @@ pub struct PageSheet {
     replacing: bool,
     /// What those that say the same have in common, of which one counts for all: the number of the first of them, or its own.
     alike: u64,
+    /// Whether it is a sheet of a shadow tree's element, or imported by one: those are counted apart from the document's.
+    in_tree: bool,
     /// The text that it shares with others alike; None once it is one of its own.
     text: Option<Rc<Vec<u16>>>,
 }
@@ -139,6 +141,8 @@ pub struct Styles {
     adoptions: HashMap<u64, usize>,
     /// The texts of the sheets of shadow trees.
     texts: HashMap<Vec<u16>, Shared>,
+    /// The lists of the shadow trees' sheets that differ hold more rules together than they may.
+    crowded: bool,
     /// More sheets may apply, or hold more, than when they were counted last.
     grown: bool,
     /// The address and the referrer policy of the sheet that each URL is loaded by; the document's own are not here.
@@ -210,6 +214,7 @@ impl Styles {
             adopters: HashMap::new(),
             adoptions: HashMap::new(),
             texts: HashMap::new(),
+            crowded: false,
             grown: false,
             loaders: HashMap::new(),
             replacements: VecDeque::new(),
@@ -284,6 +289,7 @@ impl Styles {
             rules: HashMap::new(),
             replacing: false,
             alike: number,
+            in_tree: parent.and_then(|(above, _)| self.sheets.get(&above)).map_or(false, |above| above.in_tree),
             text: None,
         });
         number
@@ -303,6 +309,7 @@ impl Styles {
     pub fn share(&mut self, number: u64, text: Vec<u16>) {
         self.part(number);
         let Some(entry) = self.sheets.get_mut(&number) else { return };
+        entry.in_tree = true;
         if entry.sheet.disabled {
             return;
         }
@@ -346,21 +353,28 @@ impl Styles {
         self.sheets.get_mut(&number)
     }
 
-    /// Whether more sheets apply to the page than may (docs/specification.md §11): those of elements, with what they import, and the
-    /// adopted ones. Of those that are alike one counts.
-    fn has_too_many(&self) -> bool {
-        let mut active: HashSet<u64> = HashSet::new();
+    /// Whether more sheets apply to the page than may (docs/specification.md §11), to `document` or to its shadow trees: those of elements, with
+    /// what they import, and the adopted ones. Of those of shadow trees that are alike one counts.
+    fn has_too_many(&self, document: NodeId) -> bool {
+        let (mut own, mut within): (HashSet<u64>, HashSet<u64>) = (HashSet::new(), HashSet::new());
         for (_, entry) in &self.sheets {
             if !entry.sheet.disabled && (entry.owner.is_some() || entry.parent.is_some()) {
-                active.insert(entry.alike);
+                if entry.in_tree { &mut within } else { &mut own }.insert(entry.alike);
             }
         }
-        for (number, _) in &self.adoptions {
-            if self.sheets.get(number).map_or(false, |entry| !entry.sheet.disabled) {
-                active.insert(*number);
+        for (node, numbers) in &self.adopted {
+            for number in numbers {
+                if self.sheets.get(number).map_or(false, |entry| !entry.sheet.disabled) {
+                    if *node == document { &mut own } else { &mut within }.insert(*number);
+                }
             }
         }
-        active.len() > MAX_SHEETS
+        own.len() > MAX_SHEETS || within.len() > MAX_TREE_SHEETS
+    }
+
+    /// Whether the lists of the shadow trees' sheets hold too many rules together.
+    pub fn is_crowded(&self) -> bool {
+        self.crowded
     }
 
     /// Whether a style could not be worked out since a selector takes more steps than one may.
@@ -572,18 +586,42 @@ impl Styles {
             self.grown = self.grown || count == 0;
             self.adoptions.insert(number, count.saturating_add(1));
         }
-        for number in &before {
-            match self.adoptions.get(number).copied() {
-                Some(count) if count > 1 => {
-                    self.adoptions.insert(*number, count - 1);
-                }
-                _ => {
-                    self.adoptions.remove(number);
-                }
-            }
+        for number in before {
+            self.unadopt(number);
         }
         self.adopted.insert(node, numbers);
         self.sheets_changed = true;
+    }
+
+    /// Puts a sheet at a place of those that a document or a shadow root adopted, at their end or in place of one.
+    fn put_adopted(&mut self, node: NodeId, at: usize, number: u64) {
+        let count = self.adoptions.get(&number).copied().unwrap_or(0);
+        self.grown = self.grown || count == 0;
+        self.adoptions.insert(number, count.saturating_add(1));
+        let numbers = self.adopted.entry(node).or_insert(Vec::new());
+        let before = match numbers.get_mut(at) {
+            Some(place) => Some(std::mem::replace(place, number)),
+            None => {
+                numbers.push(number);
+                None
+            }
+        };
+        if let Some(before) = before {
+            self.unadopt(before);
+        }
+        self.sheets_changed = true;
+    }
+
+    /// Counts one adoption of a sheet less.
+    fn unadopt(&mut self, number: u64) {
+        match self.adoptions.get(&number).copied() {
+            Some(count) if count > 1 => {
+                self.adoptions.insert(number, count - 1);
+            }
+            _ => {
+                self.adoptions.remove(&number);
+            }
+        }
     }
 
     /// The sheets that a document or a shadow root adopted.
@@ -716,12 +754,12 @@ fn sheets_of_trees(host: &Window) -> Result<Vec<(NodeId, Vec<u64>)>, Exception> 
         if root != document && dom.shadow_including_root(root)? != document {
             continue;
         }
-        let numbers = styles.adopted_by(root);
-        for (at, &number) in numbers.iter().enumerate() {
-            // One that is there twice counts at its last place.
-            if !numbers.iter().skip(at.saturating_add(1)).any(|&later| later == number) {
-                add(root, number);
-            }
+        // One that is there twice counts at its last place.
+        let mut known: HashSet<u64> = HashSet::new();
+        let mut last: Vec<u64> = styles.adopted_by(root).iter().rev().copied().filter(|number| known.insert(*number)).collect();
+        last.reverse();
+        for number in last {
+            add(root, number);
         }
     }
     Ok(out)
@@ -823,6 +861,39 @@ fn given(host: &Window) -> Result<Given, Exception> {
         sheets.push(sheet);
     }
     Ok((sheets, top, trees, loaders))
+}
+
+/// How many rules the lists hold together that shadow trees have of these sheets, with what those import: each list keeps its rules by itself,
+/// though a sheet may be in many.
+fn rules_of_trees(sheets: &[Sheet], trees: &Trees) -> usize {
+    // By each sheet's place, its rules with those of what it imports, which comes after it.
+    let mut counts: Vec<usize> = sheets.iter().map(|sheet| sheet.rules.len()).collect();
+    for place in (0..sheets.len()).rev() {
+        let Some(sheet) = sheets.get(place) else { continue };
+        let mut more: usize = 0;
+        for rule in &sheet.rules {
+            if let Rule::Import { sheet: Some(under), .. } = rule {
+                more = more.saturating_add(counts.get(*under).copied().unwrap_or(0));
+            }
+        }
+        if let Some(count) = counts.get_mut(place) {
+            *count = count.saturating_add(more);
+        }
+    }
+    let mut out: usize = 0;
+    for order in &trees.orders {
+        for place in order {
+            out = out.saturating_add(counts.get(*place).copied().unwrap_or(0));
+        }
+    }
+    out
+}
+
+/// The page's sheets for its computer, or ResourceLimit where its shadow trees' lists hold too many rules.
+fn given_within_bounds(host: &mut Window) -> Result<Given, Exception> {
+    let found = given(host)?;
+    host.page.styles.crowded = rules_of_trees(&found.0, &found.2) > MAX_TREE_RULES;
+    if host.page.styles.crowded { Err(Exception::ResourceLimit) } else { Ok(found) }
 }
 
 /// Whether a declaration has a URL, or may have one once its var() and attr() are substituted.
@@ -1159,7 +1230,7 @@ pub fn refresh_within(host: &mut Window, depth: usize) -> Result<(), Exception> 
     let sheets_changed = host.page.styles.sheets_changed;
     let tree_changed = host.page.styles.tree_changed;
     if host.page.styles.computer.is_none() {
-        let (sheets, top, trees, loaders) = given(host)?;
+        let (sheets, top, trees, loaders) = given_within_bounds(host)?;
         host.page.styles.loaders = loaders;
         let mut computer = Computer::with_sheets(&host.nodes.dom, document, width, height, sheets, top, trees)?;
         computer.live = true;
@@ -1170,7 +1241,7 @@ pub fn refresh_within(host: &mut Window, depth: usize) -> Result<(), Exception> 
         }
         host.page.styles.computer = Some(computer);
     } else if sheets_changed {
-        let (sheets, top, trees, loaders) = given(host)?;
+        let (sheets, top, trees, loaders) = given_within_bounds(host)?;
         host.page.styles.loaders = loaders;
         if let Some(computer) = &mut host.page.styles.computer {
             computer.set_sheets(&host.nodes.dom, document, sheets, top, trees)?;
@@ -1826,19 +1897,27 @@ fn moved(rule: Rule, by: usize) -> Rule {
     }
 }
 
-/// How many style sheets may apply to a page (docs/specification.md §11).
+/// How many style sheets may apply to a document, and how many that differ to its shadow trees (docs/specification.md §11).
 const MAX_SHEETS: usize = 100;
+const MAX_TREE_SHEETS: usize = 1000;
+
+/// How many rules the lists of sheets may hold together that the shadow trees have and that differ. Each list keeps what its rules ask for, some
+/// 300 bytes a rule beside the rule itself, so these are some 60 MB.
+const MAX_TREE_RULES: usize = 200_000;
 
 /// Ends the page if its sheets are more, or hold more, than a session's may (docs/specification.md §11). What gives a sheet rules, or
 /// has one apply, asks this before anything is worked out of them.
 #[unconfined]
 pub fn check_rules(agent: &mut Agent<Window>) -> Completion<()> {
     let grown = std::mem::replace(&mut agent.host.page.styles.grown, false);
-    if grown && agent.host.page.styles.has_too_many() {
-        return Err(agent.host.pass(b"More than 100 style sheets apply to the page"));
+    if grown && agent.host.page.styles.has_too_many(agent.host.page.document) {
+        return Err(agent.host.pass(b"More than 100 style sheets apply to the document, or more than 1000 that differ to its shadow trees"));
     }
     if grown && agent.host.page.styles.holds_too_much() {
         return Err(agent.host.pass(b"The page's style sheets hold more than 100000 rules, or too many or too long declarations"));
+    }
+    if agent.host.page.styles.is_crowded() {
+        return Err(agent.host.pass(b"The lists of style sheets of the page's shadow trees hold more than 200000 rules together"));
     }
     if agent.host.page.styles.has_refused_selector() {
         return Err(agent.host.pass(b"A selector of the page's style sheets takes more than 268435456 steps to match"));
@@ -1889,6 +1968,12 @@ fn adopted(agent: &mut Agent<Window>, node: NodeId, budget: u32) -> Completion<V
     let made = make_adopted(agent, budget);
     agent.roots.truncate(base);
     let array = made?;
+    // The last collection may have freed the array of another root, whose cell this one took: what was kept by that is forgotten before
+    // something is kept by it again.
+    agent.roots.push(array);
+    let forgotten = nodes::forget_freed(agent);
+    agent.roots.truncate(base);
+    forgotten?;
     let Value::Object(proxy) = array else { return Err(Abrupt::Defect) };
     let Some(Value::Object(target)) = agent.proxy_of(proxy).map(|slots| slots.target) else { return Err(Abrupt::Defect) };
     agent.host.page.styles.adopters.insert(target, node);
@@ -2004,12 +2089,7 @@ fn set_adopted(agent: &mut Agent<Window>, node: NodeId, target: Ref, index: u32,
     if !agent.host.page.styles.get(number).map_or(false, |entry| entry.base.is_some()) {
         return Err(exception::throw(agent, b"NotAllowedError", b"The document can only adopt a style sheet that was made for it without an element"));
     }
-    let mut numbers = agent.host.page.styles.adopted_by(node).to_vec();
-    match numbers.get_mut(at) {
-        Some(place) => *place = number,
-        None => numbers.push(number),
-    }
-    agent.host.page.styles.set_adopted(node, numbers);
+    agent.host.page.styles.put_adopted(node, at, number);
     check_rules(agent)?;
     agent.set(target, Key::Index(index), value, Value::Object(target), budget)
 }
@@ -2040,6 +2120,7 @@ fn adopt(agent: &mut Agent<Window>, node: NodeId, given: Value, budget: u32) -> 
 fn adopt_steps(agent: &mut Agent<Window>, node: NodeId, given: Value, budget: u32) -> Completion<Value> {
     let values = agent.iterable_to_list(given, budget)?;
     agent.roots.extend_from_slice(&values);
+    agent.charge(values.len() as u64)?;
     for &value in &values {
         sheet_number(agent, value)?;
     }
