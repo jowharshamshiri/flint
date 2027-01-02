@@ -386,7 +386,8 @@ static void clear_item(struct item *item) {
   *item = (struct item){0};
 }
 
-struct flint_view {
+// The two streams, which a session's page and those that it opened have in common, and what happened to any of them.
+struct stream {
   int from, to;
   enum flint_view_status status;
   char why[160];
@@ -394,10 +395,26 @@ struct flint_view {
   uint8_t header[4];
   size_t header_length, wanted;
   struct bytes frame;
-  // What waits to be written, how much of it was, and where its last frame begins if that is a move of the pointer.
+  // What waits to be written, how much of it was, and where its last frame begins if that is a move of the pointer over the page `mover`.
   struct bytes queue;
   size_t sent, last_move;
   bool ends_in_move;
+  int mover;
+  // The events that wait, from `first` on; the one before was given last.
+  struct item *items;
+  size_t first, count, room;
+  struct item given;
+  // The session's own page, and behind it those that were opened.
+  flint_view *views;
+};
+
+struct flint_view {
+  struct stream *stream;
+  flint_view *next;
+  // As flint counts the pages: 0 is the session's own.
+  int number;
+  // Flint said that the page is no more: the view is there for that event alone, and nothing else is of it.
+  bool closed;
   uint64_t inputs;
   struct page page, shown;
   bool has_page, has_shown;
@@ -409,18 +426,14 @@ struct flint_view {
   int float_x, float_y;
   struct flint_view_rect caret;
   char cursor[32];
-  // The events that wait, from `first` on; the one before was given last.
-  struct item *items;
-  size_t first, count, room;
-  struct item given;
 };
 
 static enum flint_view_status stop(flint_view *view, enum flint_view_status status, const char *why) {
-  if (view->status == FLINT_VIEW_OK) {
-    view->status = status;
-    snprintf(view->why, sizeof view->why, "%s", why);
+  if (view->stream->status == FLINT_VIEW_OK) {
+    view->stream->status = status;
+    snprintf(view->stream->why, sizeof view->stream->why, "%s", why);
   }
-  return view->status;
+  return view->stream->status;
 }
 
 static void no_memory(flint_view *view) { stop(view, FLINT_VIEW_MEMORY, "there is no memory for what flint said"); }
@@ -428,19 +441,38 @@ static void no_memory(flint_view *view) { stop(view, FLINT_VIEW_MEMORY, "there i
 static void broken(flint_view *view, const char *why) { stop(view, FLINT_VIEW_BROKEN, why); }
 
 static struct item *add_item(flint_view *view, enum flint_view_event_type type) {
-  if (view->count == view->room) {
-    size_t room = view->room == 0 ? 16 : view->room * 2;
-    struct item *items = room > SIZE_MAX / sizeof *items ? NULL : realloc(view->items, room * sizeof *items);
+  if (view->stream->count == view->stream->room) {
+    size_t room = view->stream->room == 0 ? 16 : view->stream->room * 2;
+    struct item *items = room > SIZE_MAX / sizeof *items ? NULL : realloc(view->stream->items, room * sizeof *items);
     if (items == NULL) {
       no_memory(view);
       return NULL;
     }
-    view->items = items;
-    view->room = room;
+    view->stream->items = items;
+    view->stream->room = room;
   }
-  struct item *item = &view->items[view->count++];
-  *item = (struct item){.event.type = type};
+  struct item *item = &view->stream->items[view->stream->count++];
+  *item = (struct item){.event.type = type, .event.view = view};
   return item;
+}
+
+static flint_view *add_view(struct stream *stream, int number) {
+  flint_view *view = calloc(1, sizeof *view);
+  if (view == NULL) return NULL;
+  view->stream = stream;
+  view->number = number;
+  view->scale = 1;
+  strcpy(view->cursor, "default");
+  flint_view **last = &stream->views;
+  while (*last != NULL) last = &(*last)->next;
+  *last = view;
+  return view;
+}
+
+static flint_view *find_view(const struct stream *stream, uint64_t number) {
+  flint_view *view = stream->views;
+  while (view != NULL && (view->closed || (uint64_t)view->number != number)) view = view->next;
+  return view;
 }
 
 flint_view *flint_view_new(int from, int to) {
@@ -449,29 +481,40 @@ flint_view *flint_view_new(int from, int to) {
     int flags = fcntl(ends[i], F_GETFL);
     if (flags < 0 || fcntl(ends[i], F_SETFL, flags | O_NONBLOCK) < 0 || fcntl(ends[i], F_SETFD, FD_CLOEXEC) < 0) return NULL;
   }
-  flint_view *view = calloc(1, sizeof *view);
-  if (view == NULL) return NULL;
-  view->from = from;
-  view->to = to;
-  view->scale = 1;
-  strcpy(view->cursor, "default");
+  struct stream *stream = calloc(1, sizeof *stream);
+  if (stream == NULL) return NULL;
+  stream->from = from;
+  stream->to = to;
+  flint_view *view = add_view(stream, 0);
+  if (view == NULL) free(stream);
   return view;
 }
 
-void flint_view_free(flint_view *view) {
-  if (view == NULL) return;
-  close(view->from);
-  close(view->to);
-  for (size_t i = view->first; i < view->count; i++) clear_item(&view->items[i]);
-  clear_item(&view->given);
-  free(view->items);
+// Takes a view out of its stream's.
+static void drop_view(flint_view *view) {
+  flint_view **at = &view->stream->views;
+  while (*at != view) at = &(*at)->next;
+  *at = view->next;
   clear_page(&view->page);
   clear_page(&view->shown);
   clear_layer(&view->layers[0]);
   clear_layer(&view->layers[1]);
-  free(view->frame.data);
-  free(view->queue.data);
   free(view);
+}
+
+void flint_view_free(flint_view *view) {
+  // That of an opened page goes with the page, or with the session's own.
+  if (view == NULL || view->number != 0) return;
+  struct stream *stream = view->stream;
+  close(stream->from);
+  close(stream->to);
+  for (size_t i = stream->first; i < stream->count; i++) clear_item(&stream->items[i]);
+  clear_item(&stream->given);
+  free(stream->items);
+  while (stream->views != NULL) drop_view(stream->views);
+  free(stream->frame.data);
+  free(stream->queue.data);
+  free(stream);
 }
 
 // ---- Starting
@@ -581,9 +624,9 @@ static void no_whole(flint_view *view, struct layer *layer) {
   if (!view->hid) broken(view, "the first picture of a size is not whole");
 }
 
-static void take_picture(flint_view *view, const uint8_t *body, size_t length) {
+static void take_picture(flint_view *own, const uint8_t *body, size_t length) {
   if (length < HEAD) {
-    broken(view, "a picture's head is not whole");
+    broken(own, "a picture's head is not whole");
     return;
   }
   uint64_t number = big_endian(body, 4), generation = big_endian(body + 4, 8), input = big_endian(body + 14, 8);
@@ -594,10 +637,12 @@ static void take_picture(flint_view *view, const uint8_t *body, size_t length) {
   uint64_t whole_width = sizes[0], whole_height = sizes[1], left = sizes[2], top = sizes[3], across = sizes[4], down = sizes[5];
   if (kind > 1 || last > 1 || whole_width > MOST_WIDTH || whole_height > MOST_HEIGHT || across == 0 || down == 0 || left + across > whole_width ||
       top + down > whole_height || length - HEAD != across * down * 4) {
-    broken(view, "a picture's head is none that the view has");
+    broken(own, "a picture's head is none that the view has");
     return;
   }
-  if (number != 0) return;
+  // One of a page that is closed, or that the application does not know, is for nobody.
+  flint_view *view = find_view(own->stream, number);
+  if (view == NULL) return;
   if (!view->has_page || generation != view->page.told.generation) {
     broken(view, "a picture is of a page that flint did not tell of");
     return;
@@ -647,8 +692,8 @@ static void take_picture(flint_view *view, const uint8_t *body, size_t length) {
   layer->picture = (struct flint_view_picture){width, height, layer->pixels, input};
   struct flint_view_rect changed = layer->changed;
   layer->changed = (struct flint_view_rect){0};
-  struct item *item = view->count > view->first ? &view->items[view->count - 1] : NULL;
-  if (item != NULL && item->event.type == FLINT_VIEW_EVENT_PICTURE && item->event.layer == (enum flint_view_layer)kind) {
+  struct item *item = view->stream->count > view->stream->first ? &view->stream->items[view->stream->count - 1] : NULL;
+  if (item != NULL && item->event.type == FLINT_VIEW_EVENT_PICTURE && item->event.view == view && item->event.layer == (enum flint_view_layer)kind) {
     item->event.changed = around(item->event.changed, changed);
   } else if ((item = add_item(view, FLINT_VIEW_EVENT_PICTURE)) != NULL) {
     item->event.layer = (enum flint_view_layer)kind;
@@ -684,7 +729,7 @@ static void take_page(flint_view *view, struct value words) {
       !to_flag(member(words, "loaded"), &page.told.loaded)) {
     broken(view, "a page is not told of as the view has it");
   }
-  if (view->status != FLINT_VIEW_OK) {
+  if (view->stream->status != FLINT_VIEW_OK) {
     clear_page(&page);
     return;
   }
@@ -711,7 +756,7 @@ static bool take_place(struct value at, bool sized, struct flint_view_rect *out)
 
 static void take_dialog(flint_view *view, struct value open) {
   static const char *const kinds[] = {"\"alert\"", "\"confirm\"", "\"prompt\"", "\"leave\""};
-  struct item asked = {.event.type = FLINT_VIEW_EVENT_DIALOG};
+  struct item asked = {.event.type = FLINT_VIEW_EVENT_DIALOG, .event.view = view};
   int kind = 0;
   while (kind < 4 && !is(member(open, "kind"), kinds[kind])) kind++;
   // One of a kind that this does not know is no question that it could ask: flint dismisses it in time.
@@ -726,7 +771,7 @@ static void take_dialog(flint_view *view, struct value open) {
     asked.text = text_member(view, open, "text", NULL);
     asked.offered = text_member(view, open, "offered", NULL);
   }
-  struct item *item = view->status == FLINT_VIEW_OK ? add_item(view, FLINT_VIEW_EVENT_DIALOG) : NULL;
+  struct item *item = view->stream->status == FLINT_VIEW_OK ? add_item(view, FLINT_VIEW_EVENT_DIALOG) : NULL;
   if (item != NULL) {
     *item = asked;
   } else {
@@ -734,33 +779,60 @@ static void take_dialog(flint_view *view, struct value open) {
   }
 }
 
-static void take_words(flint_view *view, const char *text, size_t length) {
+// Flint opened a page, by the page `by`, for which there is a view from now on.
+static void take_opened(flint_view *own, struct value words, int number) {
+  int by = 0, width = 0, height = 0;
+  bool popup = false;
+  struct value across = member(words, "width"), down = member(words, "height");
+  if (number <= 0 || find_view(own->stream, (uint64_t)number) != NULL || !to_whole(member(words, "by"), &by) || !to_flag(member(words, "popup"), &popup) ||
+      (!is(across, "null") && !to_whole(across, &width)) || (!is(down, "null") && !to_whole(down, &height))) {
+    broken(own, "a page that is opened is not told of as the view has it");
+    return;
+  }
+  flint_view *view = add_view(own->stream, number);
+  struct item *item = view != NULL ? add_item(view, FLINT_VIEW_EVENT_OPENED) : NULL;
+  if (item == NULL) {
+    no_memory(own);
+    return;
+  }
+  item->event.opener = by < 0 ? NULL : find_view(own->stream, (uint64_t)by);
+  item->event.popup = popup;
+  item->event.width = width;
+  item->event.height = height;
+}
+
+static void take_words(flint_view *own, const char *text, size_t length) {
   struct value root = {past_space(text, text + length), text + length};
   const char *end = is_utf8(text, length) ? past_value(root.at, root.end, 0) : NULL;
   if (end == NULL || past_space(end, root.end) != root.end || *root.at != '{') {
-    broken(view, "what flint said is no JSON object");
+    broken(own, "what flint said is no JSON object");
     return;
   }
   root.end = end;
   struct value ended = member(root, "ended");
   if (ended.at != NULL) {
-    char *why = text_member(view, ended, "reason", NULL);
-    if (why != NULL) stop(view, FLINT_VIEW_ENDED, why);
+    char *why = text_member(own, ended, "reason", NULL);
+    if (why != NULL) stop(own, FLINT_VIEW_ENDED, why);
     free(why);
     return;
   }
-  static const char *const names[] = {"page", "cursor", "float", "caret", "copied", "dialog", "unused", "leave", "holder"};
+  static const char *const names[] = {"page", "cursor", "float", "caret", "copied", "dialog", "unused", "leave", "holder", "opens", "closes", "raise"};
   struct value words = {NULL, NULL};
   size_t name = 0;
   while (name < sizeof names / sizeof names[0] && (words = member(root, names[name])).at == NULL) name++;
   int page = 0;
-  // Words that this does not know are of a later flint, and those of another page than the session's are for who shows that.
+  // Words that this does not know are of a later flint, and those of a page that is not there are for nobody.
   if (words.at == NULL) return;
   if (!to_whole(member(words, "page"), &page)) {
-    broken(view, "a word of flint's is of no page");
+    broken(own, "a word of flint's is of no page");
     return;
   }
-  if (page != 0) return;
+  if (name == 9) {
+    take_opened(own, words, page);
+    return;
+  }
+  flint_view *view = page < 0 ? NULL : find_view(own->stream, (uint64_t)page);
+  if (view == NULL) return;
   struct value at = member(words, "at");
   struct flint_view_rect place = {0};
   struct item *item = NULL;
@@ -825,6 +897,15 @@ static void take_words(flint_view *view, const char *text, size_t length) {
       }
       if ((item = add_item(view, FLINT_VIEW_EVENT_LEAVE)) != NULL) item->event.back = back;
       break;
+    case 10:
+      // What is told of it goes with the event, and it with the next one.
+      if (page == 0) break;
+      view->closed = true;
+      add_item(view, FLINT_VIEW_EVENT_CLOSED);
+      break;
+    case 11:
+      add_item(view, FLINT_VIEW_EVENT_RAISE);
+      break;
     default:
       if (!to_flag(member(words, "host"), &view->held)) {
         broken(view, "nobody has the page");
@@ -836,35 +917,35 @@ static void take_words(flint_view *view, const char *text, size_t length) {
 
 // Takes bytes of the stream: as many as came, in frames that may begin and end anywhere in them.
 static void take_bytes(flint_view *view, const uint8_t *data, size_t length) {
-  while (length > 0 && view->status == FLINT_VIEW_OK) {
-    if (view->wanted == 0) {
-      view->header[view->header_length++] = *data++;
+  while (length > 0 && view->stream->status == FLINT_VIEW_OK) {
+    if (view->stream->wanted == 0) {
+      view->stream->header[view->stream->header_length++] = *data++;
       length--;
-      if (view->header_length < 4) continue;
-      view->header_length = 0;
-      view->wanted = (size_t)big_endian(view->header, 4);
-      view->frame.length = 0;
-      if (view->wanted == 0 || view->wanted > MOST_FRAME) {
+      if (view->stream->header_length < 4) continue;
+      view->stream->header_length = 0;
+      view->stream->wanted = (size_t)big_endian(view->stream->header, 4);
+      view->stream->frame.length = 0;
+      if (view->stream->wanted == 0 || view->stream->wanted > MOST_FRAME) {
         broken(view, "a frame has a length that none has");
         return;
       }
       continue;
     }
-    size_t part = view->wanted - view->frame.length < length ? view->wanted - view->frame.length : length;
+    size_t part = view->stream->wanted - view->stream->frame.length < length ? view->stream->wanted - view->stream->frame.length : length;
     // The memory grows with what came, and not with what a length says.
-    if (!append(&view->frame, data, part)) {
+    if (!append(&view->stream->frame, data, part)) {
       no_memory(view);
       return;
     }
     data += part;
     length -= part;
-    if (view->frame.length < view->wanted) continue;
-    view->wanted = 0;
-    const uint8_t *body = (const uint8_t *)view->frame.data;
+    if (view->stream->frame.length < view->stream->wanted) continue;
+    view->stream->wanted = 0;
+    const uint8_t *body = (const uint8_t *)view->stream->frame.data;
     if (body[0] == WORDS) {
-      take_words(view, view->frame.data + 1, view->frame.length - 1);
+      take_words(view, view->stream->frame.data + 1, view->stream->frame.length - 1);
     } else if (body[0] == PICTURE) {
-      take_picture(view, body + 1, view->frame.length - 1);
+      take_picture(view, body + 1, view->stream->frame.length - 1);
     } else {
       broken(view, "a frame is of a kind that none is");
     }
@@ -873,30 +954,33 @@ static void take_bytes(flint_view *view, const uint8_t *data, size_t length) {
 
 enum flint_view_status flint_view_take(flint_view *view) {
   uint8_t data[65536];
-  for (size_t taken = 0; view->status == FLINT_VIEW_OK && taken < MOST_TAKEN;) {
-    ssize_t count = read(view->from, data, sizeof data);
+  for (size_t taken = 0; view->stream->status == FLINT_VIEW_OK && taken < MOST_TAKEN;) {
+    ssize_t count = read(view->stream->from, data, sizeof data);
     if (count > 0) {
       take_bytes(view, data, (size_t)count);
       taken += (size_t)count;
     } else if (count == 0) {
-      stop(view, FLINT_VIEW_ENDED, view->wanted > 0 || view->header_length > 0 ? "flint ended within a frame" : "flint ended");
+      stop(view, FLINT_VIEW_ENDED, view->stream->wanted > 0 || view->stream->header_length > 0 ? "flint ended within a frame" : "flint ended");
     } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
       break;
     } else if (errno != EINTR) {
       stop(view, FLINT_VIEW_SYSTEM, strerror(errno));
     }
   }
-  return view->status;
+  return view->stream->status;
 }
 
 bool flint_view_next(flint_view *view, struct flint_view_event *event) {
-  clear_item(&view->given);
-  if (view->first == view->count) {
-    view->first = view->count = 0;
+  struct stream *stream = view->stream;
+  // The view of a page that is closed was there for that event still.
+  if (stream->given.event.type == FLINT_VIEW_EVENT_CLOSED && stream->given.event.view != NULL) drop_view(stream->given.event.view);
+  clear_item(&stream->given);
+  if (stream->first == stream->count) {
+    stream->first = stream->count = 0;
     return false;
   }
-  view->given = view->items[view->first++];
-  struct item *item = &view->given;
+  stream->given = stream->items[stream->first++];
+  struct item *item = &stream->given;
   item->event.text = item->event.type == FLINT_VIEW_EVENT_COPIED ? item->text : NULL;
   if (item->asks) {
     item->dialog.origin = item->origin;
@@ -910,10 +994,10 @@ bool flint_view_next(flint_view *view, struct flint_view_event *event) {
 
 // ---- How things are
 
-int flint_view_read_fd(const flint_view *view) { return view->from; }
-int flint_view_write_fd(const flint_view *view) { return view->to; }
-bool flint_view_wants_write(const flint_view *view) { return view->status == FLINT_VIEW_OK && view->sent < view->queue.length; }
-const char *flint_view_why(const flint_view *view) { return view->status == FLINT_VIEW_OK ? NULL : view->why; }
+int flint_view_read_fd(const flint_view *view) { return view->stream->from; }
+int flint_view_write_fd(const flint_view *view) { return view->stream->to; }
+bool flint_view_wants_write(const flint_view *view) { return view->stream->status == FLINT_VIEW_OK && view->stream->sent < view->stream->queue.length; }
+const char *flint_view_why(const flint_view *view) { return view->stream->status == FLINT_VIEW_OK ? NULL : view->stream->why; }
 const struct flint_view_page *flint_view_told_page(const flint_view *view) { return view->has_page ? &view->page.told : NULL; }
 const struct flint_view_page *flint_view_shown_page(const flint_view *view) { return view->has_shown ? &view->shown.told : NULL; }
 double flint_view_scale(const flint_view *view) { return view->scale; }
@@ -960,25 +1044,25 @@ static ssize_t write_quietly(int to, const void *data, size_t length) {
 
 enum flint_view_status flint_view_send(flint_view *view) {
   while (flint_view_wants_write(view)) {
-    ssize_t count = write_quietly(view->to, view->queue.data + view->sent, view->queue.length - view->sent);
+    ssize_t count = write_quietly(view->stream->to, view->stream->queue.data + view->stream->sent, view->stream->queue.length - view->stream->sent);
     if (count > 0) {
-      view->sent += (size_t)count;
+      view->stream->sent += (size_t)count;
     } else if (count < 0 && errno == EINTR) {
       continue;
     } else if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      return view->status;
+      return view->stream->status;
     } else if (count < 0 && errno == EPIPE) {
       // What flint said before it went is still to be read, and tells more.
-      view->sent = view->queue.length;
+      view->stream->sent = view->stream->queue.length;
     } else {
       stop(view, FLINT_VIEW_SYSTEM, strerror(errno));
     }
   }
-  if (view->sent == view->queue.length) {
-    view->queue.length = view->sent = 0;
-    view->ends_in_move = false;
+  if (view->stream->sent == view->stream->queue.length) {
+    view->stream->queue.length = view->stream->sent = 0;
+    view->stream->ends_in_move = false;
   }
-  return view->status;
+  return view->stream->status;
 }
 
 static bool append_string(struct bytes *out, const char *text) {
@@ -1015,6 +1099,11 @@ static bool append_number(struct bytes *out, double number) {
   return append_text(out, digits);
 }
 
+// Begins a word of a page's.
+static bool append_page(struct bytes *out, const char *word, const flint_view *view) {
+  return append_text(out, "{\"") && append_text(out, word) && append_text(out, "\":{\"page\":") && append_count(out, (unsigned)view->number);
+}
+
 static bool is_place(double number) { return isfinite(number) && fabs(number) <= 1000000.0; }
 
 static bool is_text(const char *text, size_t most) {
@@ -1024,29 +1113,29 @@ static bool is_text(const char *text, size_t most) {
 
 // Begins a frame of words in the queue, whose length `end_words` fills in: where it begins, or SIZE_MAX.
 static size_t begin_words(flint_view *view) {
-  if (view->status != FLINT_VIEW_OK || view->queue.length - view->sent > MOST_QUEUED) return SIZE_MAX;
+  if (view->closed || view->stream->status != FLINT_VIEW_OK || view->stream->queue.length - view->stream->sent > MOST_QUEUED) return SIZE_MAX;
   // What was written is no more needed.
-  if (view->sent > 0) {
-    memmove(view->queue.data, view->queue.data + view->sent, view->queue.length - view->sent);
-    view->queue.length -= view->sent;
-    view->sent = 0;
+  if (view->stream->sent > 0) {
+    memmove(view->stream->queue.data, view->stream->queue.data + view->stream->sent, view->stream->queue.length - view->stream->sent);
+    view->stream->queue.length -= view->stream->sent;
+    view->stream->sent = 0;
   }
-  view->ends_in_move = false;
-  size_t start = view->queue.length;
-  return append(&view->queue, "\0\0\0\0\1", 5) ? start : SIZE_MAX;
+  view->stream->ends_in_move = false;
+  size_t start = view->stream->queue.length;
+  return append(&view->stream->queue, "\0\0\0\0\1", 5) ? start : SIZE_MAX;
 }
 
 static bool end_words(flint_view *view, size_t start, bool whole) {
-  size_t length = view->queue.length - start - 4;
+  size_t length = view->stream->queue.length - start - 4;
   if (!whole || length > MOST_FRAME) {
-    view->queue.length = start;
+    view->stream->queue.length = start;
     return false;
   }
-  for (int i = 0; i < 4; i++) view->queue.data[start + (size_t)i] = (char)(length >> (24 - 8 * i));
+  for (int i = 0; i < 4; i++) view->stream->queue.data[start + (size_t)i] = (char)(length >> (24 - 8 * i));
   return true;
 }
 
-bool flint_view_show(flint_view *view, int width, int height, double scale, bool dialogs) {
+bool flint_view_show(flint_view *view, int width, int height, double scale, bool dialogs, bool pages) {
   if (width < 1 || height < 1 || !(scale > 0)) return false;
   // The largest picture that there is, of a place that would have a larger one. Flint counts scales in 120ths.
   if (width > MOST_WIDTH) width = MOST_WIDTH;
@@ -1055,10 +1144,10 @@ bool flint_view_show(flint_view *view, int width, int height, double scale, bool
   parts = fmin(parts, fmin(MOST_WIDTH * 120 / width, MOST_HEIGHT * 120 / height));
   size_t start = begin_words(view);
   if (start == SIZE_MAX) return false;
-  struct bytes *out = &view->queue;
-  bool whole = end_words(view, start, append_text(out, "{\"show\":{\"page\":0,\"width\":") && append_count(out, (unsigned)width) && append_text(out, ",\"height\":") &&
+  struct bytes *out = &view->stream->queue;
+  bool whole = end_words(view, start, append_page(out, "show", view) && append_text(out, ",\"width\":") && append_count(out, (unsigned)width) && append_text(out, ",\"height\":") &&
                                     append_count(out, (unsigned)height) && append_text(out, ",\"scale\":") && append_number(out, parts / 120) &&
-                                    append_text(out, dialogs ? ",\"dialogs\":true}}" : ",\"dialogs\":false}}"));
+                                    append_text(out, dialogs ? ",\"dialogs\":true" : ",\"dialogs\":false") && append_text(out, pages ? ",\"pages\":true}}" : ",\"pages\":false}}"));
   if (whole) {
     view->scale = parts / 120;
     view->hides = false;
@@ -1066,13 +1155,17 @@ bool flint_view_show(flint_view *view, int width, int height, double scale, bool
   return whole;
 }
 
-static bool say(flint_view *view, const char *words) {
+// Says one word of a page, with what it has besides.
+static bool say(flint_view *view, const char *word, const char *more) {
   size_t start = begin_words(view);
-  return start != SIZE_MAX && end_words(view, start, append_text(&view->queue, words));
+  struct bytes *out = &view->stream->queue;
+  return start != SIZE_MAX && end_words(view, start, append_page(out, word, view) && append_text(out, more) && append_text(out, "}}"));
 }
 
+bool flint_view_close(flint_view *view) { return view->number != 0 && say(view, "end", ""); }
+
 bool flint_view_hide(flint_view *view) {
-  if (!say(view, "{\"hide\":{\"page\":0}}")) return false;
+  if (!say(view, "hide", "")) return false;
   clear_layer(&view->layers[FLINT_VIEW_LAYER_PAGE]);
   clear_layer(&view->layers[FLINT_VIEW_LAYER_FLOAT]);
   clear_page(&view->shown);
@@ -1081,21 +1174,22 @@ bool flint_view_hide(flint_view *view) {
   return true;
 }
 
-bool flint_view_done(flint_view *view) { return say(view, "{\"done\":{\"page\":0}}"); }
+bool flint_view_done(flint_view *view) { return say(view, "done", ""); }
 
 bool flint_view_focus(flint_view *view, bool has, enum flint_view_from from) {
-  if (!has) return say(view, "{\"focus\":{\"page\":0,\"has\":false}}");
-  return say(view, from == FLINT_VIEW_FROM_START ? "{\"focus\":{\"page\":0,\"has\":true,\"from\":\"start\"}}"
-                   : from == FLINT_VIEW_FROM_END ? "{\"focus\":{\"page\":0,\"has\":true,\"from\":\"end\"}}"
-                                                 : "{\"focus\":{\"page\":0,\"has\":true}}");
+  if (!has) return say(view, "focus", ",\"has\":false");
+  return say(view, "focus",
+             from == FLINT_VIEW_FROM_START ? ",\"has\":true,\"from\":\"start\""
+             : from == FLINT_VIEW_FROM_END ? ",\"has\":true,\"from\":\"end\""
+                                           : ",\"has\":true");
 }
 
 bool flint_view_answer(flint_view *view, uint64_t dialog, bool accept, const char *text) {
   if (text != NULL && !is_text(text, MOST_TEXT)) return false;
   size_t start = begin_words(view);
   if (start == SIZE_MAX) return false;
-  struct bytes *out = &view->queue;
-  return end_words(view, start, append_text(out, "{\"answer\":{\"page\":0,\"dialog\":\"") && append_count(out, dialog) &&
+  struct bytes *out = &view->stream->queue;
+  return end_words(view, start, append_page(out, "answer", view) && append_text(out, ",\"dialog\":\"") && append_count(out, dialog) &&
                                     append_text(out, accept ? "\",\"accept\":true,\"text\":" : "\",\"accept\":false,\"text\":") &&
                                     append_string(out, text == NULL ? "" : text) && append_text(out, "}}"));
 }
@@ -1105,16 +1199,16 @@ static size_t begin_input(flint_view *view, const char *type) {
   if (!view->has_shown) return SIZE_MAX;
   size_t start = begin_words(view);
   if (start == SIZE_MAX) return SIZE_MAX;
-  struct bytes *out = &view->queue;
-  bool whole = append_text(out, "{\"input\":{\"page\":0,\"number\":\"") && append_count(out, view->inputs + 1) && append_text(out, "\",\"generation\":\"") &&
+  struct bytes *out = &view->stream->queue;
+  bool whole = append_page(out, "input", view) && append_text(out, ",\"number\":\"") && append_count(out, view->inputs + 1) && append_text(out, "\",\"generation\":\"") &&
                append_count(out, view->shown.told.generation) && append_text(out, "\",\"events\":[{\"type\":\"") && append_text(out, type) && append_text(out, "\"");
   if (whole) return start;
-  view->queue.length = start;
+  view->stream->queue.length = start;
   return SIZE_MAX;
 }
 
 static uint64_t end_input(flint_view *view, size_t start, bool whole) {
-  if (!end_words(view, start, whole && append_text(&view->queue, "}]}}"))) return 0;
+  if (!end_words(view, start, whole && append_text(&view->stream->queue, "}]}}"))) return 0;
   return ++view->inputs;
 }
 
@@ -1140,23 +1234,24 @@ static bool append_modifiers(struct bytes *out, unsigned modifiers) {
 uint64_t flint_view_move(flint_view *view, double x, double y, unsigned modifiers) {
   if (!is_place(x) || !is_place(y)) return 0;
   // A move that flint has read nothing of yet is over with the next.
-  if (view->ends_in_move && view->last_move >= view->sent) {
-    view->queue.length = view->last_move;
+  if (view->stream->ends_in_move && view->stream->mover == view->number && view->stream->last_move >= view->stream->sent) {
+    view->stream->queue.length = view->stream->last_move;
   }
   size_t start = begin_input(view, "move");
   if (start == SIZE_MAX) return 0;
-  struct bytes *out = &view->queue;
+  struct bytes *out = &view->stream->queue;
   uint64_t number = end_input(view, start, append_place(out, "x", x) && append_place(out, "y", y) && append_modifiers(out, modifiers));
   if (number != 0) {
-    view->last_move = start;
-    view->ends_in_move = true;
+    view->stream->last_move = start;
+    view->stream->ends_in_move = true;
+    view->stream->mover = view->number;
   }
   return number;
 }
 
 uint64_t flint_view_out(flint_view *view, unsigned modifiers) {
   size_t start = begin_input(view, "out");
-  return start == SIZE_MAX ? 0 : end_input(view, start, append_modifiers(&view->queue, modifiers));
+  return start == SIZE_MAX ? 0 : end_input(view, start, append_modifiers(&view->stream->queue, modifiers));
 }
 
 uint64_t flint_view_press(flint_view *view, enum flint_view_button button, bool down, double x, double y, unsigned modifiers) {
@@ -1164,7 +1259,7 @@ uint64_t flint_view_press(flint_view *view, enum flint_view_button button, bool 
   if (!is_place(x) || !is_place(y) || (unsigned)button >= 5) return 0;
   size_t start = begin_input(view, down ? "down" : "up");
   if (start == SIZE_MAX) return 0;
-  struct bytes *out = &view->queue;
+  struct bytes *out = &view->stream->queue;
   return end_input(view, start,
                    append_place(out, "x", x) && append_place(out, "y", y) && append_member(out, "button", names[button]) && append_modifiers(out, modifiers));
 }
@@ -1173,7 +1268,7 @@ uint64_t flint_view_wheel(flint_view *view, double x, double y, double across, d
   if (!is_place(x) || !is_place(y) || !is_place(across) || !is_place(down)) return 0;
   size_t start = begin_input(view, "wheel");
   if (start == SIZE_MAX) return 0;
-  struct bytes *out = &view->queue;
+  struct bytes *out = &view->stream->queue;
   return end_input(view, start, append_place(out, "x", x) && append_place(out, "y", y) && append_place(out, "dx", across) && append_place(out, "dy", down) &&
                                     append_modifiers(out, modifiers));
 }
@@ -1196,7 +1291,7 @@ uint64_t flint_view_press_key(flint_view *view, const struct flint_view_key *key
   if (down && (key->command != FLINT_VIEW_NO_COMMAND ? !may_have(key->command, key->text) : key->text != NULL && !is_text(key->text, MOST_KEY))) return 0;
   size_t start = begin_input(view, down ? "keyDown" : "keyUp");
   if (start == SIZE_MAX) return 0;
-  struct bytes *out = &view->queue;
+  struct bytes *out = &view->stream->queue;
   bool whole = append_member(out, "key", key->key) && (key->code == NULL || append_member(out, "code", key->code));
   if (down) {
     whole = whole && (key->text == NULL || append_member(out, "text", key->text)) && append_text(out, key->repeat ? ",\"repeat\":true" : "") &&
@@ -1208,14 +1303,14 @@ uint64_t flint_view_press_key(flint_view *view, const struct flint_view_key *key
 uint64_t flint_view_text(flint_view *view, const char *text) {
   if (text[0] == '\0' || !is_text(text, MOST_TEXT)) return 0;
   size_t start = begin_input(view, "text");
-  return start == SIZE_MAX ? 0 : end_input(view, start, append_member(&view->queue, "text", text));
+  return start == SIZE_MAX ? 0 : end_input(view, start, append_member(&view->stream->queue, "text", text));
 }
 
 uint64_t flint_view_edit(flint_view *view, enum flint_view_command command, const char *text) {
   if (command == FLINT_VIEW_NO_COMMAND || !may_have(command, text)) return 0;
   size_t start = begin_input(view, "edit");
   if (start == SIZE_MAX) return 0;
-  struct bytes *out = &view->queue;
+  struct bytes *out = &view->stream->queue;
   return end_input(view, start, append_member(out, "command", COMMANDS[command]) && (text == NULL || append_member(out, "text", text)));
 }
 

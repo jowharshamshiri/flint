@@ -37,6 +37,9 @@ struct host {
   struct flint_view_rect changed;
   uint64_t unused;
   bool left, back;
+  // The page that was opened last, while it is there.
+  flint_view *opened;
+  struct flint_view_event opening;
 };
 
 static double now(void) {
@@ -73,7 +76,12 @@ static void turn(struct host *host) {
   struct flint_view_event event;
   while (flint_view_next(host->view, &event)) {
     host->happened[event.type]++;
-    if (event.type == FLINT_VIEW_EVENT_PICTURE) host->changed = event.changed;
+    if (event.type == FLINT_VIEW_EVENT_OPENED) {
+      host->opened = event.view;
+      host->opening = event;
+    }
+    if (event.type == FLINT_VIEW_EVENT_CLOSED && event.view == host->opened) host->opened = NULL;
+    if (event.type == FLINT_VIEW_EVENT_PICTURE && event.view == host->view) host->changed = event.changed;
     if (event.type == FLINT_VIEW_EVENT_COPIED) snprintf(host->copied, sizeof host->copied, "%s", event.text);
     if (event.type == FLINT_VIEW_EVENT_UNUSED) host->unused = event.number;
     if (event.type == FLINT_VIEW_EVENT_LEAVE) {
@@ -120,11 +128,15 @@ static uint64_t type(struct host *host, const char *text, uint32_t keysym, unsig
   return number;
 }
 
-static void click(struct host *host, double x, double y) {
-  flint_view_move(host->view, x, y, 0);
-  flint_view_press(host->view, FLINT_VIEW_LEFT, true, x, y, 0);
-  flint_view_press(host->view, FLINT_VIEW_LEFT, false, x, y, 0);
+static void click_in(flint_view *view, double x, double y) {
+  flint_view_move(view, x, y, 0);
+  flint_view_press(view, FLINT_VIEW_LEFT, true, x, y, 0);
+  flint_view_press(view, FLINT_VIEW_LEFT, false, x, y, 0);
 }
+
+static void click(struct host *host, double x, double y) { click_in(host->view, x, y); }
+
+static bool is_titled(const flint_view *view, const char *title) { return flint_view_told_page(view) != NULL && strcmp(flint_view_told_page(view)->title, title) == 0; }
 
 static const uint8_t *pixel(struct host *host, int x, int y) {
   const struct flint_view_picture *picture = flint_view_picture_of(host->view, FLINT_VIEW_LAYER_PAGE);
@@ -139,7 +151,7 @@ int main(int argc, char **argv) {
   if (!check(host.view != NULL, "flint starts")) return 1;
   flint_view *view = host.view;
   check(UNTIL(&host, host.answers == 1), "and its program hears of it");
-  check(flint_view_show(view, 400, 300, 1, true) && flint_view_focus(view, true, FLINT_VIEW_FROM_NOWHERE), "a place for the page");
+  check(flint_view_show(view, 400, 300, 1, true, true) && flint_view_focus(view, true, FLINT_VIEW_FROM_NOWHERE), "a place for the page");
   char request[512];
   snprintf(request, sizeof request, "{\"id\":\"1\",\"method\":\"navigate\",\"params\":{\"url\":\"%s/form\"}}\n", argv[3]);
   check(ask(&host, request), "the program opens it");
@@ -172,7 +184,7 @@ int main(int argc, char **argv) {
   check(UNTIL(&host, strcmp(flint_view_told_page(view)->title, "Hello Grace true") == 0), "and the page has all that it was given");
   host.asks = false;
   click(&host, 60, 120);
-  check(UNTIL(&host, host.asks) && flint_view_show(view, 400, 300, 1, false) && UNTIL(&host, !host.asks), "one that nobody is to answer any more is over");
+  check(UNTIL(&host, host.asks) && flint_view_show(view, 400, 300, 1, false, true) && UNTIL(&host, !host.asks), "one that nobody is to answer any more is over");
   check(UNTIL(&host, strcmp(flint_view_told_page(view)->title, "Hello Grace false") == 0), "as if it had been dismissed");
 
   click(&host, 20, 70);
@@ -186,7 +198,7 @@ int main(int argc, char **argv) {
   }
   check(UNTIL(&host, host.left) && !host.back, "Tab goes past the page's end");
 
-  check(flint_view_show(view, 300, 200, 1.25, true) && UNTIL(&host, flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE)->width == 375), "another size and scale");
+  check(flint_view_show(view, 300, 200, 1.25, true, true) && UNTIL(&host, flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE)->width == 375), "another size and scale");
   check(flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE)->height == 250, "have a picture of theirs");
   snprintf(request, sizeof request, "{\"id\":\"2\",\"method\":\"navigate\",\"params\":{\"url\":\"%s/next\"}}\n", argv[3]);
   check(ask(&host, request) && UNTIL(&host, strcmp(flint_view_shown_page(view)->title, "Next") == 0) && memcmp(pixel(&host, 200, 200), "\x00\x00\xbb\xff", 4) == 0, "the next page takes the place");
@@ -207,6 +219,27 @@ int main(int argc, char **argv) {
     check(ask(&host, request) && UNTIL(&host, flint_view_shown_page(view) != NULL) && host.changed.x == 0 && host.changed.y == 0 && host.changed.width == 375 && host.changed.height == 250 &&
               memcmp(pixel(&host, 200, 200), "\x00\x00\xbb\xff", 4) == 0, "the next has a whole one");
   }
+  // A page opens another, whose user answers it there.
+  snprintf(request, sizeof request, "{\"id\":\"o\",\"method\":\"navigate\",\"params\":{\"url\":\"%s/opener\"}}\n", argv[3]);
+  check(ask(&host, request) && UNTIL(&host, flint_view_shown_page(view) != NULL && is_titled(view, "Opener")), "a page that opens another");
+  click(&host, 50, 20);
+  if (check(UNTIL(&host, host.opened != NULL) && host.opening.opener == view && host.opening.popup && host.opening.width == 200 && host.opening.height == 120, "does so at its user's click, for a place of a size")) {
+    flint_view *opened = host.opened;
+    check(flint_view_show(opened, 200, 120, 1.25, true, false) && UNTIL(&host, flint_view_shown_page(opened) != NULL && is_titled(opened, "Opened")), "which is shown beside it");
+    picture = flint_view_picture_of(opened, FLINT_VIEW_LAYER_PAGE);
+    check(picture->width == 250 && picture->height == 150 && memcmp(picture->pixels, "\xbb\x00\x00\xff", 4) == 0 && memcmp(pixel(&host, 200, 200), "\xbb\x00\x00\xff", 4) != 0, "with a picture of its own");
+    click_in(opened, 100, 60);
+    check(UNTIL(&host, is_titled(view, "told")), "what its user does there comes to the page that opened it");
+    click(&host, 50, 20);
+    check(UNTIL(&host, host.happened[FLINT_VIEW_EVENT_RAISE] == 1), "which may have it brought to the front");
+    check(flint_view_close(opened) && UNTIL(&host, host.opened == NULL) && UNTIL(&host, is_titled(view, "closed")), "its user closes it, and its opener sees that");
+  }
+  int opened_before = host.happened[FLINT_VIEW_EVENT_OPENED];
+  snprintf(request, sizeof request, "{\"id\":\"p\",\"method\":\"navigate\",\"params\":{\"url\":\"%s/opener\"}}\n", argv[3]);
+  check(flint_view_show(view, 300, 200, 1.25, true, false) && ask(&host, request) && UNTIL(&host, is_titled(view, "Opener")), "without a place for others");
+  number = (click(&host, 50, 20), flint_view_move(view, 51, 21, 0));
+  check(UNTIL(&host, seen(&host) >= number || is_titled(view, "none")) && UNTIL(&host, is_titled(view, "none")) && host.happened[FLINT_VIEW_EVENT_OPENED] == opened_before, "none is opened");
+
   // A page that changes all the time is hidden and shown, in the same size and in another.
   snprintf(request, sizeof request, "{\"id\":\"m\",\"method\":\"navigate\",\"params\":{\"url\":\"%s/moves\"}}\n", argv[3]);
   check(ask(&host, request) && UNTIL(&host, flint_view_shown_page(view) != NULL && strcmp(flint_view_shown_page(view)->title, "Moves") == 0), "a page that moves");
@@ -216,7 +249,7 @@ int main(int argc, char **argv) {
     while (now() < until) turn(&host);
     good = flint_view_hide(view);
     if (i % 3 == 0) turn(&host);
-    good = good && flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) == NULL && flint_view_show(view, i % 2 == 0 ? 300 : 200, 200, 1.25, true);
+    good = good && flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) == NULL && flint_view_show(view, i % 2 == 0 ? 300 : 200, 200, 1.25, true, true);
     if (i % 4 == 0) good = good && UNTIL(&host, flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) != NULL);
   }
   check(good && UNTIL(&host, flint_view_picture_of(view, FLINT_VIEW_LAYER_PAGE) != NULL), "is hidden and shown again and again");
