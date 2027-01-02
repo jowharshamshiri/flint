@@ -1,22 +1,53 @@
-//! The packaged file of languages and time zones, as the worker reads it: the index, and the record that a page needs.
+//! The packaged file of languages and time zones, as the worker reads it: the index, and the records that a page needs.
 
 use crate::INTL;
 use flint_js::Library;
 use flint_webapi::languages::Languages;
 use flint_wire::pipe;
 use flint_wire::records::{self, Index, ZONE};
-use std::io::{self, Errno, IoSliceMut};
+use std::os::linux;
 use std::string::String;
 use std::vec::Vec;
 use sundial::Zone;
 
-const EINTR: u16 = 4;
+const EINTR: isize = -4;
 /// What all languages share, which every page needs.
 const SHARED: &str = "language/shared";
+/// How long a part of the file may take, in milliseconds.
+const LONGEST: u64 = 10_000;
 
-/// The `size` bytes of the file from `offset` on; None if it has not that many.
+/// The file as it is read. Linux reads one on a disk at any place without waiting, and says so if it has to bring it first. For one on a tmpfs it
+/// makes no such promise, and that is read from its start to its end, where this opening of it stands: no other process has the opening.
+#[derive(Drop)]
+struct Source {
+    answers_at_once: bool,
+    /// How far one on a tmpfs was read, and the part that was read last, which two records may share.
+    at: usize,
+    last: Vec<u8>,
+}
+
+impl Source {
+    /// The `size` bytes from `offset` on; None if the file has not that many, or, on a tmpfs, if they were passed.
+    #[unconfined]
+    fn part(&mut self, offset: usize, size: usize) -> Option<Vec<u8>> {
+        if self.answers_at_once {
+            let deadline = pipe::now_ms()?.saturating_add(LONGEST);
+            return pipe::read_part(INTL, offset, size, deadline).ok();
+        }
+        if size == self.last.len() && offset.checked_add(size) == Some(self.at) {
+            return Some(self.last.clone());
+        }
+        let passed = offset.checked_sub(self.at)?;
+        next(passed)?;
+        self.last = next(size)?;
+        self.at = offset.checked_add(size)?;
+        Some(self.last.clone())
+    }
+}
+
+/// The next `size` bytes of the file; None if it ends before.
 #[unconfined]
-fn read(offset: usize, size: usize) -> Option<Vec<u8>> {
+fn next(size: usize) -> Option<Vec<u8>> {
     let mut content: Vec<u8> = Vec::new();
     let mut buffer = [0u8; 65536];
     loop {
@@ -25,51 +56,69 @@ fn read(offset: usize, size: usize) -> Option<Vec<u8>> {
             return Some(content);
         }
         let room = if left < buffer.len() { left } else { buffer.len() };
-        let got = {
-            let mut into = [IoSliceMut::new(buffer.split_at_mut(room).0)];
-            io::read_vectored_with(INTL, &mut into, offset.saturating_add(content.len()), 0)
-        };
-        match got {
-            Ok(0) => return None,
-            Ok(count) => content.extend_from_slice(buffer.get(..count)?),
-            Err(Errno(EINTR)) => {}
-            Err(_) => return None,
+        let got = linux::read(INTL, buffer.split_at_mut(room).0);
+        if got == EINTR {
+            continue;
         }
+        if got <= 0 {
+            return None;
+        }
+        content.extend_from_slice(buffer.get(..got as usize)?);
     }
 }
 
-/// The index, if the file is whole.
-#[unconfined]
-fn index() -> Option<Index> {
-    let head = records::head(&read(0, records::HEAD_BYTES)?)?;
-    Index::read(&read(0, head.first)?)
+/// What a page has of the file.
+#[derive(Drop)]
+pub struct Packaged {
+    pub zone: Zone,
+    pub library: Library,
+    /// Where the records are that stay in the file until a script needs one; None if all were read.
+    pub languages: Option<Languages>,
 }
 
-/// The time zone of this name, which the file has as the Time Zone Database writes it.
+/// The time zone, the languages and the time zones for a page of a session of this locale and time zone, which the file has as the Time Zone
+/// Database writes it. Each language and time zone but the session's stays in the file until a script needs it, and `Languages` says where; but
+/// all are read now from a file that Linux does not read without waiting, as on a tmpfs, since a script cannot wait for it.
 #[unconfined]
-pub fn zone(name: &[u8]) -> Option<Zone> {
-    let index = index()?;
-    let mut record: Vec<u8> = ZONE.to_vec();
-    record.extend_from_slice(name);
-    let place = index.find(&record)?;
-    Zone::read(&read(place.offset, place.size)?).ok()
-}
-
-/// The languages and time zones for a page of a session of this locale and time zone. Each language and time zone stays in the file until a
-/// script needs it, and `Languages` says where; but all are read now from a file that Linux does not read without waiting, as on a tmpfs,
-/// since a script cannot wait for it.
-#[unconfined]
-pub fn library(locale: &[u8], zone: &[u8]) -> Option<(Library, Option<Languages>)> {
-    let index = index()?;
-    let can_wait = pipe::answers_at_once(INTL)?;
+pub fn read(locale: &[u8], zone: &[u8]) -> Option<Packaged> {
+    let mut source = Source { answers_at_once: pipe::answers_at_once(INTL)?, at: 0, last: Vec::new() };
+    let mut first = source.part(0, records::HEAD_BYTES)?;
+    let head = records::head(&first)?;
+    let rest = source.part(records::HEAD_BYTES, head.first.checked_sub(records::HEAD_BYTES)?)?;
+    first.extend_from_slice(&rest);
+    let index = Index::read(&first)?;
+    let mut wanted: Vec<u8> = ZONE.to_vec();
+    wanted.extend_from_slice(zone);
     let mut records: Vec<(String, Option<Vec<u8>>)> = Vec::new();
     let mut places: Vec<(usize, usize)> = Vec::new();
+    // By their places in the file, each with its number.
+    let mut order: Vec<(usize, usize, usize)> = Vec::new();
     for (name, offset, size) in index.places() {
-        let is_later = can_wait && name != SHARED && ["language/", "names/", "zone/", "order/"].iter().any(|kind| name.starts_with(kind));
-        let record = if is_later { None } else { Some(read(offset, size)?) };
-        records.push((name, record));
+        order.push((offset, size, records.len()));
         places.push((offset, size));
+        records.push((name, None));
+    }
+    order.sort_unstable();
+    let mut own: Option<Zone> = None;
+    for (offset, size, number) in order {
+        let Some((name, record)) = records.get_mut(number) else { return None };
+        let is_own = name.as_bytes() == wanted.as_slice();
+        let is_later = source.answers_at_once && name.as_str() != SHARED && ["language/", "names/", "zone/", "order/"].iter().any(|kind| name.starts_with(kind));
+        if is_later && !is_own {
+            continue;
+        }
+        // What is in the first part was read with the index.
+        let bytes = match first.get(offset..offset.checked_add(size)?) {
+            Some(bytes) => bytes.to_vec(),
+            None => source.part(offset, size)?,
+        };
+        if is_own {
+            own = Some(Zone::read(&bytes).ok()?);
+        }
+        if !is_later {
+            *record = Some(bytes);
+        }
     }
     let library = Library::with_records(records, str::from_utf8(locale).ok()?, str::from_utf8(zone).ok()?)?;
-    Some((library, if can_wait { Some(Languages::new(INTL, places)) } else { None }))
+    Some(Packaged { zone: own?, library, languages: if source.answers_at_once { Some(Languages::new(INTL, places)) } else { None } })
 }
