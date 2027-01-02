@@ -204,11 +204,18 @@ VENDOR = """
 })();
 """
 LOOK = """() => {
-  if (window.__flint_report) return { report: window.__flint_report };
+  if (window.__flint_report) return { report: window.__flint_report.length };
   const next = window.__flint_asked && window.__flint_asked.find(a => !a.taken);
   if (!next) return null;
   next.taken = true;
   return { id: next.id, what: next.what, given: next.given };
+}"""
+# A part of the report from a place on, which cuts no character in two: `evaluate` gives a MiB at the most, and a unit may take six bytes of it.
+PART = """at => {
+  const report = window.__flint_report;
+  let end = at + 150000;
+  if ((report.charCodeAt(end - 1) & 0xfc00) === 0xd800) end++;
+  return report.slice(at, end);
 }"""
 # WebDriver's code points for keys (WebDriver §17.4.2): each key's `key` and `code`. Of a modifier those from U+E050 on are its right one.
 KEYS = {
@@ -473,6 +480,15 @@ def serve_request(session, asked):
     session.need("evaluate", source="(id, error) => __flint_answer(id, error)", args=[asked["id"], error])
 
 
+def whole(session, length):
+    """The report of the page, which has this many UTF-16 units."""
+    parts, at = [], 0
+    while at < length:
+        parts.append(session.need("evaluate", source=PART, args=[at])["value"])
+        at += len(parts[-1].encode("utf-16-le", "surrogatepass")) // 2
+    return "".join(parts)
+
+
 def report_of(session, url, limit):
     """What testharness.js said of the page, or None once the time is over."""
     ends = time.monotonic() + limit
@@ -491,7 +507,7 @@ def report_of(session, url, limit):
             time.sleep(pause)
             pause = min(pause * 1.5, 0.2)
         elif "report" in seen:
-            return json.loads(seen["report"])
+            return json.loads(whole(session, seen["report"]))
         else:
             serve_request(session, seen)
             # The page goes on at once, and may soon ask again.
