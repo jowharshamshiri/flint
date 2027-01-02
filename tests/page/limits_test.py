@@ -377,7 +377,7 @@ def canvases(launcher, origin):
         check(isinstance(flint.ask("screenshot"), dict) and flint.close() == 0, "and the page goes on")
 
 
-SHEETS = "More than 100 style sheets apply to the page"
+SHEETS = "More than 100 style sheets apply to the document, or more than 1000 that differ to its shadow trees"
 
 
 def told(flint):
