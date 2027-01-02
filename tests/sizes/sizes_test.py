@@ -17,7 +17,8 @@ impl<H: Host> Agent<H> {
     pub fn run(&mut self, budget: u32) { H::call(self) }
 }
 """
-LIB = """mod page;
+LIB = """#![total]
+mod page;
 mod depth;
 #[cfg(test)]
 mod one_tests;
@@ -101,8 +102,9 @@ def main():
         ("a size that has to rise", {"sizes": ("budget * 1000 + 0", "budget * 1000 + 4")},
          ["web: page-outer: its size adds 1, and has to add 5, since it calls page-inner"]),
         ("a smaller budget, with which it need not", {"sizes": ("budget * 1000 + 0", "budget * 1000 + 4"), "page": ("inner(agent, budget);", "inner(agent, budget - 1);")}, []),
-        ("a program", {"program": ("fn main() {}", "fn main() { again(2) }\nfn again(n: u32) { if n > 0 { again(n - 1) } }")},
+        ("a program that has to end", {"program": ("fn main() {}", "#![total]\nfn main() { again(2) }\nfn again(n: u32) { if n > 0 { again(n - 1) } }")},
          ["tool: again: is recursive and has no size; by its calls, 0"]),
+        ("one that need not", {"program": ("fn main() {}", "#![never_panics]\nfn main() { again(2) }\nfn again(n: u32) { if n > 0 { again(n - 1) } }")}, []),
         ("a module of tests", {"lib": ("mod two_tests;\n", "mod two_tests;\n#[cfg(test)]\nmod three_tests;\n")}, ["web: three_tests: has no line in specs/Allows.antt"]),
     ]
     for name, changed, wanted in cases:

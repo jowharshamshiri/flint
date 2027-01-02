@@ -1,6 +1,6 @@
 """What a crate's proofs lack before they can be checked: sizes.py CRATE...
 
-Rattle wants a size for every function that may come back to itself, and a line in specs/Allows.antt for every module that may do more than
+Rattle wants a size for every function of a `#![total]` crate that may come back to itself, and a line in specs/Allows.antt for every module that may do more than
 allocate. This reads the sources, and says without a proof, for each folder CRATE, its library and its programs:
   - the recursive functions that have no size;
   - the sizes that no longer fit: their function is gone, or has other parameters;
@@ -88,6 +88,8 @@ class Crate:
     def read(self, place, path, module, is_test):
         text = LITERAL.sub(lambda m: " " if m[0].startswith("/") else '""', path.read_text())
         self.modules[module] = is_test
+        if not module:
+            self.is_total = re.search(r"^#!\[total\]", text, re.M) is not None
         for m in re.finditer(r"((?:#\[[^\n]*\]\s*)*)(?:pub(?:\([^)]*\))?\s+)?mod (\w+);", text):
             inner = place / (m[2] + ".rt")
             if not inner.exists():
@@ -304,7 +306,8 @@ def check(folder, others):
                 least, why = add + 1, to
         return least, why
 
-    lacking = sorted(n for n in recursive if n not in crate.sizes)
+    # A program that need not end may come back to where it was as often as it likes.
+    lacking = sorted(n for n in recursive if n not in crate.sizes and crate.is_total)
     rank = dict.fromkeys(lacking, 0)
     for _ in range(len(lacking) + 1):
         least = {n: floor(n)[0] for n in lacking}
