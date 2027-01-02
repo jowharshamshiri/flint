@@ -56,7 +56,7 @@ flint --self-test
 With `git` as well:
 
 ```sh
-git clone --branch v0.1162.75832 https://github.com/jowharshamshiri/flint.git
+git clone --branch v0.1311.77681 https://github.com/jowharshamshiri/flint.git
 rack install --path flint/crates/flint
 ```
 

@@ -9,7 +9,7 @@ What pages may use is in [supported-profile.md](supported-profile.md), and how t
 
 | Command | What it does |
 |---|---|
-| `flint --version` | Prints `flint 0.1162.75832 protocol=1` |
+| `flint --version` | Prints `flint 0.1311.77681 protocol=1` |
 | `flint --self-test` | Checks the programs and their isolation on this host, without the network. Prints one line of JSON; exits 0 only if every check holds |
 | `flint run --config PATH` | Starts a session with a configuration file |
 | `flint run --config PATH --view` | The same, and shows the page to a host: see [The view](#the-view) |
