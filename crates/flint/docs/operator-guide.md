@@ -162,7 +162,7 @@ Tried with recordings of 24 pages, one at a time: 5 of them pass a limit without
 | `memoryMiB`, `scriptMiB`, `styleSheets` | One page, which does not load unless all three are raised. It took 489 MiB, which is over what a session of 512 MiB lets its pages have | The memory, where a page takes it. A page that takes little has no more than before |
 | `requests` | The same page: without this some of its requests fail | Little |
 | `timers` | Three pages with more than 256 timers pending at once. They load without this, and a script of theirs gets a QuotaExceededError | Little |
-| `taskSteps` | One page, a script of which takes between 20 and 30 million steps. It loads without this, and lacks what that script would have done | Time: 40,000,000 steps of a plain loop take 5 to 11 seconds, in which the page answers nothing |
+| `taskSteps` | One page, a script of which takes between 20 and 30 million steps. It loads without this, and lacks what that script would have done | Time: 40,000,000 steps of a plain loop take 3 to 12 seconds, in which the page answers nothing |
 | `timeoutMs` | One page that takes about half a minute to load | A command that gets no answer takes longer to say so |
 
 Raise `heapMiB` and `decodedMiB` only if the console names them: none of these pages came to them. A page that passes a limit says which in the console.

@@ -455,10 +455,10 @@ pages that `tests/budgets/large_pages.py` in flint's repository makes, as a guid
 | 49,990 shown, as many as a document may have with their texts | 289 MiB, and 313 with a picture |
 | 99,800 nodes within an element that is not displayed | 83 MiB |
 | 3,200 shown, each with a style of its own and 200 custom properties that it inherits | 71 MiB, and 120 with a picture |
-| 58,000 CSS rules that differ by their selectors alone, 17 declarations each | 392 MiB |
+| 58,000 CSS rules that differ by their selectors alone, 17 declarations each | 389 MiB |
 | 100,000 of those, 7 declarations each | 331 MiB |
 | 100,000 that all differ, 5 declarations each | 425 MiB |
-| One script of 9.1 MB, TypeScript's compiler 5.9.3 | 160 MiB while it is compiled and runs, 108 after |
+| One script of 9.1 MB, TypeScript's compiler 5.9.3 | 165 MiB while it is compiled and runs, 114 after |
 
 **A page too large to be laid out does not load.** `navigate` lays the page out, also for a caller that only reads its text. `navigate` with
 `wait` `domcontentloaded` leaves the layout to the first command that needs it.
@@ -470,7 +470,7 @@ each, and pass a second at 17. Wrapping columns in one another pass a second at 
 Drawing on a canvas counts toward the steps of its task: one for each 1,024 pixels that it could touch, and through a clip the whole canvas
 counts.
 
-**A task of many steps takes long.** A plain loop takes 1.3 to 2.6 seconds for each 10,000,000 steps on one processor, measured on 2027-01-02, and so 12 to 26 for
+**A task of many steps takes long.** A plain loop takes 0.7 to 3.1 seconds for each 10,000,000 steps on one processor, by what it does, measured on 2027-01-02, and so 7 to 29 for
 the 100,000,000 that `taskSteps` may allow. Other steps may take longer. The page answers nothing in that time, and a command that waits for it ends at its
 `timeoutMs`, 30 seconds if you say nothing.
 
