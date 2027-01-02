@@ -223,8 +223,9 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `window-open` | F07: APIs outside profile absent | Cases that open another window: `window.open`, or a link or form with `target=_blank` whose opener is to hear from it. A session has one page |
 | `range` | F04, F07: APIs outside profile absent | Range, StaticRange, Selection |
 | `shadow-dom` | the same | `::part()` with `part` and `exportparts`, `:host-context()`, `:has-slotted` |
-| `custom-elements` | the same | Scoped registries, form-associated elements with what ElementInternals has for them, and the ARIA members of ElementInternals |
+| `custom-elements` | the same | Scoped registries, the validity of form-associated elements and their callbacks, and the ARIA members of ElementInternals |
 | `members-outside-profile` | F04, F07: APIs outside profile absent | The reactions to members that the profile leaves out: attributes that reflect a number, the URL of an `embed`, ARIA, `contentEditable`, `draggable`, `popover`, `outerText`, `-webkit-filter`, and of a document `anchors`, `all`, `embeds` and `plugins`; `show()` of a dialog, `list` of an input, `form` of an `object`, `appendHTMLUnsafe`, `prependHTMLUnsafe` and `CSS.highlights`; and the groups of `details` that a `name` makes |
+| `file-reading` | F07: Blob and FileReader | One subtest that makes a `File` |
 | `xpath-xslt` | the same | XPath and XSLT |
 | `domparser-xmlserializer` | the same | XMLSerializer |
 | `sanitizer` | the same | The Sanitizer API and the safe HTML methods that sanitize |
@@ -234,7 +235,7 @@ Scope: `custom-elements/`, `dom/`, `domparsing/`, `html/syntax/`, `html/webappap
 | `layout-outside-profile` | F07, F10 | CSS scroll snapping, VisualViewport |
 | `contradicts-frozen-standard` | §3 D09: standards frozen in deps.lock specify behaviour | Cases, each named by a `contradicts_frozen` rule, and subtests whose expectation a frozen standard's normative text contradicts: below |
 | `either-outcome` | §14: correcting objectively erroneous inclusion | `Node-appendChild-script-and-default-style-meta-from-fragment.html`: an alternate style sheet blocks no script, so the standard does not say whether it has loaded when the case looks |
-| `over-budget` | §11: 10 million steps a task; DOM depth 256 | The six `NodeList-static-length-getter-tampered` cases: 50 calls of 50,000 rounds in one task, over up to 51 entries. `many-slots-crash.html` and `build-deep-detached-shadow-then-append-text.html`, which nest hosts without end or 999 deep: the page ends with RESOURCE_LIMIT. `declarative/gethtml.html`: its 6,908 subtests hold, in some four seconds, but testharness.js has not written them down when the time of the page is up |
+| `over-budget` | §11: 10 million steps a task; DOM depth 256; 100,000 live DOM nodes | The six `NodeList-static-length-getter-tampered` cases: 50 calls of 50,000 rounds in one task, over up to 51 entries. `many-slots-crash.html` and `build-deep-detached-shadow-then-append-text.html`, which nest hosts without end or 999 deep: the page ends with RESOURCE_LIMIT, as `ElementInternals-target-element-is-held-strongly.html` does, whose 100,000 hosts with their roots are twice the live nodes that a page may have. `declarative/gethtml.html`: its 6,908 subtests hold, in some four seconds, but testharness.js has not written them down when the time of the page is up |
 | `structured-clone` | F07: APIs outside profile absent | postMessage, MessageChannel, MessageEvent, and pages that hear of their frames by messages |
 | `web-animations` | the same | `Element.animate` and `getAnimations`, also as WPT's helper for scrolling uses them |
 | `waits-for-postmessage` | F07: APIs outside profile absent | `declarative-shadow-dom-opt-in.html`: two of its 119 subtests wait for a message of a frame until the time of the page is up, which takes the page with them. Of the others 113 hold, and four write into a document with no active parser |
@@ -775,7 +776,7 @@ the `Referrer-Policy` header of a document, of a module script or a style sheet 
 `Request`. The cases of the folders above exercise it, and the flint_webapi crate's own tests what they do not reach. What navigations
 say, by `a`, `area`, `form`, script and `rel=noreferrer`, is in `tests/page/referrer_test.py`.
 
-6,553 cases: 2,105 included (1,595 at `webapi`, 510 at `page`), 4,448 excluded; 172 included cases are partial.
+6,553 cases: 2,105 included (1,595 at `webapi`, 510 at `page`), 4,448 excluded; 171 included cases are partial.
 
 ### Properties that only a script names
 
@@ -961,10 +962,11 @@ page's scripts. It keeps 199 interfaces:
   they tell of, those of what a user did in a microtask, and `connectedMoveCallback` tells of `moveBefore`. `:defined` matches, in selectors and styles, each
   element but one that waits for its definition or whose constructor failed. The document's parser has the constructor of a defined name make
   the element, before it has attributes, children or a parent; `document.write` and its like throw meanwhile. What a fragment's markup has is upgraded as it comes into the document. Not covered, and absent: scoped registries (`new CustomElementRegistry`, `initialize`, `customElementRegistry`),
-  and form-associated elements: `define` reads `formAssociated` and the callbacks that go with it, which nothing calls.
+  and the callbacks of form-associated elements, which `define` reads and nothing calls.
 - ElementInternals (HTML): `attachInternals` gives an autonomous custom element its one, unless the definition's `disabledFeatures` name `internals`, with
-  `shadowRoot`, a closed one too, and `states`, a CustomStateSet, which `:state()` asks of in selectors and styles. Not covered, and absent: what it has for
-  forms, its labels and the ARIA members.
+  `shadowRoot`, a closed one too, and `states`, a CustomStateSet, which `:state()` asks of in selectors and styles. An element whose definition has `formAssociated` is its form's as a
+  control is: `elements` of the form and of a `fieldset`, `label`, `:enabled` and `:disabled` count it, and its internals have `form`, `labels` and `setFormValue`, whose value
+  is submitted. Flint keeps no state to give back to an element. Not covered, and absent: `setValidity` and what goes with it, and the ARIA members.
 - Shadow trees (DOM, HTML, CSS Shadow): `attachShadow`, of every option but `customElementRegistry`, and `shadowRoot`; of `ShadowRoot` `mode`, `delegatesFocus`, `serializable`, `slotAssignment`,
   `clonable`, `host`, `onslotchange`, `innerHTML`, `getHTML`, `setHTMLUnsafe`, `activeElement`, `styleSheets`, `adoptedStyleSheets`, `elementFromPoint` and `elementsFromPoint`, which browsers have there and the standard has of documents alone; `slot`, `assignedSlot`, and of `HTMLSlotElement` `name`,
   `assignedNodes`, `assignedElements` and `assign`. Events go through slots and roots, each listener sees the target and related target of its own tree, and `slotchange` comes after the
@@ -1042,7 +1044,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `transports-outside-profile` | F07: APIs outside profile absent | WebSocket, EventSource, WebTransport, sendBeacon |
 | `media-elements` | §2 Excluded: audio/video playback | Audio and video |
 | `web-assembly` | §2 Excluded | WebAssembly |
-| `custom-elements` | F04, F07: APIs outside profile absent | Scoped registries, form-associated elements with what ElementInternals has for them, and the ARIA members of ElementInternals; and one subtest that sees an element of the document's markup before its `nonce` is hidden |
+| `custom-elements` | F04, F07: APIs outside profile absent | Scoped registries, the validity of form-associated elements and their callbacks, and the ARIA members of ElementInternals; and one subtest that sees an element of the document's markup before its `nonce` is hidden |
 | `domparser-xmlserializer` | F04, F07: APIs outside profile absent | XMLSerializer |
 | `trusted-types` | F04, F07, F08: APIs outside profile absent | Trusted Types, and the CSP directives and keyword that turn them on |
 | `shared-memory` | F05: out of profile, SharedArrayBuffer/Atomics | SharedArrayBuffer and Atomics |
@@ -1243,7 +1245,7 @@ network helper rejects it; Chrome and Firefox load the module.
 
 Scope: `html/semantics/forms/`, `html/interaction/focus/`, `focus/`, `input-events/`, `pointerevents/` and `uievents/` (F12).
 
-1,480 cases: 562 included, all at `page`, and 918 excluded; 60 included cases are partial.
+1,480 cases: 563 included, all at `page`, and 917 excluded; 60 included cases are partial.
 
 Controls that F12 does not list and Flint has all the same are in: `input` of the types `tel`, `url`, `reset` and `button`, `fieldset` and `legend`.
 
@@ -1262,7 +1264,6 @@ Controls that F12 does not list and Flint has all the same are in: `input` of th
 | `pointer-capture` | F07: the same | `setPointerCapture`, `releasePointerCapture`, `hasPointerCapture` | 42 |
 | `pointer-events-extended` | F07: the same | Coalesced and predicted events, `pointerrawupdate`, `altitudeAngle` and `azimuthAngle` | 18 |
 | `pointer-lock` | F07: the same | `requestPointerLock` | 8 |
-| `custom-elements` | F04, F07: the same | Form-associated custom elements | 1 |
 | `cross-origin-documents` | §2 Excluded; F14 | Frames and windows of another origin | 19 |
 | `window-open` | F07: the same | Cases that lie in a window that they open. A session has one page | 30 |
 | `structured-clone` | F07: the same | Cases that are told by `postMessage` | 6 |
