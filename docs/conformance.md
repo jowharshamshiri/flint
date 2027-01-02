@@ -798,7 +798,7 @@ others need, by what each was seen to stop at:
   of them, those among them that call a function of `opener`;
 - a window that has the sandbox of the frame which opens it, or a frame of another origin in it;
 - a `javascript:` URL, or the navigation API;
-- `BroadcastChannel`, or a `sessionStorage` of its own for each window, which flint does not have yet;
+- `BroadcastChannel`, which flint does not have yet;
 - testdriver.js within an opened window: the runner serves the session's own page.
 
 ### Properties that only a script names

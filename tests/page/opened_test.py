@@ -60,6 +60,10 @@ PAGES = {
     ("app", "/speaks"): STYLE + """<title>Speaks</title><button>x</button><script>let n = 0; document.querySelector('button').onclick = () => { setTimeout(() => {
         n++; localStorage.before = n; document.cookie = 'before=' + n; opener.postMessage(n, '*'); }, 500); };</script>""",
     ("app", "/asks"): STYLE + "<title>Asks</title><button>x</button><script>document.querySelector('button').onclick = () => { localStorage.wrote = 1; document.cookie = 'wrote=1'; alert('read'); localStorage.after = 1; };</script>",
+    ("app", "/own"): STYLE + """<title>Own</title><button>x</button><script>var events = 0; onstorage = e => { if (e.storageArea === sessionStorage) events++; };
+        const all = () => Object.entries(sessionStorage).sort(); document.querySelector('button').onclick = () => { localStorage.seen = JSON.stringify(all()); };
+        onmessage = e => { if (e.data === 'read') e.source.postMessage([all(), events], '*'); else if (e.data === 'size') e.source.postMessage(all().join('').replaceAll(',', '').length, '*');
+            else if (typeof e.data === 'number') { let got; try { sessionStorage.b = 'y'.repeat(e.data); got = sessionStorage.b.length; } catch (x) { got = x.name; } e.source.postMessage(got, '*'); } else if (Array.isArray(e.data) && opener) sessionStorage[e.data[0]] = e.data[1]; };</script>""",
     ("app", "/room"): STYLE + "<title>Room</title><button>x</button><script>window.write = (k, n) => { try { localStorage.setItem(k, 'x'.repeat(n)); return true; } catch (e) { return e.name; } }; onmessage = e => { const [k, n] = e.data; e.source.postMessage([write(k, n), localStorage.length], '*'); }</script>",
     ("app", "/frame"): STYLE + """<title>Frame</title><style>iframe{display:block;border:0;width:200px;height:120px}</style><script>
         const f = document.createElement('iframe'); f.sandbox = 'allow-same-origin allow-scripts ' + decodeURIComponent(location.search.slice(1));
@@ -618,6 +622,53 @@ def shares(host, app, service):
     check(got == [[i, str(i), True] for i in range(1, 6)], "a page hears what another wrote before its word, where both come at once", got or host.run("() => heard"))
 
 
+def apart(host, app, service):
+    """The sessionStorage of each window."""
+    host.ask("navigate", url=app + "/own")
+    host.at(0, "Own")
+    read = lambda who: host.run("async () => { const got = new Promise(r => { onmessage = e => r(e.data); }); " + who + ".postMessage('read', '*'); return await got; }")
+
+    def opens(how):
+        count = len(host.told("opens"))
+        host.run("() => { sessionStorage.clear(); sessionStorage.a = 1; sessionStorage.b = 'two'; document.querySelector('button').onclick = () => { " + how + " }; }")
+        host.click(0, 20, 20)
+        page = host.until(lambda: host.newest() if len(host.told("opens")) > count else None)
+        return page if page and host.at(page, "Own") else None
+
+    page = opens("window.w = open('/own'); sessionStorage.late = 1;")
+    got = read("w")
+    check(page and got == [[["a", "1"], ["b", "two"]], 0], "a window begins with a copy of its opener's as it was then", got)
+    host.run("() => { sessionStorage.a = 'mine'; sessionStorage.removeItem('b'); w.postMessage(['a', 'theirs'], '*'); }")
+    got = (read("w"), host.run("() => [Object.entries(sessionStorage).sort(), events]"))
+    check(got == ([[["a", "theirs"], ["b", "two"]], 0], [[["a", "mine"], ["late", "1"]], 0]), "and each has its own from then on, and hears nothing of the other's", got)
+    host.run("() => { w.location = '/own?again'; }")
+    host.until(lambda: host.pages[page]["url"].endswith("again") and host.pages[page]["loaded"])
+    host.ask("navigate", url=app + "/own?too")
+    host.at(0, "Own")
+    got = host.run("() => Object.entries(sessionStorage).sort()")
+    check(got == [["a", "mine"], ["late", "1"]], "which outlives the page's document", got)
+    host.click(page, 20, 20)
+    check(host.until(lambda: host.run("() => localStorage.seen")) == '[["a","theirs"],["b","two"]]', "and the other window's", host.run("() => localStorage.seen"))
+    host.say({"end": {"page": page}})
+    host.until(lambda: page not in host.pages)
+    host.run("() => { localStorage.clear(); }")
+    page = opens("open('/own', '_blank', 'noopener');")
+    host.click(page, 20, 20)
+    got = host.until(lambda: host.run("() => localStorage.seen"))
+    check(page and got == "[]", "one that has no opener begins with nothing", got)
+    host.say({"end": {"page": page}})
+    host.until(lambda: page not in host.pages)
+    # Each copy counts: of 5 MiB there is room for the page's own and for two, and not for a third.
+    sizes = []
+    for _ in range(3):
+        opens("sessionStorage.clear(); sessionStorage.a = 'x'.repeat(5 * 1048576 - 1); window.w = open('/own');")
+        sizes.append(host.run("async () => { const got = new Promise(r => { onmessage = e => r(e.data); }); w.postMessage('size', '*'); return await got; }"))
+    said = [entry for entry in host.ask("console")["entries"] if "empty sessionStorage" in str(entry)]
+    check(sizes == [5 * 1048576, 5 * 1048576, 0] and len(said) == 1, "a window whose copy has no room opens with nothing, and the console says so", (sizes, said))
+    got = host.run("async () => { const got = new Promise(r => { onmessage = e => r(e.data); }); w.postMessage(1048577, '*'); const more = await got; const less = new Promise(r => { onmessage = e => r(e.data); }); w.postMessage(1000000, '*'); return [more, await less, sessionStorage.a.length]; }")
+    check(got == ["QuotaExceededError", 1000000, 5 * 1048576 - 1], "where it may still write what there is room for", got)
+
+
 def busy(host, app, service):
     """A page that does not read keeps nobody from the others, nor from its end."""
     host.ask("navigate", url=app + "/")
@@ -652,7 +703,7 @@ def unseen(host, app, service):
     check(workers() == 1 and host.run("() => opened.closed") is True, "the opened page ends, and its memory with it", host.memory())
 
 
-PARTS = [signs_in, reaches, blocks, links, posts, policies, outlives, deeds, sandboxes, shares, busy, unseen]
+PARTS = [signs_in, reaches, blocks, links, posts, policies, outlives, deeds, sandboxes, shares, apart, busy, unseen]
 
 
 def main():
