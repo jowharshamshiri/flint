@@ -24,9 +24,52 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::vec::Vec;
 
-/// The most styles that are kept of one state of the page, and of those the most with one parent style, the latest.
-const MOST: usize = 1024;
+/// The most styles that are kept together before the older ones go, and the most of those that are found at one place, the latest.
+const MOST: usize = 32768;
 const AMONG: usize = 16;
+
+/// Where a style is kept: by its parent's (`Style::made`) and by the sum of what it is computed from (`From::sum`).
+type Place = (u64, u64);
+
+fn mixed(sum: u64, with: u64) -> u64 {
+    ((sum ^ with).wrapping_mul(0x9E37_79B9_7F4A_7C15)).rotate_left(23)
+}
+
+/// The sum of a text by how long it is and by its ends: it may be as long as a sheet.
+fn sum_of_text(sum: u64, text: &[u32]) -> u64 {
+    let mut sum = mixed(sum, text.len() as u64);
+    for &c in text.iter().take(8).chain(text.iter().rev().take(8)) {
+        sum = mixed(sum, c as u64);
+    }
+    sum
+}
+
+fn sum_of_value(sum: u64, value: &Value) -> u64 {
+    let mut sum = mixed(sum, value.parts.len() as u64);
+    for part in value.parts.iter() {
+        sum = match part {
+            Cv::Keyword(text) | Cv::Ident(text) | Cv::String(text) | Cv::Family(text) | Cv::Url(text) => sum_of_text(sum, text),
+            Cv::Function { name, .. } => sum_of_text(sum, name),
+            Cv::Number { n, .. } | Cv::Percentage(n) | Cv::Dimension(n, _) => mixed(sum, n.micros as u64),
+            Cv::Color(color) => mixed(sum, u32::from_le_bytes(color.value.to_rgb8()) as u64),
+            Cv::Calc { .. } | Cv::Comma | Cv::Slash => mixed(sum, 1),
+        };
+    }
+    for node in value.calc.iter() {
+        if let Calc::Leaf { n, .. } = node {
+            sum = mixed(sum, n.micros as u64);
+        }
+    }
+    sum
+}
+
+fn sum_of_declared(sum: u64, declared: &Specified) -> u64 {
+    match declared {
+        Specified::Wide(_) => mixed(sum, 2),
+        Specified::Value(value) => sum_of_value(sum, value),
+        Specified::Pending(waiting) => sum_of_text(sum, &waiting.text),
+    }
+}
 
 /// What a style is computed from, beside its parent's style and what the whole document has.
 #[derive(Clone, Drop)]
@@ -117,6 +160,21 @@ impl From {
         Some(From { longhands, customs: cascaded.customs.clone(), place })
     }
 
+    /// What is the same for two that are the same, and seldom for others: who finds one by it asks `is_same`.
+    fn sum(&self) -> u64 {
+        let mut sum: u64 = self.longhands.len() as u64;
+        for (id, declared) in self.longhands.iter() {
+            sum = sum_of_declared(mixed(sum, *id as u64), declared);
+        }
+        for (name, declared) in self.customs.iter() {
+            sum = sum_of_declared(sum_of_text(sum, name), declared);
+        }
+        if let Some((index, count)) = self.place {
+            sum = mixed(mixed(sum, index as u64), count as u64);
+        }
+        sum
+    }
+
     fn is_same(&self, other: &From) -> bool {
         self.longhands.len() == other.longhands.len()
             && self.customs.len() == other.customs.len()
@@ -126,14 +184,17 @@ impl From {
     }
 }
 
-/// The styles of a document that are kept, those of the page as it is and those of it before its last change.
+/// The styles of a document that are kept: those that were asked for since the page changed, and the older ones, which were asked for before
+/// that. What is asked for again is of the former. The older ones go with the next change, once the boxes are made (`settle`), or where there are
+/// `MOST` of the others: a page that gives its elements other styles without end keeps no more than twice those.
 #[derive(Drop)]
 pub struct Alike {
-    /// By the parent's style (`Style::made`), the latest last.
-    now: HashMap<u64, Vec<(From, Style)>>,
-    before: HashMap<u64, Vec<(From, Style)>>,
-    /// How many `now` has.
+    /// The latest of a place last.
+    now: HashMap<Place, Vec<(From, Style)>>,
+    before: HashMap<Place, Vec<(From, Style)>>,
+    /// How many `now` has, and how many it may.
     count: usize,
+    most: usize,
     /// The number of the last style that was made.
     last: u64,
     /// What the styles share: a style has a value for every property, most of which are the same in its neighbors.
@@ -146,15 +207,25 @@ pub struct Alike {
 
 impl Alike {
     pub fn new() -> Alike {
-        Alike { now: HashMap::new(), before: HashMap::new(), count: 0, last: 0, shelf: Shelf::new(), memo: Memo::new(), matched: Matched::new() }
+        Alike { now: HashMap::new(), before: HashMap::new(), count: 0, most: MOST, last: 0, shelf: Shelf::new(), memo: Memo::new(), matched: Matched::new() }
     }
 
     /// The page changed: what its elements ask for again stays.
     pub fn turn(&mut self) {
-        self.before = std::mem::replace(&mut self.now, HashMap::new());
-        self.count = 0;
+        self.age();
         self.memo.clear();
         self.matched.forget();
+    }
+
+    /// Those that were kept are the older ones now.
+    fn age(&mut self) {
+        self.before = std::mem::replace(&mut self.now, HashMap::new());
+        self.count = 0;
+    }
+
+    /// The elements asked for their styles: what none asked for goes.
+    pub fn settle(&mut self) {
+        self.before = HashMap::new();
     }
 
     /// Forgets every style: what they all have a part from is another.
@@ -163,23 +234,29 @@ impl Alike {
         self.before = HashMap::new();
     }
 
+    /// How many styles are kept, the older ones too.
+    #[cfg(test)]
+    pub(crate) fn held(&self) -> usize {
+        self.now.values().chain(self.before.values()).map(|kept| kept.len()).sum()
+    }
+
+    /// Has at most `most` kept together, in place of `MOST`.
+    #[cfg(test)]
+    pub(crate) fn hold(&mut self, most: usize) {
+        self.most = most;
+    }
+
     /// The style that was computed from the same, of an element whose parent's style is `parent`.
     pub fn find(&mut self, parent: u64, from: &From) -> Option<Style> {
-        if let Some(kept) = self.now.get(&parent) {
+        let place = (parent, from.sum());
+        if let Some(kept) = self.now.get(&place) {
             for (known, style) in kept.iter().rev() {
                 if known.is_same(from) {
                     return Some(style.clone());
                 }
             }
         }
-        let mut found: Option<Style> = None;
-        if let Some(kept) = self.before.get(&parent) {
-            for (known, style) in kept.iter() {
-                if known.is_same(from) {
-                    found = Some(style.clone());
-                }
-            }
-        }
+        let found = self.before.get(&place)?.iter().rev().find(|(known, _)| known.is_same(from)).map(|(_, style)| style.clone());
         if let Some(style) = &found {
             self.keep(parent, from.clone(), style);
         }
@@ -204,10 +281,10 @@ impl Alike {
     }
 
     pub fn keep(&mut self, parent: u64, from: From, style: &Style) {
-        if self.count >= MOST {
-            return;
+        if self.count >= self.most {
+            self.age();
         }
-        let kept = self.now.entry(parent).or_insert(Vec::new());
+        let kept = self.now.entry((parent, from.sum())).or_insert(Vec::new());
         if kept.len() >= AMONG {
             kept.remove(0);
         } else {
