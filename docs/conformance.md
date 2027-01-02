@@ -1116,7 +1116,7 @@ it; a link around a picture with `ismap` is followed as it is, without the coord
 | `sanitizer` | F04, F07: APIs outside profile absent | The Sanitizer API, `setHTML` and the `sanitizer` option of the unsafe methods |
 | `contradicts-the-standard` | §14: correcting objectively erroneous inclusion | Cases and subtests that expect what the frozen standard, or their own page, rules out: below |
 | `content-codings` | F02: chunked/gzip responses | Bodies in br or zstd: one in a coding that is not supported is given as it came |
-| `over-budget` | §11: JS heap 128 MiB, decoded resource 16 MiB each, 10 million steps a task | An array of ten million elements, a body of 27 MB once decoded, and a test of 1.7 million assertions in one task |
+| `over-budget` | §11: JS heap 128 MiB, decoded resource 16 MiB each, 10 million steps a task | An array of ten million elements, a body of 27 MB once decoded, a test of 1.7 million assertions in one task, and `navigation-start-post-before-unload.html`, which waits three seconds in an empty loop: that takes 10 million steps in less. Flint's `frames_test` has what it is about, with a wait of 300 ms |
 | `origin-interface` | F07: APIs outside profile absent | The Origin interface, and `originAgentCluster` of a window |
 | `top-layer` | F07, F12 | Cases of `/html/user-activation/` that ask for the activation by `requestFullscreen()` |
 | `web-animations` | F07: APIs outside profile absent | `Element.animate` and `DocumentTimeline` |

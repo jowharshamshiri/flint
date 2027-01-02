@@ -191,6 +191,16 @@ def history(page):
         page.later("() => [document.getElementById('f').contentDocument.title, history.length - before]", ["two", more], what)
 
 
+def times(page):
+    """The time of a document begins once the one before it has let it come."""
+    page.go("/history")
+    page.same("""() => new Promise(done => { let ended; f.contentWindow.addEventListener('beforeunload', () => {
+        const began = performance.now(); while (performance.now() < began + 300) {} ended = performance.timeOrigin + performance.now(); });
+        f.onload = () => { const p = f.contentWindow.performance, [entry] = p.getEntriesByType('navigation');
+            done([ended > 0, p.timeOrigin >= Math.floor(ended), entry.fetchStart < 300]) }; f.src = '/two' })""",
+              [True, True, True], "a document's time begins after the beforeunload of the one that its frame had")
+
+
 def painting(page):
     page.go("/")
     shot = page.flint.ask("screenshot")
@@ -570,7 +580,7 @@ def main():
     for server in servers:
         threading.Thread(target=server.serve_forever, daemon=True).start()
     origin, other = (f"http://127.0.0.1:{server.server_port}" for server in servers)
-    for part in [loading, history, painting, resizing, pointing, focus, referrers, blocked, sandbox, forms, domains, cycles, unrendered, moved_scripts, policies, targets, realms]:
+    for part in [loading, history, times, painting, resizing, pointing, focus, referrers, blocked, sandbox, forms, domains, cycles, unrendered, moved_scripts, policies, targets, realms]:
         if len(sys.argv) > 2 and part.__name__ not in sys.argv[2:]:
             continue
         with tempfile.TemporaryDirectory() as folder:
